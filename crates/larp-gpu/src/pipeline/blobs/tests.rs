@@ -508,3 +508,122 @@ fn in_play_splits_creations_from_their_blob_and_compiled() {
     driver.assert_calls(&[Call::Accepted(BLOB_A)]);
     assert_eq!(in_play_counts(), (from_blob, compiled));
 }
+
+#[test]
+fn read_only_fallback_copies_accepted_hits_into_primary_and_never_mutates_fallback() {
+    const CHANGED_PSO: &str = "fedcba9876543210fedcba9876543210";
+    const REFUSED_PSO: &str = "abcdef0123456789abcdef0123456789";
+
+    let primary_scratch = Scratch::new();
+    let fallback_scratch = Scratch::new();
+
+    // Seed only the fallback directory with PSO (valid) and REFUSED_PSO (stale/refused).
+    let scope_dir = scope_folder_name(Scope::NativeWindows(Some(A))).unwrap();
+    let fallback_entries = fallback_scratch.0.join(&scope_dir);
+    write(&fallback_entries, PSO, BLOB_A, false);
+    write(&fallback_entries, REFUSED_PSO, BLOB_A, false);
+    let fallback_file = path_of(&fallback_entries, PSO);
+    let fallback_bytes_before = fs::read(&fallback_file).unwrap();
+    let refused_fallback_bytes_before = fs::read(path_of(&fallback_entries, REFUSED_PSO)).unwrap();
+
+    let store = Store::new_with_fallbacks(
+        &primary_scratch.0,
+        Scope::NativeWindows(Some(A)),
+        &[&fallback_scratch.0],
+        0,
+    );
+    let primary_entries = store.entries.as_ref().unwrap();
+
+    // Unchanged DXIL hash: visible to warmup (`on_disk`), accepted from fallback without
+    // compiling, and copied into primary so the candidate cache becomes self-contained.
+    assert!(store.on_disk(PSO));
+    let driver = Driver::default();
+    assert!(driver.request(&store, BLOB_A, true), "warmup should skip blob present in fallback");
+    driver.assert_calls(&[]);
+    assert!(!driver.request(&store, BLOB_A, false));
+    driver.assert_calls(&[Call::Accepted(BLOB_A)]);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !path_of(primary_entries, PSO).exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(path_of(primary_entries, PSO).exists(), "accepted fallback hit must be copied to primary");
+    assert_eq!(fs::read(&fallback_file).unwrap(), fallback_bytes_before);
+
+    // Refused fallback blob: driver rejects BLOB_A, compiles BLOB_B, writes only to primary.
+    let made_refused = pipeline_in(
+        Some(&store),
+        REFUSED_PSO,
+        "graphics",
+        |cached| match cached {
+            Some(_) => Err(E_INVALIDARG.into()),
+            None => Ok(Arc::<[u8]>::from(BLOB_B)),
+        },
+        |pso| Ok(pso.clone()),
+    )
+    .unwrap();
+    assert_eq!(&*made_refused, BLOB_B);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !path_of(primary_entries, REFUSED_PSO).exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(path_of(primary_entries, REFUSED_PSO).exists());
+    assert_eq!(
+        fs::read(path_of(&fallback_entries, REFUSED_PSO)).unwrap(),
+        refused_fallback_bytes_before,
+        "refused fallback entry must never be overwritten"
+    );
+
+    // Changed DXIL hash: misses both primary and fallback, compiles once, writes only to primary.
+    assert!(!store.on_disk(CHANGED_PSO));
+    let made = pipeline_in(
+        Some(&store),
+        CHANGED_PSO,
+        "graphics",
+        |cached| {
+            assert!(cached.is_none());
+            Ok(Arc::<[u8]>::from(BLOB_B))
+        },
+        |pso| Ok(pso.clone()),
+    )
+    .unwrap();
+    assert_eq!(&*made, BLOB_B);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !path_of(primary_entries, CHANGED_PSO).exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(path_of(primary_entries, CHANGED_PSO).exists(), "new blob must be written to primary");
+    assert!(!path_of(&fallback_entries, CHANGED_PSO).exists(), "fallback must never be mutated");
+}
+
+#[test]
+fn fallback_requires_opt_in_marker_and_rejects_traversal_and_self() {
+    let base = std::env::temp_dir().join(format!(
+        "larp-t1-arch-001-discover-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    let scope_dir = scope_folder_name(Scope::NativeWindows(Some(A))).unwrap();
+    let sibling_entries = base
+        .join("caches")
+        .join("v1.2.4-amd")
+        .join("pipelines")
+        .join(&scope_dir);
+    let candidate_root = base.join("caches").join("candidate").join("pipelines");
+    fs::create_dir_all(&sibling_entries).unwrap();
+    fs::create_dir_all(&candidate_root).unwrap();
+
+    // Without fallback-parent.txt: live/unmarked caches discover 0 fallbacks (ADR #3 isolation).
+    let live_store = Store::new(&candidate_root, Scope::NativeWindows(Some(A)), 0);
+    assert!(live_store.fallbacks.is_empty());
+
+    // With fallback-parent.txt: only valid named sibling(s) are accepted; self & traversal rejected.
+    fs::write(
+        candidate_root.join(FALLBACK_PARENT_FILE),
+        "# comment\ncandidate\n../escape\nv1.2.4-amd\n",
+    )
+    .unwrap();
+    let opt_in_store = Store::new(&candidate_root, Scope::NativeWindows(Some(A)), 0);
+    assert_eq!(opt_in_store.fallbacks, vec![sibling_entries]);
+
+    let _ = fs::remove_dir_all(&base);
+}

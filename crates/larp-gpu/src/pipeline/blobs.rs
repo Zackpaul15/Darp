@@ -95,6 +95,9 @@ type Pending = Mutex<HashMap<String, Arc<[u8]>>>;
 
 struct Store {
     entries: Option<PathBuf>,
+    /// Read-only sibling blob folders (same adapter/driver scope) checked on a
+    /// local miss before compiling; never written to.
+    fallbacks: Vec<PathBuf>,
     /// Entries awaiting the writer, or retained for this process when the
     /// native device's identity could not be established.
     pending: Arc<Pending>,
@@ -161,29 +164,103 @@ fn retain(map: &mut HashMap<String, Arc<[u8]>>, retained: &mut Retained, name: &
     }
 }
 
+/// Marker file inside a candidate's `pipelines/` folder naming one or more
+/// read-only sibling cache folders (one per line, e.g. `v1.2.4-amd`) to seed
+/// unchanged DXIL blobs from. Live caches have no marker file and stay 100%
+/// isolated.
+const FALLBACK_PARENT_FILE: &str = "fallback-parent.txt";
+
+/// Discovers explicitly opted-in read-only `<caches>/<parent>/pipelines/<scope_dir>`
+/// folders listed in `<root>/fallback-parent.txt`, in file order. Rejects path
+/// separators, traversal (`..`), drive prefixes, and self.
+fn discover_fallbacks(root: &Path, scope_dir: &str) -> Vec<PathBuf> {
+    let marker = root.join(FALLBACK_PARENT_FILE);
+    let Ok(contents) = std::fs::read_to_string(&marker) else {
+        return Vec::new();
+    };
+    if !root
+        .file_name()
+        .is_some_and(|n| n.eq_ignore_ascii_case("pipelines"))
+    {
+        return Vec::new();
+    }
+    let Some(this_cache) = root.parent() else {
+        return Vec::new();
+    };
+    let Some(caches_root) = this_cache.parent() else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for raw in contents.lines() {
+        let name = raw.trim();
+        if name.is_empty()
+            || name.starts_with('#')
+            || name == "."
+            || name == ".."
+            || name.contains(['/', '\\', ':'])
+        {
+            continue;
+        }
+        let sibling = caches_root.join(name);
+        if sibling == this_cache || !sibling.is_dir() {
+            continue;
+        }
+        let candidate = sibling.join("pipelines").join(scope_dir);
+        if candidate.is_dir()
+            && larp_core::ensure_outside_repo(&candidate).is_ok()
+            && !found.contains(&candidate)
+        {
+            found.push(candidate);
+        }
+    }
+    found
+}
+
+fn scope_folder_name(scope: Scope<'_>) -> Option<String> {
+    match scope {
+        Scope::NativeWindows(Some(identity)) => {
+            let adapter = blake3::Hash::from_bytes(identity.adapter);
+            let mode = if identity.pix { "pix" } else { "plain" };
+            Some(format!("blobs-windows-v1-{adapter}-{:016x}-{mode}", identity.driver))
+        }
+        Scope::NativeWindows(None) => None,
+        Scope::Wine { pix: true, .. } => Some("blobs-pix".to_owned()),
+        Scope::Wine { pix: false, vkd3d: Some(host) } => Some(format!("blobs-{host}")),
+        Scope::Wine { pix: false, vkd3d: None } => Some("blobs".to_owned()),
+    }
+}
+
 impl Store {
     fn new(root: &Path, scope: Scope<'_>, retained_cap: u64) -> Self {
-        let entries = match scope {
-            Scope::NativeWindows(Some(identity)) => {
-                let adapter = blake3::Hash::from_bytes(identity.adapter);
-                let mode = if identity.pix { "pix" } else { "plain" };
-                Some(root.join(format!("blobs-windows-v1-{adapter}-{:016x}-{mode}", identity.driver)))
-            }
-            Scope::NativeWindows(None) => None,
-            Scope::Wine { pix: true, .. } => Some(root.join("blobs-pix")),
-            Scope::Wine { pix: false, vkd3d: Some(host) } => Some(root.join(format!("blobs-{host}"))),
-            Scope::Wine { pix: false, vkd3d: None } => Some(root.join("blobs")),
-        };
-        Self { entries, pending: Arc::default(), retained: Mutex::default(), retained_cap }
+        let scope_dir = scope_folder_name(scope);
+        let entries = scope_dir.as_deref().map(|s| root.join(s));
+        let fallbacks = scope_dir
+            .as_deref()
+            .map(|s| discover_fallbacks(root, s))
+            .unwrap_or_default();
+        Self { entries, fallbacks, pending: Arc::default(), retained: Mutex::default(), retained_cap }
+    }
+
+    #[cfg(test)]
+    fn new_with_fallbacks(root: &Path, scope: Scope<'_>, fallback_roots: &[&Path], retained_cap: u64) -> Self {
+        let scope_dir = scope_folder_name(scope);
+        let entries = scope_dir.as_deref().map(|s| root.join(s));
+        let fallbacks = scope_dir
+            .as_deref()
+            .map(|s| fallback_roots.iter().map(|r| r.join(s)).collect())
+            .unwrap_or_default();
+        Self { entries, fallbacks, pending: Arc::default(), retained: Mutex::default(), retained_cap }
     }
 
     fn on_disk(&self, name: &str) -> bool {
         if self.pending.lock().unwrap_or_else(|e| e.into_inner()).contains_key(name) {
             return true;
         }
-        self.entries.as_ref().is_some_and(|dir| {
+        let has_blob = |dir: &Path| {
             std::fs::metadata(path_of(dir, name)).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64)
-        })
+        };
+        self.entries.as_deref().is_some_and(has_blob)
+            || self.fallbacks.iter().any(|dir| has_blob(dir))
     }
 }
 
@@ -206,6 +283,13 @@ fn store() -> Option<&'static Store> {
         let store = Store::new(dir, scope, retained_cap_now());
         if let Some(entries) = &store.entries {
             tracing::debug!(folder = %entries.display(), "pipeline blobs: scoped entries");
+            if !store.fallbacks.is_empty() {
+                tracing::info!(
+                    count = store.fallbacks.len(),
+                    first = %store.fallbacks[0].display(),
+                    "pipeline blobs: read-only sibling fallback stores active"
+                );
+            }
         } else {
             tracing::warn!("pipeline blobs: the native adapter or driver identity is unavailable, blobs are kept in this process");
         }
@@ -538,24 +622,19 @@ fn note_in_play(from_blob: bool, driver: Duration) {
 
 /// What [`read`] found for a pipeline.
 enum Found {
-    /// The host's blob.
-    Blob(Arc<[u8]>),
+    /// The host's blob, and whether it came from a read-only fallback store
+    /// (so an accepted blob is copied into the primary store to keep the
+    /// candidate cache self-contained).
+    Blob { bytes: Arc<[u8]>, from_fallback: bool },
     /// No entry.
     Absent,
     /// An entry that is short, of another tag or whose hash does not match.
     Damaged,
 }
 
-/// The entry named `name`: still in the writer's queue, or on disk.
-fn read(store: &Store, name: &str) -> Found {
-    if let Some(blob) = store.pending.lock().unwrap_or_else(|e| e.into_inner()).get(name) {
-        return Found::Blob(blob.clone());
-    }
-    let Some(dir) = &store.entries else { return Found::Absent };
-    let _zone = larp_tracy::zone!("pipeline blob: read");
-    let began = Instant::now();
+fn read_file(dir: &Path, name: &str, from_fallback: bool) -> Found {
     let bytes = std::fs::read(path_of(dir, name));
-    let found = match bytes {
+    match bytes {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
         Err(_) => Found::Damaged,
         Ok(bytes) => {
@@ -563,9 +642,34 @@ fn read(store: &Store, name: &str) -> Found {
                 && &bytes[..8] == TAG
                 && u64::from_le_bytes(bytes[8..16].try_into().unwrap_or_default()) == (bytes.len() - HEADER) as u64
                 && bytes[16..HEADER] == blake3::hash(&bytes[HEADER..]).as_bytes()[..16];
-            if whole { Found::Blob(Arc::from(&bytes[HEADER..])) } else { Found::Damaged }
+            if whole {
+                Found::Blob { bytes: Arc::from(&bytes[HEADER..]), from_fallback }
+            } else {
+                Found::Damaged
+            }
         }
-    };
+    }
+}
+
+/// The entry named `name`: still in the writer's queue, on disk in the primary
+/// store, or (on a miss) in a read-only sibling fallback store.
+fn read(store: &Store, name: &str) -> Found {
+    if let Some(blob) = store.pending.lock().unwrap_or_else(|e| e.into_inner()).get(name) {
+        return Found::Blob { bytes: blob.clone(), from_fallback: false };
+    }
+    let Some(dir) = &store.entries else { return Found::Absent };
+    let _zone = larp_tracy::zone!("pipeline blob: read");
+    let began = Instant::now();
+    let mut found = read_file(dir, name, false);
+    if matches!(found, Found::Absent) {
+        for fallback in &store.fallbacks {
+            if let Found::Blob { bytes, .. } = read_file(fallback, name, true) {
+                COUNTS.fallback_hits.fetch_add(1, Relaxed);
+                found = Found::Blob { bytes, from_fallback: true };
+                break;
+            }
+        }
+    }
     COUNTS.read.add(began.elapsed());
     found
 }
@@ -605,6 +709,8 @@ struct Counts {
     /// by the host (and created without it).
     absent: AtomicU64,
     damaged: AtomicU64,
+    /// Blobs served from a read-only sibling fallback store on a local miss.
+    fallback_hits: AtomicU64,
     /// Entries written, and their bytes (header included); writes that
     /// failed; `GetCachedBlob` calls that failed.
     written: AtomicU64,
@@ -632,6 +738,7 @@ struct Counts {
 static COUNTS: Counts = Counts {
     absent: AtomicU64::new(0),
     damaged: AtomicU64::new(0),
+    fallback_hits: AtomicU64::new(0),
     written: AtomicU64::new(0),
     written_bytes: AtomicU64::new(0),
     write_failed: AtomicU64::new(0),
@@ -701,7 +808,7 @@ fn pipeline_in<T>(
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
     let (found, replace) = match store.map_or(Found::Absent, |store| read(store, name)) {
-        Found::Blob(blob) => {
+        Found::Blob { bytes: blob, from_fallback } => {
             let created = Instant::now();
             let made = {
                 let _call = call("load", name);
@@ -714,6 +821,11 @@ fn pipeline_in<T>(
                     note_in_play(true, driver);
                     COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
                     LOADED.fetch_add(1, Relaxed);
+                    // Copy accepted fallback blobs into the primary store so
+                    // promoted candidate caches become self-contained.
+                    if from_fallback && let Some(store) = store {
+                        keep(store, name, blob, false);
+                    }
                     crate::host::trail(|| {
                         format!(
                             "pipeline blobs: created {} from its blob in {:.1} ms",
@@ -977,6 +1089,7 @@ fn say(at: &str) {
     tracing::debug!(
         at,
         loaded_with_blob = loaded,
+        fallback_hits = COUNTS.fallback_hits.load(Relaxed),
         made_without = made,
         no_entry = COUNTS.absent.load(Relaxed),
         damaged = COUNTS.damaged.load(Relaxed),
