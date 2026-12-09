@@ -35,7 +35,7 @@
 
 1. **Clone & Build (one command — auto-finds VS 2022 and stages a ready-to-run folder outside the repo):**
    ```powershell
-   git clone -b darp-v1.2.4-amd https://github.com/Zackpaul15/Darp.git
+   git clone https://github.com/Zackpaul15/Darp.git
    cd Darp
    .\tools\build-darp.ps1 -OutDir C:\Darp
    ```
