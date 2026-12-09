@@ -1,0 +1,93 @@
+name: Release Darp (Windows x64)
+
+on:
+  push:
+    tags:
+      - 'v*-darp*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release version label (e.g. v1.2.4-darp.1)'
+        required: true
+        default: 'v1.2.4-darp.1'
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build & Package Darp Windows x64
+    runs-on: windows-latest
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run core unit tests
+        run: cargo test -p larp -p larp-loader -p larp-hle -p larp-gpu
+
+      - name: Build release binary and replacement shaders
+        run: cargo build --release -p larp
+
+      - name: Stage ready-to-run Darp package
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
+          $stage = Join-Path $env:RUNNER_TEMP "Darp-$tag-windows-x64"
+          $binDir = Join-Path $stage 'bin'
+          $toolsDir = Join-Path $stage 'tools'
+          foreach ($d in @($stage, $binDir, $toolsDir, "$binDir\fsr", "$binDir\dlss", "$stage\cache", "$stage\data", "$stage\logs", "$stage\mods")) {
+              New-Item -ItemType Directory -Force -Path $d | Out-Null
+          }
+          Copy-Item -Force 'target\release\larp.exe' "$binDir\larp.exe"
+          if (Test-Path 'target\release\larp.pdb') {
+              Copy-Item -Force 'target\release\larp.pdb' "$binDir\larp.pdb"
+          }
+          Copy-Item -Recurse -Force 'target\shader-replace' "$binDir\shader-replace"
+          Copy-Item -Force 'docs\launchers\*.bat' $stage
+          Copy-Item -Force 'docs\launchers\darp-housekeeping.ps1' $stage
+          Copy-Item -Force 'docs\controls.example.ini' "$stage\controls.example.ini"
+          Copy-Item -Force 'tools\darp-benchmark.ps1' "$toolsDir\darp-benchmark.ps1"
+          Copy-Item -Force 'README.md' "$stage\README.md"
+          Copy-Item -Force 'LICENSE' "$stage\LICENSE"
+
+          $zipPath = Join-Path $env:RUNNER_TEMP "Darp-$tag-windows-x64.zip"
+          Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -Force
+          $zipHash = (Get-FileHash -Algorithm SHA256 $zipPath).Hash.ToLower()
+          $exeHash = (Get-FileHash -Algorithm SHA256 "$binDir\larp.exe").Hash.ToLower()
+          $sumPath = Join-Path $env:RUNNER_TEMP 'SHA256SUMS.txt'
+          @(
+              "$zipHash  Darp-$tag-windows-x64.zip"
+              "$exeHash  bin/larp.exe"
+          ) | Set-Content -Path $sumPath -Encoding ASCII
+
+          "TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "ZIP_PATH=$zipPath" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "SUM_PATH=$sumPath" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Darp-${{ env.TAG }}-windows-x64
+          path: |
+            ${{ env.ZIP_PATH }}
+            ${{ env.SUM_PATH }}
+          retention-days: 30
+
+      - name: Publish GitHub Release (on tag push)
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            ${{ env.ZIP_PATH }}
+            ${{ env.SUM_PATH }}
+          generate_release_notes: true

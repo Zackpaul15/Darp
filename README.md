@@ -49,12 +49,12 @@
    - *Tip:* Keeping `frame_rate = 30` base with `2x` FG (`60 FPS` output) preserves authentic console physics while Darp's dedicated high-priority present queue delivers flat 60 FPS display pacing.
 
 3. **Select Your Game Folder & Launch:**
-   - Run `C:\Darp\1-Select-Game-Folder.bat` and point it at your unpacked game folder (`game_scarlett_master.exe` + `.rpf` files).
-   - Launch `C:\Darp\3-Play-SeriesX-KBM.bat` (16 GB+ VRAM) or `3-Play-SeriesS-KBM.bat` (8–12 GB VRAM) — or the `4-` / `5-` gamepad launchers.
+   - Double-click **`C:\Darp\Darp-Play.bat`** — on first run it prompts for your unpacked game folder (`game_scarlett_master.exe` + `.rpf` files), auto-detects `series-x` (16 GB+ VRAM) vs `series-s` (8–12 GB VRAM), auto-prunes old logs/dumps, and automatically backs up your save folder on clean exit.
    - Wait for the pipeline compilation bar at the top of the window to reach 100% on first launch (input is held until warm-up finishes).
+   - *(Individual `3-Play-*` / `4-Play-*` / `5-Play-*` launchers are also included if you prefer manual presets.)*
 
-4. **(Optional) Fast Candidate Cache Reuse (`fallback-parent.txt`):**
-   - When testing a new build in a separate sibling cache folder (`caches\<new>\pipelines\`), create `caches\<new>\pipelines\fallback-parent.txt` containing the parent cache folder name (one per line). Darp reads unchanged DXIL blobs read-only from the parent and copies accepted hits into the new cache.
+4. **(Optional) Benchmark & Share Your Results:**
+   - Run `.\tools\darp-benchmark.ps1 -DarpDir C:\Darp -Label my-run` to capture RAM/VRAM, `larp.log`, and PresentMon display-pacing metrics into a username-sanitized `BENCHMARK.md` scorecard. See our verified RX 9070 XT results in **[docs/benchmarks.md](docs/benchmarks.md)**.
 
 ---
 
@@ -66,6 +66,7 @@
 
 | Guide | What It Covers |
 |---|---|
+| **[Verified Benchmarks](docs/benchmarks.md)** | Measured RX 9070 XT PresentMon display pacing (`94.8% → 3.3%` judder), VRAM/RAM soaks, DSP & cache numbers |
 | **[Setup & Quick Start](docs/setup-and-quickstart.md)** | Folder layout, `nv-profile`, VRAM presets, laptop iGPU fix, save migration, Streamline FG |
 | **[Controls & Input](docs/controls-and-input.md)** | Mouse & keyboard, custom [`controls.example.ini`](docs/controls.example.ini), DualSense HID, `mods\` |
 | **[CLI & Environment Variables](docs/environment-variables.md)** | Every `larp.exe` command and `LARP_*` switch |

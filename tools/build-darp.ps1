@@ -103,6 +103,16 @@ if (Test-Path -LiteralPath $srSrc) {
 $launchersSrc = Join-Path $RepoRoot 'docs\launchers'
 if (Test-Path -LiteralPath $launchersSrc) {
     Copy-Item -Force (Join-Path $launchersSrc '*.bat') $OutDirFull
+    $hkSrc = Join-Path $launchersSrc 'darp-housekeeping.ps1'
+    if (Test-Path -LiteralPath $hkSrc) {
+        Copy-Item -Force $hkSrc $OutDirFull
+    }
+}
+$toolsDst = Join-Path $OutDirFull 'tools'
+New-Item -ItemType Directory -Force -Path $toolsDst | Out-Null
+$benchSrc = Join-Path $RepoRoot 'tools\darp-benchmark.ps1'
+if (Test-Path -LiteralPath $benchSrc) {
+    Copy-Item -Force $benchSrc $toolsDst
 }
 $controlsExample = Join-Path $RepoRoot 'docs\controls.example.ini'
 if (Test-Path -LiteralPath $controlsExample) {
@@ -113,5 +123,5 @@ Write-Host "`nDone! Ready-to-run Darp folder staged at: $OutDirFull"
 Write-Host "Next steps:"
 Write-Host "  1. (Optional - AMD FSR 4.0 / 3.1) Copy AMD FidelityFX SDK 2.4.0 DLLs into: $binDir\fsr\"
 Write-Host "  2. (Optional - NVIDIA DLSS)       Copy nvngx_dlss.dll / nvngx_dlssg.dll into: $binDir\dlss\"
-Write-Host "  3. Run $OutDirFull\1-Select-Game-Folder.bat and pick your game folder."
-Write-Host "  4. Launch $OutDirFull\3-Play-SeriesX-KBM.bat (16 GB+ VRAM) or 3-Play-SeriesS-KBM.bat (8-12 GB VRAM)."
+Write-Host "  3. Double-click $OutDirFull\Darp-Play.bat (selects game folder on first run, auto-detects VRAM preset, auto-backs up saves on clean exit)."
+Write-Host "  4. (Optional) Capture a sanitized benchmark scorecard: .\tools\darp-benchmark.ps1 -DarpDir `"$OutDirFull`" -Label my-run"
