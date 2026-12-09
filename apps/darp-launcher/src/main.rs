@@ -32,7 +32,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CW_USEDEFAULT,
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, IDC_ARROW, LoadCursorW, MSG,
     PostMessageW, PostQuitMessage, RegisterClassW, SW_SHOW, SendMessageW, SetWindowTextW, ShowWindow,
-    TranslateMessage, WM_APP, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_SETFONT,
+    TranslateMessage, WM_ACTIVATE, WM_APP, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY,
+    WM_SETFONT,
     WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
@@ -242,13 +243,17 @@ fn launch_game(hwnd: HWND) {
             .env("LARP_DLSS_PATH", layout.bin_dir.join("dlss"))
             .env("LARP_FSR_PATH", layout.bin_dir.join("fsr"))
             .env("LARP_SHADER_REPLACE", layout.bin_dir.join("shader-replace"))
-            .env("LARP_CONTROLS_INI", root.join("controls.ini"))
             .env("LARP_CONTROLS", &input_mode)
             .env("LARP_NO_MODS", "1")
             .env("LARP_DISPLAY_MODE", "borderless")
             .env("LARP_PIPELINE_WAIT_MS", "8")
             .env("LARP_LOG", "info")
             .creation_flags(CREATE_NO_WINDOW);
+
+        let controls_ini = root.join("controls.ini");
+        if controls_ini.is_file() {
+            cmd.env("LARP_CONTROLS_INI", controls_ini);
+        }
 
         if let Ok(log_file) = File::create(&log_path)
             && let Ok(err_file) = log_file.try_clone()
@@ -511,6 +516,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     set_text(hwnd_fsr_lbl, &summary);
                 }
                 _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_ACTIVATE => {
+            if (wparam.0 & 0xFFFF) != 0
+                && let Some(cell) = STATE.get()
+                && let Ok(s) = cell.lock()
+                && s.hwnd_fsr_lbl != 0
+            {
+                let summary = format!("Upscaler: {}", logic::UpscalerStatus::detect(&s.layout.bin_dir).summary());
+                set_text(HWND(s.hwnd_fsr_lbl as _), &summary);
             }
             LRESULT(0)
         }
