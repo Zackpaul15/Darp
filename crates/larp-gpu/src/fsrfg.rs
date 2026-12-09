@@ -44,6 +44,7 @@ use windows::core::Interface;
 use crate::ffx::{self, Header, OK, Resource};
 
 /// `FfxApiCreateContextFramegenerationFlags`.
+const ASYNC_WORKLOAD_SUPPORT: u32 = 1 << 0;
 const MOTION_VECTORS_AT_OUTPUT: u32 = 1 << 1;
 const MOTION_VECTORS_JITTERED: u32 = 1 << 2;
 const DEPTH_INVERTED: u32 = 1 << 3;
@@ -192,9 +193,16 @@ const _: () = {
 
 /// The context's creation flags for these inputs and pictures; a context
 /// is made again when they change.
-pub(crate) fn flags(depth_inverted: bool, vectors_jittered: bool, vectors_at_output: bool, picture: DXGI_FORMAT) -> u32 {
+pub(crate) fn flags(
+    depth_inverted: bool,
+    vectors_jittered: bool,
+    vectors_at_output: bool,
+    picture: DXGI_FORMAT,
+    async_workload: bool,
+) -> u32 {
     let mut flags = 0;
     for (on, flag) in [
+        (async_workload, ASYNC_WORKLOAD_SUPPORT),
         (depth_inverted, DEPTH_INVERTED),
         (vectors_jittered, MOTION_VECTORS_JITTERED),
         (vectors_at_output, MOTION_VECTORS_AT_OUTPUT),
@@ -279,6 +287,8 @@ pub(crate) struct Frame<'a> {
     /// The colour without the interface (`crate::hudless`), read by the
     /// configuration; none: the input stays empty.
     pub hudless: Option<&'a ID3D12Resource>,
+    /// Whether `list` is an async compute command list (`D3D12_COMMAND_LIST_TYPE_COMPUTE`).
+    pub allow_async: bool,
 }
 
 impl Context {
@@ -355,7 +365,7 @@ impl Context {
             generation_callback: std::ptr::null(),
             generation_callback_context: std::ptr::null_mut(),
             enabled: true,
-            allow_async: false,
+            allow_async: f.allow_async,
             hudless: f.hudless.map_or(Resource::NONE, |t| ffx::resource(t, ffx::STATE_COMPUTE_READ)),
             flags: NO_SWAP_CHAIN,
             only_generated: false,

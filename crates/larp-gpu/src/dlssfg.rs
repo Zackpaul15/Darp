@@ -83,13 +83,13 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_FENCE_FLAG_NONE, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
-    D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+    D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_FENCE_FLAG_NONE, D3D12_HEAP_FLAG_NONE,
+    D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
     D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE,
-    D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET,
-    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATES, ID3D12CommandAllocator, ID3D12Fence,
-    ID3D12GraphicsCommandList, ID3D12Resource,
+    D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE,
+    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+    D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+    D3D12_RESOURCE_STATES, ID3D12CommandAllocator, ID3D12Fence, ID3D12GraphicsCommandList, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::IDXGISwapChain3;
@@ -1237,12 +1237,20 @@ struct Presenting {
     present_fence: ID3D12Fence,
     present_sent: u64,
     present_lists: Vec<OwnList>,
+    /// Fence & compute lists for async AMD FSR FG on `Host::fg_compute_queue`.
+    compute_fence: ID3D12Fence,
+    compute_sent: u64,
+    compute_lists: Vec<OwnList>,
+    /// Whether `pictures.kept` / `pictures.generated[0]` were left in `COMMON`
+    /// by the async compute queue (transitioned back to `PICTURE_REST` on `DIRECT`).
+    kept_common: bool,
+    gen_common: bool,
     pictures: Option<Arc<Pictures>>,
     feature: Option<Arc<Feature>>,
     /// What a feature that could not be made was asked for: not asked again.
     refused: Option<Made>,
-    /// Things lists of ours name, each until both fences pass their values.
-    retiring: Vec<(u64, u64, Box<dyn std::any::Any + Send>)>,
+    /// Things lists of ours name, each until all three fences pass their values.
+    retiring: Vec<(u64, u64, u64, Box<dyn std::any::Any + Send>)>,
     /// The pictures still to show of the title's last frame, with their times.
     waiting: VecDeque<(Instant, Shown)>,
     /// The title's last present, and the time between its presents.
@@ -1287,6 +1295,7 @@ impl Presenting {
         // SAFETY: plain object creation.
         let fence = unsafe { host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
         let present_fence = unsafe { host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
+        let compute_fence = unsafe { host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
         Some(Presenting {
             swap_chain: swap_chain.clone(),
             window,
@@ -1296,6 +1305,11 @@ impl Presenting {
             present_fence,
             present_sent: 0,
             present_lists: Vec::new(),
+            compute_fence,
+            compute_sent: 0,
+            compute_lists: Vec::new(),
+            kept_common: false,
+            gen_common: false,
             pictures: None,
             feature: None,
             refused: None,
@@ -1328,6 +1342,10 @@ impl Presenting {
         for place in ran_in_order(self.present_lists.iter().map(|l| l.sent), present_finished) {
             self.present_lists[place].zones.landed();
         }
+        let compute_finished = unsafe { self.compute_fence.GetCompletedValue() };
+        for place in ran_in_order(self.compute_lists.iter().map(|l| l.sent), compute_finished) {
+            self.compute_lists[place].zones.landed();
+        }
     }
 
     /// Records with `record` into a list of ours whose last run has
@@ -1344,8 +1362,9 @@ impl Presenting {
         // SAFETY: our fences.
         let finished = unsafe { self.fence.GetCompletedValue() };
         let present_finished = unsafe { self.present_fence.GetCompletedValue() };
+        let compute_finished = unsafe { self.compute_fence.GetCompletedValue() };
         self.retiring
-            .retain(|(g, p, _)| *g > finished || *p > present_finished);
+            .retain(|(g, p, c, _)| *g > finished || *p > present_finished || *c > compute_finished);
         // (Behind the fence's reading: the list taken below has landed.)
         self.land();
         let index = match self.lists.iter().position(|l| l.sent <= finished) {
@@ -1390,8 +1409,10 @@ impl Presenting {
                 own.zones.close(host, &own.list);
                 own.list.Close()?;
                 // Ensure `queues[GRAPHICS]` never overwrites `pictures.kept` or
-                // `pictures.generated` while `present_queue` is still reading them.
+                // `pictures.generated` while `present_queue` or `fg_compute_queue`
+                // is still reading them.
                 host.wait_graphics_on(&self.present_fence, self.present_sent)?;
+                host.wait_graphics_on(&self.compute_fence, self.compute_sent)?;
                 host.run_own(&own.list, &self.fence, self.sent + 1)
             })()
         };
@@ -1409,10 +1430,89 @@ impl Presenting {
         }
     }
 
+    /// Records with `record` into a COMPUTE list of ours for async AMD FSR FG
+    /// on `Host::fg_compute_queue`, waits for `self.fence >= self.sent` on the
+    /// GPU, executes on `Host::fg_compute_queue`, and signals `self.compute_fence`.
+    fn run_fg_compute(
+        &mut self,
+        host: &Host,
+        name: &'static str,
+        record: impl FnOnce(&ID3D12GraphicsCommandList, &crate::cardzones::OwnerLanded),
+    ) -> bool {
+        // SAFETY: our fences.
+        let finished = unsafe { self.fence.GetCompletedValue() };
+        let present_finished = unsafe { self.present_fence.GetCompletedValue() };
+        let compute_finished = unsafe { self.compute_fence.GetCompletedValue() };
+        self.retiring
+            .retain(|(g, p, c, _)| *g > finished || *p > present_finished || *c > compute_finished);
+        self.land();
+        let index = match self.compute_lists.iter().position(|l| l.sent <= compute_finished) {
+            Some(i) => i,
+            None => {
+                // SAFETY: plain object creation.
+                let made = unsafe {
+                    (|| -> windows::core::Result<OwnList> {
+                        let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE)?;
+                        let list: ID3D12GraphicsCommandList =
+                            host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &allocator, None)?;
+                        list.Close()?;
+                        Ok(OwnList {
+                            allocator,
+                            list,
+                            sent: 0,
+                            zones: Default::default(),
+                        })
+                    })()
+                };
+                match made {
+                    Ok(list) => {
+                        self.compute_lists.push(list);
+                        self.compute_lists.len() - 1
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "frame generation: no host async compute list");
+                        return false;
+                    }
+                }
+            }
+        };
+        let own = &mut self.compute_lists[index];
+        // SAFETY: the list's last run has finished; `record` records into
+        // an open compute list; the list is closed before it runs.
+        let ran = unsafe {
+            (|| -> windows::core::Result<()> {
+                own.allocator.Reset()?;
+                own.list.Reset(&own.allocator, None)?;
+                own.zones.begin(&own.list, name);
+                record(&own.list, &own.zones);
+                own.zones.close(host, &own.list);
+                own.list.Close()?;
+                host.run_fg_compute(
+                    &own.list,
+                    Some((&self.fence, self.sent)),
+                    &self.compute_fence,
+                    self.compute_sent + 1,
+                )
+            })()
+        };
+        match ran {
+            Ok(()) => {
+                self.compute_sent += 1;
+                own.sent = self.compute_sent;
+                true
+            }
+            Err(e) => {
+                own.zones.not_sent();
+                tracing::warn!(error = %e, "frame generation: an async compute list of ours did not run");
+                false
+            }
+        }
+    }
+
     /// Records with `record` into a presentation list of ours whose last run on
-    /// `Host::present_queue` has finished, waits for `self.fence >= self.sent`
-    /// on the GPU, executes on `Host::present_queue`, and signals
-    /// `self.present_fence`.
+    /// `Host::present_queue` has finished, waits for `self.fence` and
+    /// `self.compute_fence` on the GPU, executes on `Host::present_queue`, and
+    /// signals `self.present_fence`.
     fn run_present(
         &mut self,
         host: &Host,
@@ -1422,8 +1522,9 @@ impl Presenting {
         // SAFETY: our fences.
         let finished = unsafe { self.fence.GetCompletedValue() };
         let present_finished = unsafe { self.present_fence.GetCompletedValue() };
+        let compute_finished = unsafe { self.compute_fence.GetCompletedValue() };
         self.retiring
-            .retain(|(g, p, _)| *g > finished || *p > present_finished);
+            .retain(|(g, p, c, _)| *g > finished || *p > present_finished || *c > compute_finished);
         self.land();
         let index = match self.present_lists.iter().position(|l| l.sent <= present_finished) {
             Some(i) => i,
@@ -1468,7 +1569,7 @@ impl Presenting {
                 own.list.Close()?;
                 host.run_present(
                     &own.list,
-                    Some((&self.fence, self.sent)),
+                    &[(&self.fence, self.sent), (&self.compute_fence, self.compute_sent)],
                     &self.present_fence,
                     self.present_sent + 1,
                 )
@@ -1488,10 +1589,10 @@ impl Presenting {
         }
     }
 
-    /// Keeps `thing` until every list of ours submitted so far on both queues
+    /// Keeps `thing` until every list of ours submitted so far on all queues
     /// has finished.
     fn retire(&mut self, thing: Box<dyn std::any::Any + Send>) {
-        self.retiring.push((self.sent, self.present_sent, thing));
+        self.retiring.push((self.sent, self.present_sent, self.compute_sent, thing));
     }
 
     /// Shows one of our pictures: put into the swap chain's buffer on a
@@ -1515,7 +1616,19 @@ impl Presenting {
             && crate::planes::aspect_viewport(size).is_none();
         // The layer's panel over the picture, if one shows: its buffer.
         let mut panel = None;
+        let from_common = match shown {
+            Shown::Kept => std::mem::take(&mut self.kept_common),
+            Shown::Generated(0) => std::mem::take(&mut self.gen_common),
+            Shown::Generated(_) => false,
+        };
         let ran = self.run_present(host, CARD_SHOWN, |list, _| {
+            if from_common {
+                // SAFETY: `source` was left in `COMMON` by async compute FG;
+                // promote back to `PICTURE_REST` on this DIRECT present list.
+                unsafe {
+                    list.ResourceBarrier(&[transition(source, D3D12_RESOURCE_STATE_COMMON, PICTURE_REST)]);
+                }
+            }
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
             let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
                 if *state != next {
@@ -1587,13 +1700,14 @@ impl Presenting {
         }
     }
 
-    /// Waits until every list of ours has run on both queues (bounded: a
+    /// Waits until every list of ours has run on all queues (bounded: a
     /// removed device never signals).
     fn wait(&self) {
         let until = Instant::now() + Duration::from_secs(2);
         // SAFETY: our fences.
         while (unsafe { self.fence.GetCompletedValue() } < self.sent
-            || unsafe { self.present_fence.GetCompletedValue() } < self.present_sent)
+            || unsafe { self.present_fence.GetCompletedValue() } < self.present_sent
+            || unsafe { self.compute_fence.GetCompletedValue() } < self.compute_sent)
             && Instant::now() < until
         {
             std::thread::sleep(Duration::from_micros(200));
@@ -1623,6 +1737,8 @@ impl Presenting {
         };
         let kept = texture(&desc, PICTURE_REST)?;
         let generated = (0..count).map(|_| texture(&desc, PICTURE_REST)).collect::<Option<Vec<_>>>()?;
+        self.kept_common = false;
+        self.gen_common = false;
         // As the title's, less what only its own use needs: a copy is
         // written by copies and read by the draw.
         let over = over_descs
@@ -2212,15 +2328,20 @@ pub(crate) fn present(
     }
     let failed = &FAILED[generator.index()];
     let picture = (size[0], size[1], format.0);
+    let async_fsr = generator == Generator::Fsr && host.is_amd();
     let wanted = Made {
         generator,
         picture,
         render: inputs.render,
         flags: match generator {
             Generator::Dlss | Generator::Mvfg => 0,
-            Generator::Fsr | Generator::Ditto => {
-                crate::fsrfg::flags(inputs.depth_inverted, inputs.vectors_jittered, inputs.vectors_at_output, format)
-            }
+            Generator::Fsr | Generator::Ditto => crate::fsrfg::flags(
+                inputs.depth_inverted,
+                inputs.vectors_jittered,
+                inputs.vectors_at_output,
+                format,
+                async_fsr,
+            ),
         },
     };
     if p.refused == Some(wanted) {
@@ -2245,7 +2366,9 @@ pub(crate) fn present(
     // The colour without the interface is only wanted where the interface is no
     // plane of the present ([`crate::hudless`]).
     let hudless = if over.is_empty() { hudless } else { None };
-    let ran = p.run(host, CARD_KEPT, |list, zones| {
+    let kept_was_common = std::mem::take(&mut p.kept_common);
+    let gen_was_common = std::mem::take(&mut p.gen_common);
+    let mut ran = p.run(host, CARD_KEPT, |list, zones| {
         if feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
             feature = made.clone().flatten();
@@ -2255,6 +2378,8 @@ pub(crate) fn present(
         // one does (`crate::barriers::bracket`); our pictures and copies in
         // their states of rest, which they are left in.
         unsafe {
+            let kept_before = if kept_was_common { D3D12_RESOURCE_STATE_COMMON } else { PICTURE_REST };
+            let gen_before = if gen_was_common { D3D12_RESOURCE_STATE_COMMON } else { PICTURE_REST };
             let (mut read, mut unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE);
             for plane in over {
                 let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_COPY_SOURCE);
@@ -2262,7 +2387,7 @@ pub(crate) fn present(
                 unread.extend(from);
             }
             crate::barriers::record_textures(list, &read);
-            list.ResourceBarrier(&[transition(&pictures.kept, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            list.ResourceBarrier(&[transition(&pictures.kept, kept_before, D3D12_RESOURCE_STATE_COPY_DEST)]);
             list.CopyResource(&pictures.kept, &shown.texture);
             for ((ours, _), plane) in pictures.over.iter().zip(over) {
                 list.ResourceBarrier(&[transition(ours, OVER_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
@@ -2279,7 +2404,11 @@ pub(crate) fn present(
                 let to_write: Vec<_> = pictures
                     .generated
                     .iter()
-                    .map(|g| transition(g, PICTURE_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
+                    .enumerate()
+                    .map(|(i, g)| {
+                        let before = if i == 0 { gen_before } else { PICTURE_REST };
+                        transition(g, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+                    })
                     .collect();
                 list.ResourceBarrier(&to_write);
                 // The colour without the interface, read by the evaluation
@@ -2290,6 +2419,12 @@ pub(crate) fn present(
                         D3D12_RESOURCE_STATE_COPY_DEST,
                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                     )]);
+                }
+                if async_fsr {
+                    // Async AMD FSR FG runs on `Host::fg_compute_queue` below;
+                    // leave `kept`, `generated[0]`, and `hudless` in compute states
+                    // so `queues[GRAPHICS]` can start frame N+1 immediately.
+                    return;
                 }
                 zones.mark(list, feature.made_for.generator.card_name());
                 match &feature.of {
@@ -2345,6 +2480,7 @@ pub(crate) fn present(
                             right,
                             forward,
                             hudless: hudless.as_ref(),
+                            allow_async: false,
                         };
                         failure = context.generate(list, &frame).err();
                         if let (None, Some(bare)) = (&failure, bare) {
@@ -2387,10 +2523,64 @@ pub(crate) fn present(
                         D3D12_RESOURCE_STATE_COPY_DEST,
                     )]);
                 }
+            } else if gen_was_common {
+                list.ResourceBarrier(&[transition(&pictures.generated[0], D3D12_RESOURCE_STATE_COMMON, PICTURE_REST)]);
             }
             list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
         }
     });
+    if ran && async_fsr
+        && let Some(feature_ref) = &feature
+        && let Of::Fsr(context) = &feature_ref.of
+    {
+        let [right, up, forward, position] = view.axes();
+        let frame = crate::fsrfg::Frame {
+            swap_chain,
+            depth: &inputs.copies.depth,
+            vectors: &inputs.copies.vectors,
+            picture: &pictures.kept,
+            output: &pictures.generated[0],
+            size,
+            format,
+            render: inputs.render,
+            jitter: inputs.jitter,
+            vectors_scale: inputs.vectors_scale,
+            planes: inputs.planes,
+            fov: inputs.fov,
+            frame_ms,
+            reset,
+            position,
+            up,
+            right,
+            forward,
+            hudless: hudless.as_ref(),
+            allow_async: true,
+        };
+        let compute_ran = p.run_fg_compute(host, feature_ref.made_for.generator.card_name(), |list, _| {
+            failure = context.generate(list, &frame).err();
+            // SAFETY: open compute list; transition outputs to `COMMON`
+            // (valid on COMPUTE and DIRECT) and restore `hudless` to `COPY_DEST`.
+            unsafe {
+                list.ResourceBarrier(&[
+                    transition(&pictures.generated[0], D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON),
+                    transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON),
+                ]);
+                if let Some(hudless) = &hudless {
+                    list.ResourceBarrier(&[transition(
+                        hudless,
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                    )]);
+                }
+            }
+        });
+        if compute_ran {
+            p.kept_common = true;
+            p.gen_common = true;
+        } else {
+            ran = false;
+        }
+    }
     // What the list names, until it has run.
     p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
     match made {

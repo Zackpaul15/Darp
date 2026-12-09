@@ -115,6 +115,9 @@ pub(crate) struct Host {
     present_queue: ID3D12CommandQueue,
     present_fence: ID3D12Fence,
     present_fence_value: std::sync::atomic::AtomicU64,
+    /// Dedicated high-priority COMPUTE queue for async AMD FSR frame
+    /// generation on hardware ACEs, overlapping FG with frame N+1 on graphics.
+    fg_compute_queue: ID3D12CommandQueue,
     /// Waited on under the submission lock, for `fences[GRAPHICS]`.
     event: HANDLE,
     /// The size of a render target descriptor, for the slots of the
@@ -2425,6 +2428,18 @@ fn create() -> windows::core::Result<Host> {
                 })
             })?;
         let present_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+        let fg_compute_queue: ID3D12CommandQueue = device
+            .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                Priority: D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0,
+                ..Default::default()
+            })
+            .or_else(|_| {
+                device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                    ..Default::default()
+                })
+            })?;
         let event = CreateEventW(None, false, false, None)?;
         let rtv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
@@ -2479,6 +2494,7 @@ fn create() -> windows::core::Result<Host> {
             present_queue,
             present_fence,
             present_fence_value: std::sync::atomic::AtomicU64::new(0),
+            fg_compute_queue,
             event,
             rtv_size,
             messages,
@@ -9934,24 +9950,47 @@ impl Host {
 
     /// Runs `list`, a closed presentation copy list of frame generation's
     /// (`crate::dlssfg::Presenting::show`), on the dedicated high-priority
-    /// present queue after waiting for `wait_fence` (if any), and signals
+    /// present queue after waiting for `wait_fences`, and signals
     /// `signal_fence` with `signal_value` behind it.
     pub(crate) fn run_present(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        wait_fences: &[(&ID3D12Fence, u64)],
+        signal_fence: &ID3D12Fence,
+        signal_value: u64,
+    ) -> windows::core::Result<()> {
+        // SAFETY: a closed list, our present queue and caller fences.
+        unsafe {
+            for &(wf, wv) in wait_fences {
+                if wv > 0 {
+                    self.present_queue.Wait(wf, wv)?;
+                }
+            }
+            self.present_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+            self.present_queue.Signal(signal_fence, signal_value)?;
+        }
+        Ok(())
+    }
+
+    /// Runs `list`, a closed COMPUTE command list for async AMD FSR frame
+    /// generation (`crate::dlssfg`), on `fg_compute_queue` (AMD ACEs) after
+    /// waiting on `wait_fence`, and signals `signal_fence` with `signal_value`.
+    pub(crate) fn run_fg_compute(
         &self,
         list: &ID3D12GraphicsCommandList,
         wait_fence: Option<(&ID3D12Fence, u64)>,
         signal_fence: &ID3D12Fence,
         signal_value: u64,
     ) -> windows::core::Result<()> {
-        // SAFETY: a closed list, our present queue and caller fences.
+        // SAFETY: a closed compute list, our async compute queue and caller fences.
         unsafe {
             if let Some((wf, wv)) = wait_fence
                 && wv > 0
             {
-                self.present_queue.Wait(wf, wv)?;
+                self.fg_compute_queue.Wait(wf, wv)?;
             }
-            self.present_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
-            self.present_queue.Signal(signal_fence, signal_value)?;
+            self.fg_compute_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+            self.fg_compute_queue.Signal(signal_fence, signal_value)?;
         }
         Ok(())
     }

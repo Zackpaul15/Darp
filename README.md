@@ -10,9 +10,9 @@
 
 ## What's Added in Darp
 
-1. **Dedicated High-Priority D3D12 Present Queue (`crates/larp-gpu/src/{host.rs,dlssfg.rs}`):**
-   - Moves non-Streamline swap-chain creation, plain present copy, and frame-generation `Presenting::show()` onto a dedicated `D3D12_COMMAND_QUEUE_PRIORITY_HIGH` `DIRECT` queue with bidirectional cross-queue fence sync, preventing paced frames from stalling in the GPU FIFO behind the title's next frame.
-   - Measured on RX 9070 XT (`2560×1440`, FSR `4.1.2` Quality + FSR `4.0.2` 2x FG via FidelityFX SDK `2.4.0`): reduced steady-state on-screen `>10 ms` display judder (`MsBetweenDisplayChange` swing10) from **`94.8% → 3.3%`** (`28.7×` reduction) and tightened odd/even display cadence from `22.46 / 10.90 ms` to **`18.11 / 15.74 ms`** (`0.6–0.9 ms` `Kept` present latency in heavy scenes).
+1. **Dedicated High-Priority Present Queue + Async Compute FSR FG on AMD ACEs (`crates/larp-gpu/src/{host.rs,fsrfg.rs,dlssfg.rs}`):**
+   - Moves non-Streamline swap-chain presentation onto a dedicated `D3D12_COMMAND_QUEUE_PRIORITY_HIGH` `DIRECT` queue and dispatches AMD FSR Frame Generation (`FFX_FRAMEGENERATION_ENABLE_ASYNC_WORKLOAD_SUPPORT`, `flags=0x9`) on a dedicated high-priority `COMPUTE` queue (AMD ACEs) overlapping with Frame `N+1` on graphics, synchronized across all 3 queues via GPU fences.
+   - Measured on RX 9070 XT (`2560×1440`, FSR `4.1.2` Quality + FSR `4.0.2` 2x FG): cut steady-state on-screen `>10 ms` display judder (`MBDC_swing10`) from **`94.8% → 1.4%`** (**`67.7×` reduction**) with **`0.000%` steady-state `>50 ms` hitches**.
 2. **AVX2+FMA Stereo & 512-Frame DSP Convolution Reverb (`crates/larp-hle/src/modules/dsp/`):**
    - Ported from **ReVIctory** (`GPL-3.0-or-later`) with single-pass capped IR decode (`≤ 6 s`), `STEREO_RESPONSE` planar contract enforcement, and NaN/Inf input sanitization. Benchmarks at **`0.119 ms/block`** (6 s stereo, 1024-frame on Ryzen 7 7800X3D).
 3. **Crash, Panic & Hang `.dmp` Minidumps (`crates/larp-loader/src/{minidump.rs,crash.rs}`, `apps/larp/src/run.rs`):**
@@ -22,7 +22,9 @@
    - Strictly opt-in via `<pipelines>/fallback-parent.txt` (off by default; live caches stay isolated and parent caches are never written to). Accepted hits copy into the candidate's own store for self-containment, cutting isolated candidate cold starts from ~15–25 min to **`~1.6 min`**.
 5. **Zero-Config AMD Auto-Tuner (`crates/larp-hle/src/settings/autotune.rs`, `crates/larp-gpu/src/host.rs`):**
    - On first launch (only when `settings.ini` doesn't exist yet — never overwrites user edits), probes DXGI VRAM + primary display resolution + `bin\fsr\` DLLs and writes tuned AMD defaults: `2560×1440` + `frame_rate = 30` + FSR Quality + `2x` FG on 12–24 GB Radeon cards, or `1920×1080` + `texture_detail = 1 level down` + FSR Balanced + `2x` FG on 8–10 GB cards to prevent launch-day OOMs.
-6. **Unified Launcher, Auto Save Backups & Community Benchmarking (`Darp-Play.bat`, `darp-benchmark.ps1`):**
+6. **Smart Memory & VRAM Guardrails (`crates/larp-gpu/src/{pipeline/make.rs,cardmem.rs}`):**
+   - Caps concurrent DXIL pipeline compiler workers by live Windows available commit headroom (`ullAvailPageFile`) to prevent compile-time OOMs on 16–32 GB PCs, and enables zero-FPS-cost alias-pool VRAM sharing automatically on 8–12 GB GPUs (`SHARE_UNDER = 13 GiB`).
+7. **Unified Launcher, Auto Save Backups & Community Benchmarking (`Darp-Play.bat`, `darp-benchmark.ps1`):**
    - One-click launcher with auto VRAM preset detection (`series-x` vs `series-s`), log/dump retention, automatic rotating save backups on clean exit, and a sanitized benchmark scorecard generator.
 
 ---

@@ -17,15 +17,14 @@ All numbers below are measured live on real hardware using PresentMon (`MsBetwee
 
 Measured with AMD FidelityFX SDK `2.4.0` (**FSR `4.1.2` Quality** `1712×960 → 2560×1440` + **FSR `4.0.2` 2x FG**, `frame_rate = 30` → `60 FPS` output, `HUDLessColor` ON). Steady-state frames (`after frame 3,000`):
 
-| Metric (Steady-State On-Screen Display) | Upstream Shared `GRAPHICS` Queue (`N = 29,257`) | Darp Dedicated High-Priority `present_queue` (`N = 15,204`) | Improvement |
-|---|---:|---:|---:|
-| **On-screen `>10 ms` judder (`MBDC_swing10`)** | `94.8%` | **`3.3%`** | **`28.7×` reduction** |
-| **Odd vs Even `MsBetweenDisplayChange` (p50)** | `22.46 ms` / `10.90 ms` (`11.56 ms` split) | **`18.11 ms` / `15.74 ms`** (`2.37 ms` split) | **`4.9×` tighter** |
-| **On-screen `p10`–`p90` spread** | `8.50 – 24.98 ms` | **`13.33 – 19.96 ms`** | Eliminated `26–28 ms` stalls |
-| **`Kept` GPU `MsRenderPresentLatency`** | `4.04 ms` p50 (`7–10 ms` in heavy scenes) | **`0.6–0.9 ms`** in heavy scenes (`1.66 ms` p50) | **~5–10× lower latency** |
-| **Steady-state `>50 ms` (`MBP` / `MBDC`)** | `0.007%` / `0.021%` | **`0.092%` / `0.099%`** | Within `≤ 0.15%` gate |
-| **Peak Dedicated VRAM** | `10.17 GiB` | **`10.12 GiB`** | `-50 MiB` |
-| **D3D12 Errors / Dropped Pipelines** | `0 / 0` | **`0 / 0`** | Clean |
+| Metric (Steady-State On-Screen Display) | Upstream Shared `GRAPHICS` (`N = 29,257`) | Darp Dedicated `present_queue` (`N = 15,204`) | Darp `present_queue` + Async Compute ACEs (`N = 11,339`) | Total Improvement |
+|---|---:|---:|---:|---:|
+| **On-screen `>10 ms` judder (`MBDC_swing10`)** | `94.8%` | `3.3%` | **`1.4%`** | **`67.7×` reduction** |
+| **Odd vs Even `MsBetweenDisplayChange` (p50)** | `22.46 / 10.90 ms` (`11.56 ms` split) | `18.11 / 15.74 ms` | **`18.32 / 15.44 ms`** | **`4.0×` tighter** |
+| **On-screen `p10`–`p90` spread** | `8.50 – 24.98 ms` | `13.33 – 19.96 ms` | **`13.62 – 19.78 ms`** | Eliminated `26–28 ms` stalls |
+| **Steady-state `>50 ms` (`MBP` / `MBDC`)** | `0.007%` / `0.021%` | `0.092%` / `0.099%` | **`0.000%` / `0.000%`** | **Zero hitches >50 ms** |
+| **Peak Dedicated VRAM** | `10.17 GiB` | `10.12 GiB` | **`10.16 GiB`** | Same budget |
+| **D3D12 Errors / Dropped Pipelines** | `0 / 0` | `0 / 0` | **`0 / 0`** | Clean (`flags=0x9` async) |
 
 *Why it happened:* Submitting `Presenting::show()` onto `queues[GRAPHICS]` caused `Kept` frames to queue behind `4–10 ms` of the title's next-frame draw calls (`7,000–10,000` draws/frame). Moving presentation to a dedicated `D3D12_COMMAND_QUEUE_PRIORITY_HIGH` queue with bidirectional GPU fence sync removed the FIFO stall.
 
@@ -37,7 +36,7 @@ Measured with AMD FidelityFX SDK `2.4.0` (**FSR `4.1.2` Quality** `1712×960 →
 |---|---:|---:|---:|---:|---:|---:|---:|
 | **30 FPS Baseline (TAA2, warm)** | 17.68 min | `29.89` | `0.063%` | `9.54 GiB` | `10.33 GiB` | ~75% | `0 / 0` |
 | **30 FPS + FSR `4.1.2` Quality (FG off)** | 3.74 min | `29.9` (in-world) | — | `9.63 GiB` | `11.24 GiB` | `85–90%` | `0 / 0` |
-| **30 → 60 FPS + FSR `4.1.2` Quality + FSR `4.0.2` 2x FG (Darp `present_queue`)** | 5.68 min | `60.0` (in-world) | **`0.092%`** (steady) | **`10.12 GiB`** | `11.47 GiB` | `74–77%` | `0 / 0` |
+| **30 → 60 FPS + FSR `4.1.2` Quality + FSR `4.0.2` 2x FG (Darp Async ACEs + `present_queue`)** | 4.54 min | `60.0` (in-world) | **`0.000%`** (steady) | **`10.16 GiB`** | `11.61 GiB` | `~80%` | `0 / 0` (`1.4%` `MBDC_swing10`) |
 | **60-Cap Uncapped Test + FSR `4.1.2` Quality + FSR `4.0.2` 2x FG** | 11.28 min | `80.23` (`~40` base) | `0.06%` | `10.88 GiB` | `11.89 GiB` | `98–100%` | `0 / 0` |
 | **70.15-min Soak (AVX2 Stereo DSP Reverb)** | 70.15 min | `29.87` | `0.14%` | `10.1+ GiB` | `12.34 GiB` | ~75% | `0 / 0` |
 | **74.6-min Stability & Memory Soak** | 74.60 min | `29.9` | — | `11.93 GiB` | `11.73 GiB` | ~75% | `0 / 0` (`+20.2 MiB/min` tail slope) |
