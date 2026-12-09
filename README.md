@@ -28,6 +28,10 @@
    - Pure-Rust dark-mode launcher (`apps/darp-launcher/`) with DXGI GPU/VRAM detection, FSR/DLSS DLL status check, native folder picker, automatic log/dump retention, clean-exit rotating save backups, and `tools\darp-benchmark.ps1` for sanitized scorecards.
 8. **Upstream AMD Fixes Backported:**
    - `v_rcp_f32` nearest-reciprocal rounding before rounding ops (`larpcity/larp#3251` by `aptenstudio`, fixes 4×4 SSR reflection blocks) and graphics-queue copy-fence wait before sparse tile unmaps (`larpcity/larp#3535` / `#2378`).
+9. **Streaming, Barrier & Draw-Path Optimizations (Zero New Env Switches):**
+   - **Lock-Free Parallel DirectStorage I/O (`crates/larp-hle/src/modules/dstorage.rs`):** Companion `FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS` handles with per-worker manual-reset Win32 events so streaming threads bypass the kernel `FILE_OBJECT` lock (transparent `seek_read` fallback).
+   - **AVX2 8-Lane BCPack Texture Decompression (`crates/larp-formats/src/bcpack/avx2.rs`):** Runtime-detected AVX2 rANS payload decoding with automatic scalar fallback.
+   - **Order-Preserving Barrier & Draw-Path Fast Paths (`barriers.rs`, `draw.rs`, `amdgen.rs`):** Adjacent-identical `D3D12_GLOBAL_BARRIER` deduplication per `Barrier()` call, single `staged_record` seqlock read per descriptor table slot, and discrete AMD RDNA 1–4 PCI ID render-device logging.
 
 ---
 
@@ -110,6 +114,6 @@ Darp stands on the shoulders of the upstream compatibility-layer community:
 - **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and contributors (`GPL-3.0-or-later`).
 - **[Darner](https://github.com/tyr0nsur/Darner)** and contributors (`GPL-3.0-or-later`) for DualSense HID, prompts, `nv-profile`, HDR10, exposure, AMD `amdxc64` workarounds, phone audio, and direct mouse camera.
 - **[XCL](https://github.com/ivall/xcl)** by ivall and contributors (`GPL-2.0-only`) as behavioral reference.
-- **Community Forks & AMD RDNA Contributors:** `@iceboerg00`, `@Bov3rs` (`larp-amd`), `@Zelbrad` (`VIda-LARP`), `@StormicK` / `@MrStuffnStuff` (`larp-amd-linux`), and all upstream LarpCity contributors.
+- **Community Forks & AMD RDNA Contributors:** `@iceboerg00`, `@Bov3rs` (`larp-amd`), `@Zelbrad` (`VIda-LARP`), `@StormicK` / `@MrStuffnStuff` (`larp-amd-linux`), **[LovelyCrybaby/thanos-larp](https://github.com/LovelyCrybaby/thanos-larp)** / Gimzzy / Texbirds (overlapped DirectStorage I/O, AVX2 BCPack rANS, RDNA PCI ID table, `GPL-3.0-or-later`), **[AGVibecoder/Kestrel](https://github.com/AGVibecoder/Kestrel)** (global barrier dedup & single-seqlock draw-path inspiration, `GPL-3.0-or-later`), and all upstream LarpCity contributors.
 
 Licensed under **GPL-3.0-or-later**. See [LICENSE](LICENSE).
