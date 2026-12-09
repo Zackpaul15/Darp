@@ -31,7 +31,7 @@
 
 ---
 
-## Quick Start (2 Steps — Zero Manual DLL Hunting)
+## Quick Start (2 Steps)
 
 Darp works **immediately out of the box** with zero extra downloads — and AMD users get **1-click FSR 4.0 / 3.1 installation** built right into the launcher.
 
