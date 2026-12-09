@@ -169,56 +169,60 @@ fn combo_index(hwnd: HWND) -> isize {
 }
 
 fn launch_game(hwnd: HWND) {
-    let (root, layout, game_dir, preset, input_mode, hwnd_play, hwnd_status) = {
+    let setup = {
         let mut s = STATE.get().unwrap().lock().unwrap();
         if s.running {
             return;
         }
+        let hwnd_status = HWND(s.hwnd_status as _);
         let Some(gd) = s.game_dir.clone() else {
-            set_text(HWND(s.hwnd_status as _), "Please select your unpacked game folder first.");
+            drop(s);
+            set_text(hwnd_status, "Please select your unpacked game folder first.");
             return;
         };
         let game_exe = logic::game_exe_path(&gd);
         if !game_exe.is_file() {
-            set_text(
-                HWND(s.hwnd_status as _),
-                "game_scarlett_master.exe not found in selected folder.",
-            );
+            drop(s);
+            set_text(hwnd_status, "game_scarlett_master.exe not found in selected folder.");
             return;
         }
         let larp_exe = s.layout.bin_dir.join("larp.exe");
         if !larp_exe.is_file() {
-            set_text(HWND(s.hwnd_status as _), "larp.exe is missing from this Darp folder.");
+            drop(s);
+            set_text(hwnd_status, "larp.exe is missing from this Darp folder.");
             return;
         }
-        let preset_idx = combo_index(HWND(s.hwnd_preset as _));
+        let hwnd_preset = HWND(s.hwnd_preset as _);
+        let hwnd_input = HWND(s.hwnd_input as _);
         let auto_preset = s
             .gpu
             .as_ref()
             .map_or("series-s", |g| logic::recommended_preset(g.vram_mib));
-        let preset = match preset_idx {
-            1 => "series-x",
-            2 => "series-s",
-            _ => auto_preset,
-        }
-        .to_owned();
-        let input_mode = match combo_index(HWND(s.hwnd_input as _)) {
-            1 => "mnk",
-            2 => "pad",
-            _ => "auto",
-        }
-        .to_owned();
         s.running = true;
         (
             s.root.clone(),
             s.layout.clone(),
             gd,
-            preset,
-            input_mode,
+            hwnd_preset,
+            hwnd_input,
+            auto_preset,
             HWND(s.hwnd_play as _),
-            HWND(s.hwnd_status as _),
+            hwnd_status,
         )
     };
+    let (root, layout, game_dir, hwnd_preset, hwnd_input, auto_preset, hwnd_play, hwnd_status) = setup;
+    let preset = match combo_index(hwnd_preset) {
+        1 => "series-x",
+        2 => "series-s",
+        _ => auto_preset,
+    }
+    .to_owned();
+    let input_mode = match combo_index(hwnd_input) {
+        1 => "mnk",
+        2 => "pad",
+        _ => "auto",
+    }
+    .to_owned();
 
     unsafe {
         let _ = EnableWindow(hwnd_play, false);
@@ -490,16 +494,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             match id {
                 ID_BROWSE_BTN => {
                     if let Some(dir) = pick_folder(hwnd) {
-                        let mut s = STATE.get().unwrap().lock().unwrap();
                         let valid = logic::game_exe_path(&dir).is_file();
-                        set_text(HWND(s.hwnd_game as _), &dir.to_string_lossy());
-                        if valid {
-                            let _ = logic::write_game_dir(&s.root, &dir);
-                            s.game_dir = Some(dir);
-                            set_text(HWND(s.hwnd_status as _), "Game folder saved.");
-                        } else {
-                            set_text(HWND(s.hwnd_status as _), "Selected folder does not contain game_scarlett_master.exe.");
-                        }
+                        let (hwnd_game, hwnd_status, status_msg) = {
+                            let mut s = STATE.get().unwrap().lock().unwrap();
+                            let msg = if valid {
+                                let _ = logic::write_game_dir(&s.root, &dir);
+                                s.game_dir = Some(dir.clone());
+                                "Game folder saved."
+                            } else {
+                                "Selected folder does not contain game_scarlett_master.exe."
+                            };
+                            (HWND(s.hwnd_game as _), HWND(s.hwnd_status as _), msg)
+                        };
+                        set_text(hwnd_game, &dir.to_string_lossy());
+                        set_text(hwnd_status, status_msg);
                     }
                 }
                 ID_PLAY_BTN => launch_game(hwnd),
@@ -587,19 +595,30 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_ACTIVATE => {
-            if (wparam.0 & 0xFFFF) != 0
-                && let Some(cell) = STATE.get()
-                && let Ok(s) = cell.lock()
-                && s.hwnd_fsr_lbl != 0
-            {
-                let status = logic::UpscalerStatus::detect(&s.layout.bin_dir);
-                let summary = format!("Upscaler: {}", status.summary());
-                set_text(HWND(s.hwnd_fsr_lbl as _), &summary);
-                if s.hwnd_fsr_btn != 0 {
-                    set_text(
-                        HWND(s.hwnd_fsr_btn as _),
-                        if status.fsr_fg { "Open FSR Folder" } else { "Install FSR 4" },
-                    );
+            if (wparam.0 & 0xFFFF) != 0 {
+                // Release `STATE` lock BEFORE calling `set_text`: `SetWindowTextW`
+                // synchronously sends `WM_CTLCOLORSTATIC`, which locks `STATE`.
+                let info = STATE.get().and_then(|cell| {
+                    let s = cell.lock().ok()?;
+                    if s.hwnd_fsr_lbl == 0 {
+                        return None;
+                    }
+                    Some((
+                        s.layout.bin_dir.clone(),
+                        HWND(s.hwnd_fsr_lbl as _),
+                        s.hwnd_fsr_btn,
+                    ))
+                });
+                if let Some((bin_dir, hwnd_fsr_lbl, hwnd_fsr_btn)) = info {
+                    let status = logic::UpscalerStatus::detect(&bin_dir);
+                    let summary = format!("Upscaler: {}", status.summary());
+                    set_text(hwnd_fsr_lbl, &summary);
+                    if hwnd_fsr_btn != 0 {
+                        set_text(
+                            HWND(hwnd_fsr_btn as _),
+                            if status.fsr_fg { "Open FSR Folder" } else { "Install FSR 4" },
+                        );
+                    }
                 }
             }
             LRESULT(0)
