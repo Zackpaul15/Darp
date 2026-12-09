@@ -24,8 +24,8 @@
    - On first launch (only when `settings.ini` doesn't exist yet — never overwrites user edits), probes DXGI VRAM + primary display resolution + `bin\fsr\` DLLs and writes tuned AMD defaults: `2560×1440` + `frame_rate = 30` + FSR Quality + `2x` FG on 16 GB+ Radeon cards, `2560×1440` + FSR Balanced + `2x` FG on 12 GB cards, or `1920×1080` + `texture_detail = 1 level down` + FSR Balanced + `2x` FG on 8–10 GB cards *(unit-tested; 8–12 GB hardware telemetry welcome)*.
 6. **Smart Memory & VRAM Guardrails (`crates/larp-gpu/src/{pipeline/make.rs,cardmem.rs}`):**
    - Caps concurrent DXIL pipeline compiler workers by live Windows available commit headroom (`ullAvailPageFile`) to help prevent compile-time OOMs on 16–32 GB PCs, and enables alias-pool VRAM sharing automatically on 8–12 GB GPUs (`SHARE_UNDER = 13 GiB`, `LARP_ALIAS_SHARE=0` to opt out; awaiting 12 GB hardware telemetry).
-7. **Native Windows GUI Launcher (`Darp.exe`), Auto Save Backups & Community Benchmarking:**
-   - Pure-Rust dark-mode launcher (`apps/darp-launcher/`) with DXGI GPU/VRAM detection, FSR/DLSS DLL status check, native folder picker, automatic log/dump retention, clean-exit rotating save backups, and `tools\darp-benchmark.ps1` for sanitized scorecards.
+7. **Native Royal Purple GUI Launcher (`Darp.exe`), Unified F9 HUD & Community Benchmarking:**
+   - Pure-Rust Royal Purple dark-glass launcher (`apps/darp-launcher/`) with DXGI GPU/VRAM detection, 1-click **Install FSR 4**, live **Cache Status**, **Zip Logs (Bug Report)**, **Check Updates**, automatic log/dump retention, and clean-exit rotating save backups — paired with a matching Royal Purple dark-glass **F9** performance HUD (`Mini` / `Medium` / `Full` with live frame-time graph, VRAM pool breakdown, CPU/GPU/RAM/Session telemetry) and `tools\darp-benchmark.ps1` for sanitized scorecards.
 8. **Upstream AMD Fixes Backported:**
    - `v_rcp_f32` nearest-reciprocal rounding before rounding ops (`larpcity/larp#3251` by `aptenstudio`, fixes 4×4 SSR reflection blocks) and graphics-queue copy-fence wait before sparse tile unmaps (`larpcity/larp#3535` / `#2378`).
 9. **Streaming, Barrier & Draw-Path Optimizations (Zero New Env Switches):**
@@ -45,7 +45,7 @@ Darp works **immediately out of the box** with zero extra downloads — and AMD 
      ```text
      C:\Darp\
        Darp.exe             <- Double-click this to launch
-       bin\larp.exe         <- Runtime + shader-replace\
+       bin\darp-core.exe    <- Runtime + shader-replace\
        bin\fsr\             <- Filled automatically by the "Install FSR 4" button
        bin\dlss\            <- Optional (NVIDIA): drop nvngx_dlss.dll here
        cache\  data\  logs\ <- Created & managed automatically
@@ -78,14 +78,14 @@ cd Darp
 
 - **Live In-Game Menu (`F10`):** Resolution, upscaler & scale, frame generation, HDR10 / exposure, controls editor, and 11-language UI localisation.
 - **Inputs & Camera:** Direct 1:1 mouse camera, Raw Input, world-map mouse, first-person toggle (`F7`), keyboard driving, and native DualSense / DualShock 4 HID (USB & Bluetooth) with keycap/button prompts.
-- **Diagnostics:** Perf overlay (`F9`), sanitized log packager (`larp.exe zip-logs`), and crash/hang `.dmp` minidumps in `logs\`.
+- **Diagnostics:** Royal Purple dark-glass perf overlay (`F9`: `Mini` / `Medium` / `Full`), sanitized log packager (`Darp.exe` → **Zip Logs** or `bin\darp-core.exe zip-logs`), and crash/hang `.dmp` minidumps in `logs\`.
 
 | Guide | What It Covers |
 |---|---|
 | **[Verified Benchmarks](docs/benchmarks.md)** | Measured RX 9070 XT PresentMon display pacing (`94.8% → 1.4%` judder), VRAM/RAM soaks, DSP & cache numbers |
 | **[Setup & Quick Start](docs/setup-and-quickstart.md)** | Folder layout, `nv-profile`, VRAM presets, laptop iGPU fix, save migration, Streamline FG |
 | **[Controls & Input](docs/controls-and-input.md)** | Mouse & keyboard, custom [`controls.example.ini`](docs/controls.example.ini), DualSense HID, `mods\` |
-| **[CLI & Environment Variables](docs/environment-variables.md)** | Every `larp.exe` command and `LARP_*` switch |
+| **[CLI & Environment Variables](docs/environment-variables.md)** | Every `darp-core.exe` CLI command and `LARP_*` switch |
 | **[Troubleshooting & Crashes](docs/troubleshooting-and-crashes.md)** | Common exit codes, AMD/NVIDIA driver fixes, VRAM tuning |
 | **[FAQ](docs/faq.md)** | Architecture notes, RT/resolution defaults, common Q&A |
 

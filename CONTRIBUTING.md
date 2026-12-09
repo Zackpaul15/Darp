@@ -33,7 +33,7 @@ Thank you for helping improve **Darp**! Whether you're submitting a Rust PR, tes
 - **Hardware Benchmarks (especially 8–12 GB Radeon GPUs):**
   Run `.\tools\darp-benchmark.ps1 -DarpDir C:\Darp -Label my-gpu` and open an issue with the generated sanitized `BENCHMARK.md` scorecard. Real telemetry on RX 6000 / 7000 / 9000 cards directly helps tune Darp's Auto-Tuner and 12 GB VRAM guardrails.
 - **Bug & Crash Reports:**
-  Include your GPU, driver version, Darp release tag, and the sanitized archive from `bin\larp.exe zip-logs`.
+  Include your GPU, driver version, Darp release tag, and the sanitized archive from **`Darp.exe` → Zip Logs** (or `bin\darp-core.exe zip-logs`).
   > **Important:** Never upload `.dmp` minidump files to GitHub issues — they contain process memory.
 
 ---
