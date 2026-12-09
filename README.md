@@ -1,16 +1,34 @@
-# LarpCity (`larp`)
+# Darp — Fork of [LarpCity (`larp`)](https://github.com/larpcity/larp)
 
-[![CI](https://github.com/larpcity/larp/actions/workflows/ci.yml/badge.svg)](https://github.com/larpcity/larp/actions/workflows/ci.yml)
-[![Latest Release](https://img.shields.io/github/v/release/larpcity/larp?label=latest%20stable)](https://github.com/larpcity/larp/releases/latest)
+[![Upstream CI](https://github.com/larpcity/larp/actions/workflows/ci.yml/badge.svg)](https://github.com/larpcity/larp/actions/workflows/ci.yml)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
+
+**Darp** is a fork of **[LarpCity (`larpcity/larp`)](https://github.com/larpcity/larp)** (based on `v1.2.4-amd`, `15c6efc`), focused on AMD RDNA 4 / FSR 4.0 frame-generation pacing, audio DSP fidelity, crash diagnostics, and fast isolated candidate builds — with **zero new permanent environment switches**. All credit for the underlying compatibility layer goes to **LarpCity**, **CNF**, **VIctory**, **Darner**, **ReVIctory**, and the community contributors listed in [Credits, Contributors & License](#credits-contributors--license).
+
+> **This repository contains no game files, code or assets.** You need your own copy of the title. It is not affiliated with or endorsed by the title's developer or publisher.
+
+---
+
+## What's Added in Darp (on top of LarpCity `v1.2.4-amd`)
+
+1. **Dedicated High-Priority D3D12 Present Queue for Frame Generation Pacing (`crates/larp-gpu/src/{host.rs,dlssfg.rs}`):**
+   - Moves non-Streamline swap-chain creation, plain present copy, and FG `Presenting::show()` onto a dedicated `D3D12_COMMAND_QUEUE_PRIORITY_HIGH` `DIRECT` queue with bidirectional cross-queue fence sync, so paced frames never stall in the GPU FIFO behind the title's next frame.
+   - Measured on RX 9070 XT (`2560×1440`, FSR `4.1.2` Quality + FSR `4.0.2` 2x FG via FidelityFX SDK `2.4.0`): reduced steady-state on-screen `>10 ms` display judder (`MsBetweenDisplayChange` swing10) from **`94.8% → 3.3%`** (`28.7×` reduction) and tightened odd/even display cadence from `22.46 / 10.90 ms` to **`18.11 / 15.74 ms`** (`0.6–0.9 ms` `Kept` present latency in heavy scenes).
+2. **AVX2+FMA Stereo & 512-Frame DSP Convolution Reverb (`crates/larp-hle/src/modules/dsp/`):**
+   - Ported from **ReVIctory** (`GPL-3.0-or-later`) with single-pass capped IR decode (`≤ 6 s`), `STEREO_RESPONSE` planar contract enforcement, and NaN/Inf input sanitization. Benchmarks at **`0.119 ms/block`** (6 s stereo, 1024-frame on Ryzen 7 7800X3D).
+3. **Crash, Panic & Hang `.dmp` Minidumps (`crates/larp-loader/src/{minidump.rs,crash.rs}`, `apps/larp/src/run.rs`):**
+   - Ported from **ReVIctory** (`GPL-3.0-or-later`) via dynamically loaded System32 `dbghelp.dll` (`LOAD_LIBRARY_SEARCH_SYSTEM32`), writing `crashes.log` before dumping, skipping in-process dumps on `EXCEPTION_STACK_OVERFLOW`, non-blocking `try_lock`, panic dump cap (`2`/run), collision-free `tid+seq` `create_new` filenames, and a real child-process fault end-to-end test.
+   - *Safety note:* `.dmp` files contain process memory and must **never** be committed to Git or attached to public issues.
+4. **Opt-In Read-Only Sibling DXIL Pipeline Blob Fallback (`crates/larp-gpu/src/pipeline/blobs.rs`):**
+   - Strictly opt-in via `<pipelines>/fallback-parent.txt` (off by default; live caches remain isolated and parent caches are never written to). Accepted fallback hits copy into the candidate's own store for self-containment, cutting isolated candidate cold starts from ~15–25 min to **`~1.6 min`** (`60,627/60,627` hits).
+
+---
+
+## Upstream Project: LarpCity (`larp`)
 
 **LarpCity** is a modified version of [VIctory](https://github.com/Marvisak/VIctory), a
 compatibility layer that runs an Xbox Series title natively on Windows from
 files the user supplies. LarpCity is its own project: it is not CNF's original `larp` ("CNF-Larp", the base it started from, see [Credits](#credits-contributors--license)) and not one of the other forks (`larp-amd`, `VIda-LARP`, `larp-amd-linux`, Darner, ...). A current LarpCity build shows `LarpCity vX.Y.Z` after the game's title in the window's title bar (LarpCity releases before v1.2.4 showed `larp NN fps` with no version; a build you compile yourself shows `LarpCity dev`) and writes a `LarpCity ... larp build vX.Y.Z` line to its log at start. The program and its files keep their names: `larp.exe`, the `Larp\` folder, `settings.ini` and every `LARP_*` variable.
-
-**This repository contains no game files, code or assets.** You need your own
-copy of the game. It is not affiliated with or endorsed by the game's
-developer or publisher.
 
 > **Questions, Saves & Setup Help:** Use **[GitHub Discussions (Q&A)](https://github.com/larpcity/larp/discussions)** or join **[Fluxer](https://fluxer.gg/AIsq2bg7)** (keep **GitHub Issues** for bug reports with `zip-logs`).
 >
@@ -139,6 +157,8 @@ See **[CONTRIBUTING.md](CONTRIBUTING.md)** for PR rules, CI checks, and how to j
 ## Credits, Contributors & License
 
 ### Upstream Foundations
+- **[LarpCity (`larpcity/larp`)](https://github.com/larpcity/larp)** (`GPL-3.0-or-later`) — upstream base (`v1.2.4-amd`, `15c6efc`) that Darp forks from.
+- **ReVIctory** (`GPL-3.0-or-later`) — upstream source for the ported crash/hang minidump writer (`minidump.rs`) and AVX2+FMA stereo/512-frame DSP convolution reverb (`dsp/convolve.rs`).
 - **CNF (`larp` commit `1c2a608`, `GPL-3.0-or-later`)** — original `larp` base preserved untouched on the [`stock-original`](https://github.com/larpcity/larp/tree/stock-original) branch.
 - **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and contributors (`GPL-3.0-or-later`).
 - **[Darner](https://github.com/tyr0nsur/Darner)** and contributors (`GPL-3.0-or-later`) for DualSense HID, button prompts, `nv-profile`, HDR10, exposure, AMD `amdxc64` fixes, phone audio, direct mouse camera, and Z-ROX controller hold.
