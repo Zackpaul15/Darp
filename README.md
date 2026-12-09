@@ -24,8 +24,8 @@
    - On first launch (only when `settings.ini` doesn't exist yet — never overwrites user edits), probes DXGI VRAM + primary display resolution + `bin\fsr\` DLLs and writes tuned AMD defaults: `2560×1440` + `frame_rate = 30` + FSR Quality + `2x` FG on 16 GB+ Radeon cards, `2560×1440` + FSR Balanced + `2x` FG on 12 GB cards, or `1920×1080` + `texture_detail = 1 level down` + FSR Balanced + `2x` FG on 8–10 GB cards *(unit-tested; 8–12 GB hardware telemetry welcome)*.
 6. **Smart Memory & VRAM Guardrails (`crates/larp-gpu/src/{pipeline/make.rs,cardmem.rs}`):**
    - Caps concurrent DXIL pipeline compiler workers by live Windows available commit headroom (`ullAvailPageFile`) to help prevent compile-time OOMs on 16–32 GB PCs, and enables alias-pool VRAM sharing automatically on 8–12 GB GPUs (`SHARE_UNDER = 13 GiB`, `LARP_ALIAS_SHARE=0` to opt out; awaiting 12 GB hardware telemetry).
-7. **Unified Launcher, Auto Save Backups & Community Benchmarking (`Darp-Play.bat`, `darp-benchmark.ps1`):**
-   - One-click launcher with auto VRAM preset detection (`series-x` vs `series-s`), log/dump retention, automatic rotating save backups on clean exit, and a sanitized benchmark scorecard generator.
+7. **Native Windows GUI Launcher (`Darp.exe`), Auto Save Backups & Community Benchmarking:**
+   - Pure-Rust dark-mode launcher (`apps/darp-launcher/`) with DXGI GPU/VRAM detection, FSR/DLSS DLL status check, native folder picker, automatic log/dump retention, clean-exit rotating save backups, and `tools\darp-benchmark.ps1` for sanitized scorecards.
 
 ---
 
@@ -57,9 +57,9 @@
    - *Tip:* Keeping `frame_rate = 30` base with `2x` FG (`60 FPS` output) preserves authentic console physics while Darp's dedicated high-priority present queue delivers flat 60 FPS display pacing.
 
 3. **Select Your Game Folder & Launch:**
-   - Double-click **`C:\Darp\Darp-Play.bat`** — on first run it prompts for your unpacked game folder (`game_scarlett_master.exe` + `.rpf` files), auto-detects `series-x` (16 GB+ VRAM) vs `series-s` (8–12 GB VRAM), auto-prunes old logs/dumps, and automatically backs up your save folder on clean exit.
+   - Double-click **`C:\Darp\Darp.exe`** — the native dark-mode GUI launcher displays your GPU/VRAM and FSR/DLSS status, lets you browse to your unpacked game folder (`game_scarlett_master.exe` + `.rpf` files), auto-selects `series-x` (16 GB+ VRAM) vs `series-s` (<14 GB VRAM), auto-prunes old logs/dumps, and automatically backs up your save folder on clean exit.
    - Wait for the pipeline compilation bar at the top of the window to reach 100% on first launch (input is held until warm-up finishes).
-   - *(Individual `3-Play-*` / `4-Play-*` / `5-Play-*` launchers are also included if you prefer manual presets.)*
+   - *(CLI `.bat` launchers like `Darp-Play.bat` are also included if you prefer batch scripts.)*
 
 4. **(Optional) Benchmark & Share Your Results:**
    - Run `.\tools\darp-benchmark.ps1 -DarpDir C:\Darp -Label my-run` to capture RAM/VRAM, `larp.log`, and PresentMon display-pacing metrics into a username-sanitized `BENCHMARK.md` scorecard. See our verified RX 9070 XT results in **[docs/benchmarks.md](docs/benchmarks.md)**.

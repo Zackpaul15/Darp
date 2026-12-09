@@ -76,8 +76,8 @@ if ($RunTests) {
     Invoke-Cargo "test -p larp-loader -p larp-hle -p larp-gpu"
 }
 
-Write-Host "`nBuilding release binary (larp.exe + compiled shader-replace)..."
-Invoke-Cargo "build --release -p larp"
+Write-Host "`nBuilding release binaries (larp.exe, Darp.exe, compiled shader-replace)..."
+Invoke-Cargo "build --release -p larp -p darp-launcher"
 
 # 3. Stage ready-to-run package outside the repo
 $binDir = Join-Path $OutDirFull 'bin'
@@ -85,6 +85,7 @@ foreach ($d in @($OutDirFull, $binDir, (Join-Path $binDir 'fsr'), (Join-Path $bi
     New-Item -ItemType Directory -Force -Path $d | Out-Null
 }
 
+Copy-Item -Force (Join-Path $RepoRoot 'target\release\Darp.exe') (Join-Path $OutDirFull 'Darp.exe')
 Copy-Item -Force (Join-Path $RepoRoot 'target\release\larp.exe') (Join-Path $binDir 'larp.exe')
 $pdbSrc = Join-Path $RepoRoot 'target\release\larp.pdb'
 if (Test-Path -LiteralPath $pdbSrc) {
@@ -123,5 +124,5 @@ Write-Host "`nDone! Ready-to-run Darp folder staged at: $OutDirFull"
 Write-Host "Next steps:"
 Write-Host "  1. (Optional - AMD FSR 4.0 / 3.1) Copy AMD FidelityFX SDK 2.4.0 DLLs into: $binDir\fsr\"
 Write-Host "  2. (Optional - NVIDIA DLSS)       Copy nvngx_dlss.dll / nvngx_dlssg.dll into: $binDir\dlss\"
-Write-Host "  3. Double-click $OutDirFull\Darp-Play.bat (selects game folder on first run, auto-detects VRAM preset, auto-backs up saves on clean exit)."
+Write-Host "  3. Double-click $OutDirFull\Darp.exe (native GUI launcher: selects game folder, shows GPU/FSR status, auto-backs up saves on clean exit)."
 Write-Host "  4. (Optional) Capture a sanitized benchmark scorecard: .\tools\darp-benchmark.ps1 -DarpDir `"$OutDirFull`" -Label my-run"

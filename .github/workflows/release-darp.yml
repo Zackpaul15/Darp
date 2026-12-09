@@ -33,10 +33,10 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Run core unit tests
-        run: cargo test -p larp -p larp-loader -p larp-hle -p larp-gpu
+        run: cargo test -p larp -p darp-launcher -p larp-loader -p larp-hle -p larp-gpu
 
-      - name: Build release binary and replacement shaders
-        run: cargo build --release -p larp
+      - name: Build release binaries and replacement shaders
+        run: cargo build --release -p larp -p darp-launcher
 
       - name: Stage ready-to-run Darp package
         shell: pwsh
@@ -48,6 +48,7 @@ jobs:
           foreach ($d in @($stage, $binDir, $toolsDir, "$binDir\fsr", "$binDir\dlss", "$stage\cache", "$stage\data", "$stage\logs", "$stage\mods")) {
               New-Item -ItemType Directory -Force -Path $d | Out-Null
           }
+          Copy-Item -Force 'target\release\Darp.exe' "$stage\Darp.exe"
           Copy-Item -Force 'target\release\larp.exe' "$binDir\larp.exe"
           if (Test-Path 'target\release\larp.pdb') {
               Copy-Item -Force 'target\release\larp.pdb' "$binDir\larp.pdb"
