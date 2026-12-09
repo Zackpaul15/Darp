@@ -40,11 +40,15 @@ pub fn log_crashes_to(file: std::path::PathBuf) {
         let print = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             print(info);
+            // Persist the text panic report first so a dump failure can never lose it.
             append_to_log(&format!(
                 "larp: panic on thread {:?}: {info}\n{}",
                 std::thread::current().name().unwrap_or("?"),
                 title_output()
             ));
+            if let Some(path) = crate::minidump::write_panic() {
+                append_to_log(&format!("  dump: {}\n", path.display()));
+            }
         }));
     }
 }
@@ -628,7 +632,20 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         let said = title_output();
         eprint!("{said}");
         text.push_str(&said);
+        // Always persist the text crash report BEFORE attempting an in-process
+        // minidump so a fault or lock contention in dbghelp never loses it.
         append_to_log(&text);
+        // Skip in-process minidump on stack overflow (too little stack remains
+        // for dbghelp without double-faulting).
+        if code != EXCEPTION_STACK_OVERFLOW {
+            // SAFETY: forwarded from the caller: an exception being dispatched
+            // on this thread.
+            if let Some(path) = unsafe { crate::minidump::write("crash", info) } {
+                let l = format!("  dump: {}\n", path.display());
+                eprint!("{l}");
+                append_to_log(&l);
+            }
+        }
     }
 }
 

@@ -216,6 +216,12 @@ pub fn run(
     drop(original);
     larp_loader::report_crashes();
     larp_loader::log_crashes_to(temp.with_file_name("crashes.log"));
+    let dump_dir = dumps_dir(&cfg.data_dir);
+    if let Err(e) = larp_loader::write_dumps_to(dump_dir.clone()) {
+        tracing::warn!(dir = %dump_dir.display(), error = %e, "minidump: disabled");
+    } else {
+        larp_loader::watch_for_hangs(larp_gpu::frame::current);
+    }
     larp_hle::modules::kernel::report_host_aborts();
     larp_hle::runtime::use_console_timers();
     // Every thread's stack when the title stops for good (the stall observer).
@@ -974,5 +980,52 @@ fn quiet_title_watchdog(base: usize, hash: &blake3::Hash) {
     });
     if let Err(error) = started {
         eprintln!("LARP_TITLE_WATCHDOG=0: the title's watchdog could not be told to quit: {error}");
+    }
+}
+
+/// The folder crash and hang `.dmp` files are written to: `<runtime>/logs`
+/// whenever `data_dir` (or the running executable) sits under a `runtime`
+/// directory outside the source tree, else `<system temp>/larp-dumps` (never
+/// inside the title save directory).
+fn dumps_dir(data_dir: &Path) -> std::path::PathBuf {
+    let exe = std::env::current_exe().ok();
+    dumps_dir_in(data_dir, exe.as_deref(), &std::env::temp_dir())
+}
+
+fn dumps_dir_in(data_dir: &Path, exe: Option<&Path>, fallback_temp: &Path) -> std::path::PathBuf {
+    let runtime_logs = |p: &Path| {
+        p.ancestors()
+            .find(|a| a.file_name().is_some_and(|n| n.eq_ignore_ascii_case("runtime")))
+            .map(|r| r.join("logs"))
+            .filter(|d| larp_core::ensure_outside_repo(d).is_ok())
+    };
+    runtime_logs(data_dir)
+        .or_else(|| exe.and_then(runtime_logs))
+        .unwrap_or_else(|| fallback_temp.join("larp-dumps"))
+}
+
+#[cfg(test)]
+mod dumps_dir_tests {
+    use super::dumps_dir_in;
+
+    #[test]
+    fn resolves_runtime_logs_from_data_dir() {
+        let base = std::env::temp_dir().join(format!("larp-dumps-dir-{}", std::process::id()));
+        let data = base.join("runtime").join("profiles").join("play").join("data");
+        assert_eq!(
+            dumps_dir_in(&data, None, &base),
+            base.join("runtime").join("logs")
+        );
+    }
+
+    #[test]
+    fn falls_back_to_temp_dumps_outside_runtime_layout() {
+        let base = std::env::temp_dir().join(format!("larp-dumps-fallback-{}", std::process::id()));
+        let data = base.join("data");
+        let exe = base.join("bin").join("larp.exe");
+        assert_eq!(
+            dumps_dir_in(&data, Some(&exe), &base),
+            base.join("larp-dumps")
+        );
     }
 }

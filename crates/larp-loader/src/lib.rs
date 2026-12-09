@@ -25,6 +25,7 @@ mod console_insn;
 mod crash;
 mod detour;
 mod hooks;
+mod minidump;
 pub mod prepare;
 pub mod ps5_rumble;
 mod after;
@@ -44,6 +45,7 @@ mod windows;
 pub use crash::{
     locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
 };
+pub use minidump::{watch_for_hangs, write_dumps_to};
 pub use after::call_after;
 pub use detour::{DetourError, call_site, call_stub, detour, near_data, patch, replace};
 pub use prepare::{PrepareError, PreparedImage, prepare};
