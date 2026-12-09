@@ -26,12 +26,14 @@
    - Caps concurrent DXIL pipeline compiler workers by live Windows available commit headroom (`ullAvailPageFile`) to help prevent compile-time OOMs on 16–32 GB PCs, and enables alias-pool VRAM sharing automatically on 8–12 GB GPUs (`SHARE_UNDER = 13 GiB`, `LARP_ALIAS_SHARE=0` to opt out; awaiting 12 GB hardware telemetry).
 7. **Native Windows GUI Launcher (`Darp.exe`), Auto Save Backups & Community Benchmarking:**
    - Pure-Rust dark-mode launcher (`apps/darp-launcher/`) with DXGI GPU/VRAM detection, FSR/DLSS DLL status check, native folder picker, automatic log/dump retention, clean-exit rotating save backups, and `tools\darp-benchmark.ps1` for sanitized scorecards.
+8. **Upstream AMD Fixes Backported:**
+   - `v_rcp_f32` nearest-reciprocal rounding before rounding ops (`larpcity/larp#3251` by `aptenstudio`, fixes 4×4 SSR reflection blocks) and graphics-queue copy-fence wait before sparse tile unmaps (`larpcity/larp#3535` / `#2378`).
 
 ---
 
 ## Quick Start
 
-> **Easiest (No Build Tools Needed):** Download the latest `Darp-<version>-windows-x64.zip` from **[GitHub Releases](https://github.com/Zackpaul15/Darp/releases)** (once published), extract it (e.g. `C:\Darp`), and skip straight to **Step 2** — or build from source in 1 command below.
+> **Easiest (No Build Tools Needed):** Download the latest `Darp-<version>-windows-x64.zip` from **[GitHub Releases](https://github.com/Zackpaul15/Darp/releases)**, extract it (e.g. `C:\Darp`), and skip straight to **Step 2** — or build from source in 1 command below.
 
 **Building from Source Requirements:** Windows 10/11 x64, [Rust (`stable`)](https://rustup.rs), **Visual Studio 2022 C++ Build Tools** (*Desktop development with C++*), and the **Windows 10/11 SDK** (`dxc.exe`).
 
@@ -74,7 +76,7 @@
 
 | Guide | What It Covers |
 |---|---|
-| **[Verified Benchmarks](docs/benchmarks.md)** | Measured RX 9070 XT PresentMon display pacing (`94.8% → 3.3%` judder), VRAM/RAM soaks, DSP & cache numbers |
+| **[Verified Benchmarks](docs/benchmarks.md)** | Measured RX 9070 XT PresentMon display pacing (`94.8% → 1.4%` judder), VRAM/RAM soaks, DSP & cache numbers |
 | **[Setup & Quick Start](docs/setup-and-quickstart.md)** | Folder layout, `nv-profile`, VRAM presets, laptop iGPU fix, save migration, Streamline FG |
 | **[Controls & Input](docs/controls-and-input.md)** | Mouse & keyboard, custom [`controls.example.ini`](docs/controls.example.ini), DualSense HID, `mods\` |
 | **[CLI & Environment Variables](docs/environment-variables.md)** | Every `larp.exe` command and `LARP_*` switch |
@@ -91,8 +93,8 @@ Darp evolved through measured, telemetry-gated iterations on AMD Ryzen 7 7800X3D
 2. **Head-to-Head Draw-Binned Pivot to Larp:** Ran a 59-minute matched Hardware RT comparison against `larpcity/larp` (`f2097561` + a 1,000,000-view AMD descriptor heap fix). Larp's event-driven architecture cut copy-up `100×` (`0.26 MB/frame`), copy-back to `0.00 MB/frame`, Working Set by `10+ GiB`, and >8k-draw `>50 ms` hitches **50–100×** (`46–52% → 0.55–0.91%`) — prompting a clean pivot to Larp as the primary base with ReVIctory kept as a frozen reference oracle.
 3. **`v1.2.4-amd` Rebase (`15c6efc`):** Adopted upstream's RDNA 4 wave32 fixes, memory improvements, and water shader fixes — reaching **`0` dropped pipelines**, `0.063% >50 ms`, and cutting peak VRAM from `13.82 GiB` down to **`9.54 GiB`**.
 4. **Harvesting ReVIctory's Best Subsystems + Fast Caching:** Ported and adversarially QC-hardened ReVIctory's crash/panic/hang `.dmp` minidumps and AVX2+FMA stereo/512-frame DSP convolution reverb (`0.119 ms/block`), then built an opt-in read-only sibling DXIL blob cache (`~1.6 min` cold starts vs 15–25 min).
-5. **FSR 4.0 & Dedicated Present Queue:** Brought up native FSR `4.1.2` ML upscaling + FSR `4.0.2` 2x Frame Generation on RDNA 4, isolated an on-screen `22.5 / 10.9 ms` display pacing split (`94.8%` `MBDC_swing10`) caused by `Kept` frames stalling behind Frame `N+1` on `queues[GRAPHICS]`, and solved it at the root with a dedicated high-priority D3D12 `present_queue` (**`94.8% → 3.3%`**, a `28.7×` reduction in display judder).
-6. **Standalone `Darp` Release:** Packaged everything into **Darp** with a Zero-Config AMD Auto-Tuner, unified `Darp-Play.bat` launcher (auto VRAM preset + rotating save backups + log retention), sanitized community benchmarking (`darp-benchmark.ps1`), and automated Windows x64 GitHub Releases.
+5. **FSR 4.0, Dedicated Present Queue & Async Compute ACEs:** Brought up native FSR `4.1.2` ML upscaling + FSR `4.0.2` 2x Frame Generation on RDNA 4, isolated an on-screen `22.5 / 10.9 ms` display pacing split (`94.8%` `MBDC_swing10`) caused by `Kept` frames stalling behind Frame `N+1` on `queues[GRAPHICS]`, and solved it at the root with a dedicated high-priority D3D12 `present_queue` (`94.8% → 3.3%`) followed by Async Compute FSR FG on AMD ACEs (**`94.8% → 1.4%`**, a **`67.7×`** reduction in display judder with `0.000%` steady-state `>50 ms`).
+6. **Standalone `Darp` Releases & Native GUI Launcher:** Packaged everything into **Darp** with a Zero-Config AMD Auto-Tuner, native Windows 11 dark-mode **`Darp.exe`** GUI launcher (auto VRAM preset + rotating save backups + log retention), upstream AMD fixes (PR #3251 SSR rounding & PR #3535 sparse-tile unmap wait), sanitized community benchmarking (`darp-benchmark.ps1`), and automated Windows x64 GitHub Releases.
 
 ---
 
