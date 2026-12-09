@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release version label (e.g. v1.2.4-darp.1)'
+        description: 'Release version label (e.g. v1.2.4-darp.2)'
         required: true
-        default: 'v1.2.4-darp.1'
+        default: 'v1.2.4-darp.2'
 
 permissions:
   contents: write
@@ -54,8 +54,28 @@ jobs:
               Copy-Item -Force 'target\release\larp.pdb' "$binDir\larp.pdb"
           }
           Copy-Item -Recurse -Force 'target\shader-replace' "$binDir\shader-replace"
-          Copy-Item -Force 'docs\launchers\*.bat' $stage
-          Copy-Item -Force 'docs\launchers\darp-housekeeping.ps1' $stage
+          # Primary CLI fallback at root (next to Darp.exe); optional admin helpers in tools\
+          foreach ($f in @('Darp-Play.bat', 'darp-housekeeping.ps1', '1-Select-Game-Folder.bat')) {
+              Copy-Item -Force "docs\launchers\$f" "$stage\$f"
+          }
+          foreach ($f in @('2-Fix-NVIDIA-ShaderHeap-RunAsAdmin.bat', '2b-Optional-Defender-Exclusion-RunAsAdmin.bat')) {
+              Copy-Item -Force "docs\launchers\$f" "$toolsDir\$f"
+          }
+          @(
+              'Drop AMD FidelityFX SDK 2.4.0 DX12 DLLs into this folder to enable FSR 4.0 / 3.1 upscaling + Frame Generation:'
+              '  - amd_fidelityfx_loader_dx12.dll'
+              '  - amd_fidelityfx_upscaler_dx12.dll'
+              '  - amd_fidelityfx_framegeneration_dx12.dll'
+              ''
+              'Darp''s first-run Auto-Tuner detects these automatically. Press F10 in-game anytime to adjust.'
+          ) | Set-Content -Path "$binDir\fsr\README-FSR.txt" -Encoding ASCII
+          @(
+              'Drop NVIDIA DLSS / DLSS-G DLLs into this folder to enable DLSS upscaling + Frame Generation:'
+              '  - nvngx_dlss.dll'
+              '  - nvngx_dlssg.dll (optional, for Frame Generation)'
+              ''
+              'NVIDIA users: run tools\2-Fix-NVIDIA-ShaderHeap-RunAsAdmin.bat once as Administrator.'
+          ) | Set-Content -Path "$binDir\dlss\README-DLSS.txt" -Encoding ASCII
           Copy-Item -Force 'docs\controls.example.ini' "$stage\controls.example.ini"
           Copy-Item -Force 'tools\darp-benchmark.ps1' "$toolsDir\darp-benchmark.ps1"
           Copy-Item -Force 'README.md' "$stage\README.md"
@@ -64,10 +84,12 @@ jobs:
           $zipPath = Join-Path $env:RUNNER_TEMP "Darp-$tag-windows-x64.zip"
           Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -Force
           $zipHash = (Get-FileHash -Algorithm SHA256 $zipPath).Hash.ToLower()
+          $darpHash = (Get-FileHash -Algorithm SHA256 "$stage\Darp.exe").Hash.ToLower()
           $exeHash = (Get-FileHash -Algorithm SHA256 "$binDir\larp.exe").Hash.ToLower()
           $sumPath = Join-Path $env:RUNNER_TEMP 'SHA256SUMS.txt'
           @(
               "$zipHash  Darp-$tag-windows-x64.zip"
+              "$darpHash  Darp.exe"
               "$exeHash  bin/larp.exe"
           ) | Set-Content -Path $sumPath -Encoding ASCII
 

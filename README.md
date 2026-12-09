@@ -31,40 +31,43 @@
 
 ---
 
-## Quick Start
+## Quick Start (3 Steps — No Build Tools Needed)
 
-> **Easiest (No Build Tools Needed):** Download the latest `Darp-<version>-windows-x64.zip` from **[GitHub Releases](https://github.com/Zackpaul15/Darp/releases)**, extract it (e.g. `C:\Darp`), and skip straight to **Step 2** — or build from source in 1 command below.
-
-**Building from Source Requirements:** Windows 10/11 x64, [Rust (`stable`)](https://rustup.rs), **Visual Studio 2022 C++ Build Tools** (*Desktop development with C++*), and the **Windows 10/11 SDK** (`dxc.exe`).
-
-1. **Clone & Build (one command — auto-finds VS 2022 and stages a ready-to-run folder outside the repo):**
-   ```powershell
-   git clone https://github.com/Zackpaul15/Darp.git
-   cd Darp
-   .\tools\build-darp.ps1 -OutDir C:\Darp
-   ```
-   *(Pass `-RunTests` to run the `larp-loader`, `larp-hle`, and `larp-gpu` unit tests before building. For manual builds: `cargo build --release -p larp` and copy `target\release\larp.exe`, `target\release\larp.pdb`, and `target\shader-replace\` into `C:\Darp\bin\`.)*
-
-2. **(Optional) Enable AMD FSR 4.0 / 3.1 or NVIDIA DLSS + Frame Generation:**
-   - **AMD:** Copy AMD FidelityFX SDK `2.4.0` DX12 DLLs (`amd_fidelityfx_loader_dx12.dll`, `amd_fidelityfx_upscaler_dx12.dll`, `amd_fidelityfx_framegeneration_dx12.dll`) into `C:\Darp\bin\fsr\`.
-   - **NVIDIA:** Copy `nvngx_dlss.dll` / `nvngx_dlssg.dll` into `C:\Darp\bin\dlss\` and run `2-Fix-NVIDIA-ShaderHeap-RunAsAdmin.bat` once.
-   - In-game press **F10** (or edit `C:\Darp\data\7952987A\settings.ini`) and set:
-     ```ini
-     frame_rate = 30
-     upscaler = fsr
-     upscaler_mode = quality
-     frame_generation = 2x
-     frame_generator = fsr
+1. **Download & Extract:**
+   - Grab the latest `Darp-<version>-windows-x64.zip` from **[GitHub Releases](https://github.com/Zackpaul15/Darp/releases)** and extract it to a clean folder (e.g. `C:\Darp`).
+   - *Folder layout:*
+     ```text
+     C:\Darp\
+       Darp.exe             <- Double-click this to launch
+       bin\larp.exe         <- Runtime + shader-replace\
+       bin\fsr\             <- Optional: drop AMD FidelityFX 2.4.0 DLLs here
+       bin\dlss\            <- Optional: drop NVIDIA DLSS DLLs here
+       cache\  data\  logs\ <- Created & managed automatically
+       tools\               <- Benchmark script & optional NVIDIA/Defender helpers
      ```
-   - *Tip:* Keeping `frame_rate = 30` base with `2x` FG (`60 FPS` output) preserves authentic console physics while Darp's dedicated high-priority present queue delivers flat 60 FPS display pacing.
 
-3. **Select Your Game Folder & Launch:**
-   - Double-click **`C:\Darp\Darp.exe`** — the native dark-mode GUI launcher displays your GPU/VRAM and FSR/DLSS status, lets you browse to your unpacked game folder (`game_scarlett_master.exe` + `.rpf` files), auto-selects `series-x` (16 GB+ VRAM) vs `series-s` (<14 GB VRAM), auto-prunes old logs/dumps, and automatically backs up your save folder on clean exit.
-   - Wait for the pipeline compilation bar at the top of the window to reach 100% on first launch (input is held until warm-up finishes).
-   - *(CLI `.bat` launchers like `Darp-Play.bat` are also included if you prefer batch scripts.)*
+2. **(Optional) Add AMD FSR 4.0 / 3.1 or NVIDIA DLSS DLLs:**
+   - **AMD:** Copy the 3 AMD FidelityFX SDK `2.4.0` DX12 DLLs (`amd_fidelityfx_loader_dx12.dll`, `amd_fidelityfx_upscaler_dx12.dll`, `amd_fidelityfx_framegeneration_dx12.dll`) into `C:\Darp\bin\fsr\`.
+   - **NVIDIA:** Copy `nvngx_dlss.dll` / `nvngx_dlssg.dll` into `C:\Darp\bin\dlss\` and run `tools\2-Fix-NVIDIA-ShaderHeap-RunAsAdmin.bat` once as Administrator.
+   - *Auto-configured:* On first launch, Darp's Auto-Tuner detects your GPU VRAM and `bin\fsr\` DLLs and writes tuned defaults (`frame_rate = 30` + FSR + `2x` FG). Press **F10** in-game anytime to tweak (keeping `30` base + `2x` FG = `60 FPS` preserves authentic console physics while Darp's Async ACEs + `present_queue` keeps display pacing flat).
 
-4. **(Optional) Benchmark & Share Your Results:**
-   - Run `.\tools\darp-benchmark.ps1 -DarpDir C:\Darp -Label my-run` to capture RAM/VRAM, `larp.log`, and PresentMon display-pacing metrics into a username-sanitized `BENCHMARK.md` scorecard. See our verified RX 9070 XT results in **[docs/benchmarks.md](docs/benchmarks.md)**.
+3. **Pick Your Game Folder & Play:**
+   - Double-click **`C:\Darp\Darp.exe`** (never run as Administrator).
+   - Click **Browse** to select your unpacked game folder (containing `game_scarlett_master.exe` + `.rpf` files), verify the GPU/VRAM & FSR status badge, and click **Launch**.
+   - On first launch, wait for the one-time pipeline compile bar at the top of the window to reach 100% (~10–15 min once; every launch after is fast). Darp automatically rotates save backups on clean exit and prunes old logs.
+   - *(Prefer batch scripts? `Darp-Play.bat` is included right next to `Darp.exe`.)*
+
+### Optional: Benchmark & Share Your Results
+Run `.\tools\darp-benchmark.ps1 -DarpDir C:\Darp -Label my-run` to capture RAM/VRAM, `larp.log`, and PresentMon display-pacing metrics into a username-sanitized `BENCHMARK.md` scorecard. See our verified RX 9070 XT results in **[docs/benchmarks.md](docs/benchmarks.md)**.
+
+### Building from Source (1 Command)
+Requires Windows 10/11 x64, [Rust (`stable`)](https://rustup.rs), **Visual Studio 2022 C++ Build Tools** (*Desktop development with C++*), and the **Windows 10/11 SDK** (`dxc.exe`):
+```powershell
+git clone https://github.com/Zackpaul15/Darp.git
+cd Darp
+.\tools\build-darp.ps1 -OutDir C:\Darp
+```
+*(Pass `-RunTests` to run unit tests first. This produces the exact same ready-to-run `C:\Darp` folder as the GitHub Release ZIP.)*
 
 ---
 

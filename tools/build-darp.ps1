@@ -101,16 +101,35 @@ if (Test-Path -LiteralPath $srSrc) {
     Write-Warning "target\shader-replace not found; ensure dxc.exe (Windows SDK) is installed."
 }
 
-$launchersSrc = Join-Path $RepoRoot 'docs\launchers'
-if (Test-Path -LiteralPath $launchersSrc) {
-    Copy-Item -Force (Join-Path $launchersSrc '*.bat') $OutDirFull
-    $hkSrc = Join-Path $launchersSrc 'darp-housekeeping.ps1'
-    if (Test-Path -LiteralPath $hkSrc) {
-        Copy-Item -Force $hkSrc $OutDirFull
-    }
-}
 $toolsDst = Join-Path $OutDirFull 'tools'
 New-Item -ItemType Directory -Force -Path $toolsDst | Out-Null
+
+$launchersSrc = Join-Path $RepoRoot 'docs\launchers'
+if (Test-Path -LiteralPath $launchersSrc) {
+    foreach ($f in @('Darp-Play.bat', 'darp-housekeeping.ps1', '1-Select-Game-Folder.bat')) {
+        $p = Join-Path $launchersSrc $f
+        if (Test-Path -LiteralPath $p) { Copy-Item -Force $p (Join-Path $OutDirFull $f) }
+    }
+    foreach ($f in @('2-Fix-NVIDIA-ShaderHeap-RunAsAdmin.bat', '2b-Optional-Defender-Exclusion-RunAsAdmin.bat')) {
+        $p = Join-Path $launchersSrc $f
+        if (Test-Path -LiteralPath $p) { Copy-Item -Force $p (Join-Path $toolsDst $f) }
+    }
+}
+@(
+    'Drop AMD FidelityFX SDK 2.4.0 DX12 DLLs into this folder to enable FSR 4.0 / 3.1 upscaling + Frame Generation:'
+    '  - amd_fidelityfx_loader_dx12.dll'
+    '  - amd_fidelityfx_upscaler_dx12.dll'
+    '  - amd_fidelityfx_framegeneration_dx12.dll'
+    ''
+    'Darp''s first-run Auto-Tuner detects these automatically. Press F10 in-game anytime to adjust.'
+) | Set-Content -Path (Join-Path $binDir 'fsr\README-FSR.txt') -Encoding ASCII
+@(
+    'Drop NVIDIA DLSS / DLSS-G DLLs into this folder to enable DLSS upscaling + Frame Generation:'
+    '  - nvngx_dlss.dll'
+    '  - nvngx_dlssg.dll (optional, for Frame Generation)'
+    ''
+    'NVIDIA users: run tools\2-Fix-NVIDIA-ShaderHeap-RunAsAdmin.bat once as Administrator.'
+) | Set-Content -Path (Join-Path $binDir 'dlss\README-DLSS.txt') -Encoding ASCII
 $benchSrc = Join-Path $RepoRoot 'tools\darp-benchmark.ps1'
 if (Test-Path -LiteralPath $benchSrc) {
     Copy-Item -Force $benchSrc $toolsDst
@@ -118,6 +137,10 @@ if (Test-Path -LiteralPath $benchSrc) {
 $controlsExample = Join-Path $RepoRoot 'docs\controls.example.ini'
 if (Test-Path -LiteralPath $controlsExample) {
     Copy-Item -Force $controlsExample (Join-Path $OutDirFull 'controls.example.ini')
+}
+foreach ($doc in @('README.md', 'LICENSE')) {
+    $p = Join-Path $RepoRoot $doc
+    if (Test-Path -LiteralPath $p) { Copy-Item -Force $p (Join-Path $OutDirFull $doc) }
 }
 
 Write-Host "`nDone! Ready-to-run Darp folder staged at: $OutDirFull"
