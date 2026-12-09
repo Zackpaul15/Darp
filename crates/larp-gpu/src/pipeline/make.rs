@@ -1967,8 +1967,8 @@ fn next(worker: usize) -> Arc<Pending> {
 /// `low`, `medium`, `high`, `max` or a number.
 fn worker_count() -> (usize, usize) {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let ram_gib = total_ram_gib();
-    let default = default_workers_for(logical, ram_gib);
+    let (ram_gib, avail_commit_gib) = system_memory_gib();
+    let default = default_workers_for(logical, ram_gib, avail_commit_gib);
     let env_val = std::env::var("LARP_PRELOAD_THREADS")
         .or_else(|_| std::env::var("LARP_PRELOAD_CPU"))
         .ok();
@@ -1982,7 +1982,7 @@ fn worker_count() -> (usize, usize) {
     };
     let (mut workers, mut while_held) = match asked {
         Some(n) => (n, n),
-        None => (default, hold_workers_for(logical, ram_gib)),
+        None => (default, hold_workers_for(logical, ram_gib, avail_commit_gib)),
     };
     if asked.is_none() && amd_host() {
         workers = workers.min(8);
@@ -1994,12 +1994,20 @@ fn worker_count() -> (usize, usize) {
             "host pipeline workers: AMD default capped at 8 (amdxc64 compiler crashes, larp #208; LARP_PRELOAD_THREADS wins)"
         );
     }
-    tracing::info!(workers, while_held, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
+    tracing::info!(
+        workers,
+        while_held,
+        logical,
+        ram_gib = ?ram_gib,
+        avail_commit_gib = ?avail_commit_gib,
+        "host pipeline workers: started"
+    );
     (workers, while_held)
 }
 
-/// Installed physical RAM in GiB (rounded down), or `None` if unavailable.
-fn total_ram_gib() -> Option<u64> {
+/// Installed physical RAM and currently available Windows commit headroom in
+/// GiB (rounded down), or `(None, None)` if unavailable.
+fn system_memory_gib() -> (Option<u64>, Option<u64>) {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     let mut mem = MEMORYSTATUSEX {
         dwLength: size_of::<MEMORYSTATUSEX>() as u32,
@@ -2007,23 +2015,39 @@ fn total_ram_gib() -> Option<u64> {
     };
     // SAFETY: `dwLength` is initialized to the struct's exact size.
     if unsafe { GlobalMemoryStatusEx(&mut mem) } != 0 && mem.ullTotalPhys > 0 {
-        Some(mem.ullTotalPhys >> 30)
+        let phys = Some(mem.ullTotalPhys >> 30);
+        let commit = (mem.ullAvailPageFile > 0).then_some(mem.ullAvailPageFile >> 30);
+        (phys, commit)
     } else {
-        None
+        (None, None)
     }
 }
 
 /// Default pipeline compiler worker count: scaled to CPU threads AND capped by
-/// physical RAM so concurrent D3D12 driver compiles (~400–600 MB working set each)
-/// do not exhaust system memory or thrash the pagefile on 16–32 GiB PCs.
+/// both physical RAM and available Windows commit headroom so concurrent D3D12
+/// driver compiles (~400–600 MB working set each) do not exhaust system memory
+/// or trigger commit-limit OOMs on 16–32 GiB PCs.
 ///
 /// Measured on 12 threads with 32 GiB, the whole set made anew (83,961
 /// pipelines, the driver's own cache empty): 8 workers 2,104 s and 9.9 GB
 /// private at most, 9 workers 1,854 s and 9.5 GB, 12 workers 1,723 s and
 /// 11.5 GB with 13 GB of the PC's memory still free.
-fn default_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
+fn default_workers_for(logical: usize, ram_gib: Option<u64>, avail_commit_gib: Option<u64>) -> usize {
     let cpu_target = (logical * 3 / 4).clamp(2, 24);
-    cpu_target.min(memory_cap(ram_gib)).max(2)
+    cpu_target
+        .min(memory_cap(ram_gib))
+        .min(commit_cap(avail_commit_gib))
+        .max(2)
+}
+
+/// Caps concurrent compiler workers by available Windows commit headroom
+/// (`ullAvailPageFile`), reserving 4 GiB for the OS and title while allowing
+/// ~1 GiB per active DXIL compiler worker.
+fn commit_cap(avail_commit_gib: Option<u64>) -> usize {
+    match avail_commit_gib {
+        Some(gb) => (gb.saturating_sub(4) as usize).clamp(2, 24),
+        None => 24,
+    }
 }
 
 /// The most workers a PC's memory lets compile at once.
@@ -2041,10 +2065,15 @@ fn memory_cap(ram_gib: Option<u64>) -> usize {
 
 /// How many workers make pipelines while the title is held at its menu
 /// ([`holding_input`]): one for each logical processor, up to 24 and to what
-/// the memory lets ([`memory_cap`]). The title draws its menu and nothing
-/// else then, and the workers stay below its threads' priority.
-fn hold_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
-    logical.clamp(2, 24).min(memory_cap(ram_gib)).max(default_workers_for(logical, ram_gib))
+/// the memory and commit headroom let ([`memory_cap`], [`commit_cap`]). The
+/// title draws its menu and nothing else then, and the workers stay below its
+/// threads' priority.
+fn hold_workers_for(logical: usize, ram_gib: Option<u64>, avail_commit_gib: Option<u64>) -> usize {
+    logical
+        .clamp(2, 24)
+        .min(memory_cap(ram_gib))
+        .min(commit_cap(avail_commit_gib))
+        .max(default_workers_for(logical, ram_gib, avail_commit_gib))
 }
 
 /// Whether worker `index` leaves: one of those only the hold has
@@ -3156,20 +3185,32 @@ mod tests {
     #[test]
     fn default_workers_are_capped_by_memory_and_never_exceed_the_processors_share() {
         // 12 threads: 9 by the processors, 8 with 32 GiB (reported as 31).
-        assert_eq!(default_workers_for(12, Some(31)), 9);
-        assert_eq!(default_workers_for(12, Some(32)), 9);
-        assert_eq!(default_workers_for(24, Some(31)), 12);
-        assert_eq!(default_workers_for(12, Some(15)), 4);
-        assert_eq!(default_workers_for(12, Some(23)), 6);
-        assert_eq!(default_workers_for(12, Some(63)), 9);
-        assert_eq!(default_workers_for(12, None), 8);
+        assert_eq!(default_workers_for(12, Some(31), None), 9);
+        assert_eq!(default_workers_for(12, Some(32), None), 9);
+        assert_eq!(default_workers_for(24, Some(31), None), 12);
+        assert_eq!(default_workers_for(12, Some(15), None), 4);
+        assert_eq!(default_workers_for(12, Some(23), None), 6);
+        assert_eq!(default_workers_for(12, Some(63), None), 9);
+        assert_eq!(default_workers_for(12, None, None), 8);
         // A large PC keeps what it had without the cap.
-        assert_eq!(default_workers_for(32, Some(63)), 16);
-        assert_eq!(default_workers_for(32, Some(127)), 24);
-        assert_eq!(default_workers_for(64, Some(255)), 24);
+        assert_eq!(default_workers_for(32, Some(63), None), 16);
+        assert_eq!(default_workers_for(32, Some(127), None), 24);
+        assert_eq!(default_workers_for(64, Some(255), None), 24);
         // Never fewer than 2, and memory never raises the count.
-        assert_eq!(default_workers_for(1, Some(7)), 2);
-        assert_eq!(default_workers_for(4, Some(127)), 3);
+        assert_eq!(default_workers_for(1, Some(7), None), 2);
+        assert_eq!(default_workers_for(4, Some(127), None), 3);
+    }
+
+    #[test]
+    fn commit_headroom_caps_workers_below_ram_cap() {
+        // 32 GiB PC with only 7 GiB free commit left (e.g. heavy background apps):
+        // reserves 4 GiB -> 3 workers instead of 12.
+        assert_eq!(default_workers_for(16, Some(31), Some(7)), 3);
+        assert_eq!(hold_workers_for(16, Some(31), Some(7)), 3);
+        // Extremely tight commit still keeps a minimum of 2 workers.
+        assert_eq!(default_workers_for(16, Some(31), Some(3)), 2);
+        // Plenty of commit headroom leaves the physical RAM cap in charge.
+        assert_eq!(default_workers_for(16, Some(31), Some(40)), 12);
     }
 
     fn pending(stage: &'static str, name: &str) -> Arc<Pending> {
@@ -3223,15 +3264,18 @@ mod tests {
 
     #[test]
     fn the_hold_has_a_worker_for_each_processor_within_the_memory_and_the_extra_leave_after() {
-        assert_eq!(hold_workers_for(12, Some(31)), 12);
-        assert_eq!(hold_workers_for(12, Some(15)), 4);
-        assert_eq!(hold_workers_for(12, Some(23)), 6);
-        assert_eq!(hold_workers_for(16, Some(31)), 12);
-        assert_eq!(hold_workers_for(32, Some(63)), 16);
-        assert_eq!(hold_workers_for(64, Some(255)), 24);
-        assert_eq!(hold_workers_for(1, None), 2);
+        assert_eq!(hold_workers_for(12, Some(31), None), 12);
+        assert_eq!(hold_workers_for(12, Some(15), None), 4);
+        assert_eq!(hold_workers_for(12, Some(23), None), 6);
+        assert_eq!(hold_workers_for(16, Some(31), None), 12);
+        assert_eq!(hold_workers_for(32, Some(63), None), 16);
+        assert_eq!(hold_workers_for(64, Some(255), None), 24);
+        assert_eq!(hold_workers_for(1, None, None), 2);
         for (logical, ram) in [(1, None), (4, Some(7)), (12, Some(31)), (32, Some(127)), (128, Some(15))] {
-            assert!(hold_workers_for(logical, ram) >= default_workers_for(logical, ram), "{logical} {ram:?}");
+            assert!(
+                hold_workers_for(logical, ram, None) >= default_workers_for(logical, ram, None),
+                "{logical} {ram:?}"
+            );
         }
         // Workers 0..9 stay; 9..12 leave once the hold is over, not before.
         assert!(!leaves(8, 9, false));

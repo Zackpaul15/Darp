@@ -271,15 +271,19 @@ pub(crate) fn share_pool() -> bool {
     static BY_BUDGET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     ASKED.unwrap_or_else(|| match BY_BUDGET.get() {
         Some(&share) => share,
-        None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| f.budget < SHARE_UNDER)),
+        None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| should_share_for_budget(f.budget))),
     })
 }
 
 /// The budget under which the alias pool's host copies share memory
-/// ([`share_pool`]): as a Series S, with a host copy each, the layer held
-/// 9.4 to 9.7 GB on the card. (The system's budget is under the card's
-/// size: a card of 10 GB has about 9.)
-const SHARE_UNDER: u64 = 10 << 30;
+/// ([`share_pool`]): covers 8 GB (~7.2 GiB budget), 10 GB (~9.2 GiB), and
+/// 12 GB (~11.2 GiB, e.g. RX 6700 XT / 7700 XT running FSR + FG at 1440p)
+/// cards while leaving 16 GB+ cards (~14.5+ GiB budget) with dedicated copies.
+const SHARE_UNDER: u64 = 13 << 30;
+
+fn should_share_for_budget(budget: u64) -> bool {
+    budget < SHARE_UNDER
+}
 
 /// The bytes [`may_place`] allowed since the last look at the system.
 static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);
@@ -357,4 +361,17 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_share_for_budget;
+
+    #[test]
+    fn alias_pool_shares_on_8gb_to_12gb_budgets_and_stays_dedicated_on_16gb_plus() {
+        assert!(should_share_for_budget(7_500 << 20)); // 8 GB card
+        assert!(should_share_for_budget(9_400 << 20)); // 10 GB card
+        assert!(should_share_for_budget(11_400 << 20)); // 12 GB card (e.g. RX 6700 XT / 7700 XT)
+        assert!(!should_share_for_budget(15_000 << 20)); // 16 GB card (e.g. RX 9070 XT)
+    }
 }
