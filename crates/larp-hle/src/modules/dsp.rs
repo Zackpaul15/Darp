@@ -9,21 +9,27 @@
 //! the title checks it one block later and treats a late command as an
 //! overrun. Commands complete when submitted here.
 //!
-//! Mono 1024-sample convolution streams are computed on the CPU using
-//! partitioned frequency-domain convolution ([`convolution`]) with a 1024-point
-//! real-to-complex and complex-to-real FFT ([`fft`]). Unsupported stream kinds,
-//! channel counts, or block sizes output silence.
+//! Convolution streams are computed on the CPU:
+//! - Mono 1024-sample frequency-domain streams use the scalar real-FFT
+//!   overlap-save path ([`convolution`] + [`fft`]).
+//! - Stereo (`channels == 2`, interleaved or deinterleaved, mono or stereo IR)
+//!   and 512-frame (`frames == 0x200`) convolution streams use AVX2+FMA
+//!   uniformly-partitioned overlap-add ([`convolve`]), capped at 6 s per IR
+//!   with dry pass-through fallback for unrecognized IR layouts.
+//! - Non-convolution block transforms or empty-IR streams output silence.
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::c_void;
 use std::sync::Mutex;
-use std::sync::atomic::{Ordering, fence};
+use std::sync::atomic::{AtomicU32, Ordering, fence};
 
 mod convolution;
+mod convolve;
 mod fft;
 
 use convolution::ConvolutionState;
+use convolve::{Convolver, Ramp};
 
 use super::xasync::E_INVALIDARG;
 use super::xgameruntime::{HRESULT, S_OK};
@@ -35,9 +41,21 @@ const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
 const CONVOLUTION: u32 = 1;
 /// Option bits that need a stereo stream, and one convolution refuses.
 const STEREO_OPTIONS: u32 = 2 | 8;
+/// Stereo blocks are planar (one channel after the other); else interleaved.
+const DEINTERLEAVED: u32 = 2;
+/// The impulse response has two planar channels (`ir_floats` per channel).
+const STEREO_RESPONSE: u32 = 8;
 const NOT_FOR_CONVOLUTION: u32 = 4;
 
 const BLOCK_SIZE: usize = 1024;
+/// Console DSP sample rate (48 kHz) and 6 s maximum IR length on the mixer thread.
+const DSP_RATE_HZ: f32 = 48_000.0;
+const MAX_IR_SECONDS: f32 = 6.0;
+const MAX_IR_TAPS: usize = (MAX_IR_SECONDS * DSP_RATE_HZ) as usize;
+
+/// First N stream activations logged at info level; subsequent ones at debug.
+static ACTIVATIONS: AtomicU32 = AtomicU32::new(0);
+const LOGGED_ACTIVATIONS: u32 = 48;
 
 pub struct Dsp {
     max_streams: u32,
@@ -64,12 +82,110 @@ pub struct Status {
     result: HRESULT,
 }
 
+enum Work {
+    Silence,
+    Dry,
+    Mono1024(Box<ConvolutionState>),
+    Convolve(Box<Convolver>),
+}
+
 pub struct Stream {
     dsp: *mut Dsp,
     frames: u32,
     channels: u32,
+    /// Stereo blocks interleaved (activated without `DEINTERLEAVED`).
+    interleaved: bool,
     status: Box<Status>,
-    convolution: Option<ConvolutionState>,
+    work: Work,
+    /// Reusable per-block scratch buffers (avoids in-place aliasing UB and heap churn).
+    in_scratch: Vec<f32>,
+    out_scratch: Vec<f32>,
+}
+
+fn build_work(desc: &StreamDesc) -> Work {
+    let (kind, options, frames, channels, ir_floats, ir) = (
+        desc.kind,
+        desc.options,
+        desc.frames,
+        desc.channels,
+        desc.ir_floats,
+        desc.ir,
+    );
+    if kind != CONVOLUTION || ir.is_null() || ir_floats == 0 {
+        return Work::Silence;
+    }
+    // Preserve the fast scalar real-FFT path for mono 1024-sample frequency-domain IRs.
+    if channels == 1 && frames == BLOCK_SIZE as u32 {
+        if let Some(state) = ConvolutionState::from_desc(desc) {
+            return Work::Mono1024(Box::new(state));
+        }
+    }
+    let known_planar = options & STEREO_RESPONSE != 0;
+    let ir_channels = if known_planar { 2 } else { 1 };
+    // SAFETY: `ir` is non-null with `ir_floats` floats per channel per `StreamDesc`.
+    let ir_slice = unsafe { std::slice::from_raw_parts(ir, ir_floats as usize * ir_channels) };
+    let p = frames as usize;
+    let (analysis, decoded_blocks) =
+        convolve::analyse(ir_slice, ir_channels, p, MAX_IR_TAPS, known_planar);
+    let work = match analysis.layout {
+        Some(convolve::Layout::Blocks) => {
+            if let Some(taps) = decoded_blocks {
+                Work::Convolve(Box::new(Convolver::from_taps(
+                    &taps,
+                    ir_channels,
+                    p,
+                    channels as usize,
+                    MAX_IR_TAPS,
+                )))
+            } else {
+                Work::Dry
+            }
+        }
+        Some(layout) => Work::Convolve(Box::new(Convolver::new(
+            ir_slice,
+            ir_channels,
+            layout,
+            p,
+            channels as usize,
+            MAX_IR_TAPS,
+        ))),
+        // Unrecognized non-empty IR: pass dry rather than silencing the submix.
+        None => Work::Dry,
+    };
+    let (what, partitions) = match &work {
+        Work::Convolve(c) => ("convolved", c.partitions()),
+        Work::Dry => ("dry", 0),
+        _ => ("silence", 0),
+    };
+    let id = ACTIVATIONS.fetch_add(1, Ordering::Relaxed);
+    if id < LOGGED_ACTIVATIONS {
+        tracing::info!(
+            stream = id,
+            options,
+            frames,
+            channels,
+            ir_channels,
+            ir_floats,
+            layout = ?analysis.layout,
+            partitions,
+            what,
+            "audio DSP convolution stream"
+        );
+    } else {
+        tracing::debug!(
+            stream = id,
+            options,
+            frames,
+            channels,
+            ir_channels,
+            ir_floats,
+            layout = ?analysis.layout,
+            partitions,
+            what,
+            "audio DSP convolution stream"
+        );
+    }
+    work
 }
 
 /// One block of work.
@@ -172,17 +288,22 @@ pub extern "system" fn XDspActivate(
         }
         *active += 1;
     }
+    let work = build_work(desc);
+    let samples = (desc.frames * desc.channels) as usize;
     let new = Box::new(Stream {
         dsp,
         frames: desc.frames,
         channels: desc.channels,
+        interleaved: desc.channels == 2 && options & DEINTERLEAVED == 0,
         status: Box::new(Status {
             submitted: 0,
             completed: 0,
             reserved: 0,
             result: S_OK,
         }),
-        convolution: ConvolutionState::from_desc(desc),
+        work,
+        in_scratch: vec![0.0f32; samples],
+        out_scratch: vec![0.0f32; samples],
     });
     // SAFETY: checked non-null.
     unsafe {
@@ -204,8 +325,9 @@ pub extern "system" fn XDspDeactivate(stream: *mut Stream) -> HRESULT {
     S_OK
 }
 
-/// Processes one block and publishes completion: mono 1024-sample convolution
-/// runs on the CPU; unsupported modes write silence.
+/// Processes one block and publishes completion: mono 1024-sample streams use
+/// the scalar real-FFT path; stereo and 512-frame streams use AVX2+FMA OLA
+/// convolution; non-convolution or empty-IR streams output silence.
 pub extern "system" fn XDspSubmitCommand(
     stream: *mut Stream,
     command: *const Command,
@@ -217,22 +339,66 @@ pub extern "system" fn XDspSubmitCommand(
     // SAFETY: a stream from `XDspActivate`, the title's command.
     let (stream, command) = unsafe { (&mut *stream, &*command) };
     if !command.output.is_null() {
-        if let Some(conv) = stream.convolution.as_mut()
-            && !command.input.is_null()
-        {
-            // SAFETY: mono 1024-sample convolution stream; title provides one
-            // `BLOCK_SIZE` input block and one `BLOCK_SIZE` output block.
-            let (input, output) = unsafe {
-                (
-                    std::slice::from_raw_parts(command.input, BLOCK_SIZE),
-                    std::slice::from_raw_parts_mut(command.output, BLOCK_SIZE),
-                )
-            };
-            conv.process(input, output, command.gains);
+        let frames = stream.frames as usize;
+        let channels = stream.channels as usize;
+        let samples = frames * channels;
+        let has_input = !command.input.is_null();
+        if has_input {
+            // SAFETY: copy input into `in_scratch` before mutating `output`
+            // because the title submits in-place (`input == output`). Replace
+            // non-finite samples with 0.0 so a transient NaN/Inf cannot poison
+            // the convolution history ring or overlap tail for 6 s.
+            let raw_in = unsafe { std::slice::from_raw_parts(command.input, samples) };
+            let finite = |v: f32| if v.is_finite() { v } else { 0.0 };
+            stream.in_scratch.resize(samples, 0.0);
+            if stream.interleaved {
+                let (left, right) = stream.in_scratch.split_at_mut(frames);
+                for (i, pair) in raw_in.chunks_exact(2).enumerate() {
+                    left[i] = finite(pair[0]);
+                    right[i] = finite(pair[1]);
+                }
+            } else {
+                for (dst, &src) in stream.in_scratch.iter_mut().zip(raw_in) {
+                    *dst = finite(src);
+                }
+            }
+        }
+        stream.out_scratch.resize(samples, 0.0);
+        let ramp = Ramp {
+            begin: command.gains[0],
+            end: command.gains[1],
+        };
+        match (&mut stream.work, has_input) {
+            (Work::Mono1024(conv), true) => {
+                conv.process(&stream.in_scratch, &mut stream.out_scratch, command.gains);
+            }
+            (Work::Convolve(conv), true) => {
+                conv.process(&stream.in_scratch, &mut stream.out_scratch, ramp);
+            }
+            (Work::Dry, true) => {
+                for ch in 0..channels {
+                    let base = ch * frames;
+                    let inp = &stream.in_scratch[base..base + frames];
+                    let out = &mut stream.out_scratch[base..base + frames];
+                    for (i, (o, &v)) in out.iter_mut().zip(inp).enumerate() {
+                        *o = v * ramp.at(i, frames);
+                    }
+                }
+            }
+            _ => {
+                stream.out_scratch.fill(0.0);
+            }
+        }
+        // SAFETY: the title's output buffer holds one block of the stream.
+        let output = unsafe { std::slice::from_raw_parts_mut(command.output, samples) };
+        if stream.interleaved {
+            let (left, right) = stream.out_scratch.split_at(frames);
+            for (i, pair) in output.chunks_exact_mut(2).enumerate() {
+                pair[0] = left[i];
+                pair[1] = right[i];
+            }
         } else {
-            let samples = (stream.frames * stream.channels) as usize;
-            // SAFETY: the title's output buffer holds one block of the stream.
-            unsafe { std::ptr::write_bytes(command.output, 0, samples) };
+            output.copy_from_slice(&stream.out_scratch);
         }
     }
     let status = &mut *stream.status;
@@ -302,10 +468,8 @@ mod tests {
         assert_eq!(hr, S_OK);
         assert!(!dsp.is_null());
 
-        let dummy_ir = vec![1.0f32; FFT_SIZE];
         for (kind, frames, channels, ir) in [
             (CONVOLUTION, BLOCK_SIZE as u32, 2, &[][..]),
-            (CONVOLUTION, 0x200, 1, dummy_ir.as_slice()),
             (2, BLOCK_SIZE as u32, 1, &[][..]),
         ] {
             let desc = test_desc(kind, frames, channels, ir);
@@ -397,6 +561,140 @@ mod tests {
                 "sample {i}: {sample} vs {expected}"
             );
         }
+
+        assert_eq!(XDspDeactivate(stream), S_OK);
+        assert_eq!(XDspDisconnect(dsp), S_OK);
+    }
+
+    #[test]
+    fn stereo_interleaved_and_deinterleaved_convolution_works_in_place() {
+        let mut dsp_mem = vec![0u8; 0x1_0000];
+        let mut dsp = std::ptr::null_mut();
+        assert_eq!(
+            XDspConnectWithMaximumStreamLimit(
+                dsp_mem.as_mut_ptr().cast(),
+                dsp_mem.len() as u32,
+                24,
+                8,
+                2,
+                &mut dsp,
+            ),
+            S_OK
+        );
+
+        // 1) Deinterleaved stereo 1024-frame with mono delay-3 IR, in-place.
+        let mut ir = vec![0.0f32; 0x800];
+        ir[3] = 0.5;
+        let desc = StreamDesc {
+            kind: CONVOLUTION,
+            options: DEINTERLEAVED,
+            frames: 0x400,
+            channels: 2,
+            ir_floats: ir.len() as u32,
+            ir: ir.as_ptr(),
+        };
+        let (mut status_ptr, mut stream) = (std::ptr::null(), std::ptr::null_mut());
+        assert_eq!(XDspActivate(dsp, &desc, &mut status_ptr, &mut stream), S_OK);
+        let mut block: Vec<f32> = (0..0x800).map(|i| (i % 7) as f32 / 7.0).collect();
+        let original = block.clone();
+        let cmd = Command {
+            gains: [1.0, 1.0],
+            input: block.as_ptr(),
+            output: block.as_mut_ptr(),
+            reserved: 0,
+        };
+        let mut ticket = 0;
+        assert_eq!(XDspSubmitCommand(stream, &cmd, &mut ticket), S_OK);
+        for ch in 0..2 {
+            let (got, sent) = (&block[ch * 0x400..][..0x400], &original[ch * 0x400..][..0x400]);
+            assert!(got[..3].iter().all(|v| v.abs() < 1e-5));
+            for i in 3..0x400 {
+                assert!((got[i] - 0.5 * sent[i - 3]).abs() < 1e-4);
+            }
+        }
+        assert_eq!(XDspDeactivate(stream), S_OK);
+
+        // 2) Interleaved stereo 512-frame with stereo block-format IR + gain ramp, in-place.
+        let p = 0x200usize;
+        let blocks = 4;
+        let per = blocks * 2 * p;
+        let mut stereo_ir = vec![0.0f32; 2 * per];
+        let tau = 2.0 * std::f64::consts::PI;
+        for (c, (delay, gain)) in [(0usize, 1.0f64), (2, 0.5)].into_iter().enumerate() {
+            for b in 0..p {
+                for (k, at) in [(0usize, p + delay), (1, delay)] {
+                    let a = -tau * (at * b) as f64 / (2 * p) as f64;
+                    stereo_ir[c * per + k * 2 * p + 2 * b] = (gain * a.cos()) as f32;
+                    stereo_ir[c * per + k * 2 * p + 2 * b + 1] =
+                        if b == 0 { 0.0 } else { (gain * a.sin()) as f32 };
+                }
+            }
+        }
+        let desc2 = StreamDesc {
+            kind: CONVOLUTION,
+            options: STEREO_RESPONSE,
+            frames: p as u32,
+            channels: 2,
+            ir_floats: per as u32,
+            ir: stereo_ir.as_ptr(),
+        };
+        assert_eq!(XDspActivate(dsp, &desc2, &mut status_ptr, &mut stream), S_OK);
+        let left = |j: usize| 0.25 + (j % 5) as f32 / 10.0;
+        let right = |j: usize| (j % 7) as f32 / 7.0 - 0.5;
+        let mut inter: Vec<f32> = (0..p).flat_map(|j| [left(j), right(j)]).collect();
+        let cmd2 = Command {
+            gains: [1.0, 0.0],
+            input: inter.as_ptr(),
+            output: inter.as_mut_ptr(),
+            reserved: 0,
+        };
+        assert_eq!(XDspSubmitCommand(stream, &cmd2, &mut ticket), S_OK);
+        for j in 0..p {
+            let scale = 1.0 - j as f32 / p as f32;
+            let want_r = if j >= 2 { 0.5 * right(j - 2) } else { 0.0 };
+            assert!((inter[2 * j] - left(j) * scale).abs() < 1e-3, "left {j}");
+            assert!((inter[2 * j + 1] - want_r * scale).abs() < 1e-3, "right {j}");
+        }
+        assert_eq!(XDspDeactivate(stream), S_OK);
+        assert_eq!(XDspDisconnect(dsp), S_OK);
+    }
+
+    #[test]
+    fn non_finite_input_samples_are_sanitized_before_convolution() {
+        let mut dsp_mem = vec![0u8; 0x1_0000];
+        let mut dsp = std::ptr::null_mut();
+        assert_eq!(
+            XDspConnectWithMaximumStreamLimit(
+                dsp_mem.as_mut_ptr().cast(),
+                dsp_mem.len() as u32,
+                2,
+                4,
+                2,
+                &mut dsp,
+            ),
+            S_OK
+        );
+        // Short time-domain mono 1024 IR (< 2048 floats): unit impulse.
+        let mut ir = vec![0.0f32; 64];
+        ir[0] = 1.0;
+        let desc = test_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
+        let (mut status_ptr, mut stream) = (std::ptr::null(), std::ptr::null_mut());
+        assert_eq!(XDspActivate(dsp, &desc, &mut status_ptr, &mut stream), S_OK);
+
+        let mut block = vec![0.5f32; BLOCK_SIZE];
+        block[0] = f32::NAN;
+        block[17] = f32::INFINITY;
+        let cmd = Command {
+            gains: [1.0, 1.0],
+            input: block.as_ptr(),
+            output: block.as_mut_ptr(),
+            reserved: 0,
+        };
+        let mut ticket = 0;
+        assert_eq!(XDspSubmitCommand(stream, &cmd, &mut ticket), S_OK);
+        assert!(block.iter().all(|v| v.is_finite()), "output must remain finite");
+        assert!(block[0].abs() < 1e-5);
+        assert!((block[1] - 0.5).abs() < 1e-4);
 
         assert_eq!(XDspDeactivate(stream), S_OK);
         assert_eq!(XDspDisconnect(dsp), S_OK);
