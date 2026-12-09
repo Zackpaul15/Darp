@@ -2551,6 +2551,8 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
                 })
                 .unwrap_or_else(|| format!("adapter #{idx}"));
             let vendor = desc.as_ref().map_or(0, |d| d.VendorId);
+            let device_id = desc.as_ref().map_or(0, |d| d.DeviceId);
+            let amd_gen = crate::amdgen::generation(vendor, device_id).map(crate::amdgen::AmdGen::name);
             let vram_mb = desc.as_ref().map_or(0, |d| d.DedicatedVideoMemory >> 20);
             let mut candidate: Option<ID3D12Device> = None;
             let created = unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut candidate) }
@@ -2567,6 +2569,8 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
                         tracing::info!(
                             adapter = %name,
                             vendor = format_args!("{vendor:#06x}"),
+                            device = format_args!("{device_id:#06x}"),
+                            amd_gen = amd_gen.unwrap_or("n/a"),
                             vram_mb,
                             "host device: selected high-performance adapter"
                         );
