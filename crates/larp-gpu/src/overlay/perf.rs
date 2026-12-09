@@ -39,7 +39,51 @@ impl Size {
 
 /// Compact hardware & active upscaler metadata displayed in [`Size::Full`].
 static ADAPTER_LABEL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+static CPU_LABEL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 static UPSCALER_INFO: std::sync::Mutex<Option<(String, [u32; 2], [u32; 2])>> = std::sync::Mutex::new(None);
+
+/// Reads the CPU brand string once via x86_64 CPUID leaves `0x80000002..=0x80000004`
+/// and trims vendor/core-count boilerplate for compact display in [`Size::Full`].
+fn cpu_label() -> &'static str {
+    CPU_LABEL.get_or_init(|| {
+        #[cfg(target_arch = "x86_64")]
+        {
+            use std::arch::x86_64::__cpuid;
+            let max_ext = __cpuid(0x8000_0000).eax;
+            if max_ext >= 0x8000_0004 {
+                let mut bytes = [0u8; 48];
+                for (i, leaf) in [0x8000_0002u32, 0x8000_0003, 0x8000_0004].into_iter().enumerate() {
+                    let r = __cpuid(leaf);
+                    let base = i * 16;
+                    bytes[base..base + 4].copy_from_slice(&r.eax.to_le_bytes());
+                    bytes[base + 4..base + 8].copy_from_slice(&r.ebx.to_le_bytes());
+                    bytes[base + 8..base + 12].copy_from_slice(&r.ecx.to_le_bytes());
+                    bytes[base + 12..base + 16].copy_from_slice(&r.edx.to_le_bytes());
+                }
+                let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+                let raw = String::from_utf8_lossy(&bytes[..end]);
+                let mut s = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+                for prefix in ["AMD ", "Intel(R) Core(TM) ", "Intel(R) "] {
+                    if let Some(rest) = s.strip_prefix(prefix) {
+                        s = rest.to_owned();
+                    }
+                }
+                if let Some(idx) = s.find("-Core Processor") {
+                    if let Some(sp) = s[..idx].rfind(' ') {
+                        s.truncate(sp);
+                    }
+                }
+                if let Some(rest) = s.strip_suffix(" Processor") {
+                    s = rest.to_owned();
+                }
+                if !s.is_empty() {
+                    return s;
+                }
+            }
+        }
+        "x86_64 CPU".to_owned()
+    })
+}
 
 /// Records the selected render adapter name and optional AMD RDNA generation once.
 pub(crate) fn set_adapter(name: &str, amd_gen: Option<&str>) {
@@ -542,7 +586,57 @@ mod sampler {
                 head.push(span(0, "-", Tone::Dim));
                 head.push(span(3, "fps", Tone::Dim));
             }
-            let mut rows = vec![Row { band: Band::Head, spans: head }];
+            let mut rows = Vec::new();
+            if full {
+                rows.push(line("CPU", super::cpu_label(), Tone::Text));
+                if let Some(adapter) = super::ADAPTER_LABEL.get() {
+                    rows.push(line("GPU", adapter.as_str(), Tone::Text));
+                }
+                let (ws, _) = crate::host::working_set_and_commit();
+                let ram_val = match crate::host::physical_ram() {
+                    Some((avail, total)) => {
+                        format!("{:.1} / {:.0} GB ({:.1} free)", gb(ws), gb(total), gb(avail))
+                    }
+                    None => format!("{:.1} GB", gb(ws)),
+                };
+                rows.push(line("RAM", ram_val, Tone::Value));
+
+                let up = super::UPSCALER_INFO.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let (fg_each, fg_name, _, _) = super::generation();
+                let fg_suffix = if fg_each > 1 {
+                    format!(" + {fg_each}x {fg_name}")
+                } else {
+                    String::new()
+                };
+                match up {
+                    Some((label, render, output)) => {
+                        rows.push(line("Upscaler", format!("{label}{fg_suffix}"), Tone::Value));
+                        rows.push(line(
+                            "Scale",
+                            format!("{}x{} -> {}x{}", render[0], render[1], output[0], output[1]),
+                            Tone::Text,
+                        ));
+                    }
+                    None => {
+                        rows.push(line("Upscaler", format!("Native{fg_suffix}"), Tone::Dim));
+                    }
+                }
+
+                let console_name = match crate::console::current() {
+                    crate::console::Console::SeriesX => "Series X",
+                    crate::console::Console::SeriesS => "Series S",
+                };
+                let interval = crate::frame::current();
+                let cap_text = if interval > 0 {
+                    let cap = (10_000_000u64 + interval / 2) / interval;
+                    format!("{console_name}  {cap} fps cap")
+                } else {
+                    console_name.to_owned()
+                };
+                rows.push(line("Profile", cap_text, Tone::Dim));
+                rows.push(Row { band: Band::Rule, spans: Vec::new() });
+            }
+            rows.push(Row { band: Band::Head, spans: head });
             // The frames' times, a bar each, the top of the graph the
             // longest (at least 33.3 ms, a frame at 30 fps); one more than
             // half again as long as the median is a hitch.
@@ -599,6 +693,10 @@ mod sampler {
             // layer's pools ([`memory`]); and the PC's memory shared with
             // the card once it is used.
             rows.push(line("Commit", format!("{:.1} GB", gb(crate::host::private_bytes())), Tone::Value));
+            if full {
+                let host_pools = crate::hostmem::now().total(Place::Pc);
+                rows.push(line("Host Pools", size(host_pools), Tone::Dim));
+            }
             if let Some(g) = crate::host::host().and_then(|h| h.video_memory_groups()) {
                 let over = |group: [u64; 4]| if group[1] > group[0] { Tone::Fixed } else { Tone::Value };
                 let target = crate::cardmem::figures().map_or(g[0][0], |f| f.target());
@@ -624,56 +722,6 @@ mod sampler {
                     larp_core::i18n::format("perf.compiling_detail", &[&making, &queued]),
                     Tone::Fixed,
                 ));
-            }
-            if full {
-                rows.push(Row { band: Band::Rule, spans: Vec::new() });
-                if let Some(adapter) = super::ADAPTER_LABEL.get() {
-                    rows.push(line("Adapter", adapter.as_str(), Tone::Text));
-                }
-                let (ws, _) = crate::host::working_set_and_commit();
-                let avail = crate::host::available_physical_ram();
-                let ram_val = match avail {
-                    Some(av) => format!("{:.1} GB  ({:.1} free)", gb(ws), gb(av)),
-                    None => format!("{:.1} GB", gb(ws)),
-                };
-                rows.push(line("RAM WS", ram_val, Tone::Value));
-                let host_pools = crate::hostmem::now().total(Place::Pc);
-                rows.push(line("Host Pools", size(host_pools), Tone::Dim));
-
-                let up = super::UPSCALER_INFO.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                match up {
-                    Some((label, render, output)) => {
-                        rows.push(line("Upscaler", label, Tone::Value));
-                        rows.push(line(
-                            "Scale",
-                            format!("{}x{} -> {}x{}", render[0], render[1], output[0], output[1]),
-                            Tone::Text,
-                        ));
-                    }
-                    None => {
-                        rows.push(line("Upscaler", "Native / Title", Tone::Dim));
-                    }
-                }
-                let (fg_each, fg_name, _, _) = super::generation();
-                let fg_text = if fg_each > 1 {
-                    format!("{fg_each}x {fg_name}")
-                } else {
-                    "Off".to_owned()
-                };
-                rows.push(line("Frame Gen", fg_text, if fg_each > 1 { Tone::Now } else { Tone::Dim }));
-
-                let console_name = match crate::console::current() {
-                    crate::console::Console::SeriesX => "Series X",
-                    crate::console::Console::SeriesS => "Series S",
-                };
-                let interval = crate::frame::current();
-                let cap_text = if interval > 0 {
-                    let cap = (10_000_000u64 + interval / 2) / interval;
-                    format!("{console_name}  {cap} fps cap")
-                } else {
-                    console_name.to_owned()
-                };
-                rows.push(line("Profile", cap_text, Tone::Text));
             }
             Panel { columns: COLUMNS, rows }
         }
