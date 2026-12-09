@@ -31,7 +31,9 @@
 
 ---
 
-## Quick Start (3 Steps — No Build Tools Needed)
+## Quick Start (2 Steps — Zero Manual DLL Hunting)
+
+Darp works **immediately out of the box** with zero extra downloads — and AMD users get **1-click FSR 4.0 / 3.1 installation** built right into the launcher.
 
 1. **Download & Extract:**
    - Grab the latest `Darp-<version>-windows-x64.zip` from **[GitHub Releases](https://github.com/Zackpaul15/Darp/releases)** and extract it to a clean folder (e.g. `C:\Darp`).
@@ -40,21 +42,18 @@
      C:\Darp\
        Darp.exe             <- Double-click this to launch
        bin\larp.exe         <- Runtime + shader-replace\
-       bin\fsr\             <- Optional: drop AMD FidelityFX 2.4.0 DLLs here
-       bin\dlss\            <- Optional: drop NVIDIA DLSS DLLs here
+       bin\fsr\             <- Filled automatically by the "Install FSR 4" button
+       bin\dlss\            <- Optional (NVIDIA): drop nvngx_dlss.dll here
        cache\  data\  logs\ <- Created & managed automatically
-       tools\               <- Benchmark script & optional NVIDIA/Defender helpers
+       tools\               <- 1-click FSR installer, benchmark script & optional helpers
      ```
 
-2. **(Optional) Add AMD FSR 4.0 / 3.1 or NVIDIA DLSS DLLs:**
-   - **AMD:** Copy the 3 AMD FidelityFX SDK `2.4.0` DX12 DLLs (`amd_fidelityfx_loader_dx12.dll`, `amd_fidelityfx_upscaler_dx12.dll`, `amd_fidelityfx_framegeneration_dx12.dll`) into `C:\Darp\bin\fsr\`.
-   - **NVIDIA:** Copy `nvngx_dlss.dll` / `nvngx_dlssg.dll` into `C:\Darp\bin\dlss\` and run `tools\2-Fix-NVIDIA-ShaderHeap-RunAsAdmin.bat` once as Administrator.
-   - *Auto-configured:* On first launch, Darp's Auto-Tuner detects your GPU VRAM and `bin\fsr\` DLLs and writes tuned defaults (`frame_rate = 30` + FSR + `2x` FG). Press **F10** in-game anytime to tweak (keeping `30` base + `2x` FG = `60 FPS` preserves authentic console physics while Darp's Async ACEs + `present_queue` keeps display pacing flat).
-
-3. **Pick Your Game Folder & Play:**
-   - Double-click **`C:\Darp\Darp.exe`** (never run as Administrator).
-   - Click **Browse** to select your unpacked game folder (containing `game_scarlett_master.exe` + `.rpf` files), verify the GPU/VRAM & FSR status badge, and click **Launch**.
-   - On first launch, wait for the one-time pipeline compile bar at the top of the window to reach 100% (~10–15 min once; every launch after is fast). Darp automatically rotates save backups on clean exit and prunes old logs.
+2. **Double-Click `C:\Darp\Darp.exe` & Play:**
+   - *(Never run as Administrator.)*
+   - Click **Browse** to select your unpacked game folder (`game_scarlett_master.exe` + `.rpf` files).
+   - **AMD GPUs (1-Click FSR 4):** Click **`Install FSR 4`** once inside `Darp.exe` — it downloads and SHA-256-verifies AMD's official FidelityFX SDK `2.4.0` signed DLLs (**FSR 4.1.2 ML Upscaling + FSR 4.0.2 2x FG**, with automatic FSR `3.1.6` fallback on RX 6000/7000) directly into `bin\fsr\`. On first launch, Darp's Auto-Tuner automatically configures FSR + `2x` FG for your VRAM tier!
+   - **NVIDIA GPUs (Optional):** Drop `nvngx_dlss.dll` / `nvngx_dlssg.dll` into `C:\Darp\bin\dlss\` and run `tools\2-Fix-NVIDIA-ShaderHeap-RunAsAdmin.bat` once as Administrator.
+   - Click **`PLAY DARP`**. Wait for the one-time pipeline compile bar at the top of the window to reach 100% (~10–15 min once; every launch after is fast). Press **F10** in-game anytime to tweak settings (keeping `30` base + `2x` FG = `60 FPS` preserves authentic console physics while Darp's Async ACEs + `present_queue` keeps display pacing flat).
    - *(Prefer batch scripts? `Darp-Play.bat` is included right next to `Darp.exe`.)*
 
 ### Optional: Benchmark & Share Your Results

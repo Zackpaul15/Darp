@@ -50,6 +50,7 @@ const ID_STATUS_LBL: isize = 109;
 const ID_FSR_LBL: isize = 110;
 
 const WM_LAUNCH_DONE: u32 = WM_APP + 1;
+const WM_FSR_DONE: u32 = WM_APP + 2;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 // Dark palette (BGR COLORREF)
@@ -64,12 +65,14 @@ struct AppState {
     gpu: Option<logic::GpuInfo>,
     game_dir: Option<PathBuf>,
     running: bool,
+    installing_fsr: bool,
     last_status: String,
     hwnd_main: isize,
     hwnd_game: isize,
     hwnd_preset: isize,
     hwnd_input: isize,
     hwnd_play: isize,
+    hwnd_fsr_btn: isize,
     hwnd_status: isize,
     hwnd_fsr_lbl: isize,
     brush_bg: isize,
@@ -426,9 +429,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     (WS_CHILD | WS_VISIBLE | WS_TABSTOP).0 | BS_PUSHBUTTON as u32,
                     197, 310, 166, 30, ID_LOGS_BTN,
                 );
-                let _fsr = make(
+                let fsr_btn_text = {
+                    let s = STATE.get().unwrap().lock().unwrap();
+                    if logic::UpscalerStatus::detect(&s.layout.bin_dir).fsr_fg {
+                        "Open FSR Folder"
+                    } else {
+                        "Install FSR 4"
+                    }
+                };
+                let hwnd_fsr_btn = make(
                     w!("BUTTON"),
-                    "Open FSR Folder",
+                    fsr_btn_text,
                     (WS_CHILD | WS_VISIBLE | WS_TABSTOP).0 | BS_PUSHBUTTON as u32,
                     374, 310, 166, 30, ID_FSR_BTN,
                 );
@@ -446,6 +457,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 s.hwnd_preset = hwnd_preset.0 as isize;
                 s.hwnd_input = hwnd_input.0 as isize;
                 s.hwnd_play = hwnd_play.0 as isize;
+                s.hwnd_fsr_btn = hwnd_fsr_btn.0 as isize;
                 s.hwnd_status = hwnd_status.0 as isize;
                 s.hwnd_fsr_lbl = hwnd_fsr_lbl.0 as isize;
                 s.font_title = font_title.0 as isize;
@@ -507,13 +519,68 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     open_in_explorer(&logs_dir);
                 }
                 ID_FSR_BTN => {
-                    let (bin_dir, hwnd_fsr_lbl) = {
-                        let s = STATE.get().unwrap().lock().unwrap();
-                        (s.layout.bin_dir.clone(), HWND(s.hwnd_fsr_lbl as _))
+                    let (root, bin_dir, hwnd_fsr_btn, hwnd_status, already_ready, busy) = {
+                        let mut s = STATE.get().unwrap().lock().unwrap();
+                        let ready = logic::UpscalerStatus::detect(&s.layout.bin_dir).fsr_fg;
+                        let busy = s.installing_fsr;
+                        if !ready && !busy {
+                            s.installing_fsr = true;
+                        }
+                        (
+                            s.root.clone(),
+                            s.layout.bin_dir.clone(),
+                            HWND(s.hwnd_fsr_btn as _),
+                            HWND(s.hwnd_status as _),
+                            ready,
+                            busy,
+                        )
                     };
-                    open_in_explorer(&bin_dir.join("fsr"));
-                    let summary = format!("Upscaler: {}", logic::UpscalerStatus::detect(&bin_dir).summary());
-                    set_text(hwnd_fsr_lbl, &summary);
+                    if busy {
+                        return LRESULT(0);
+                    }
+                    let fsr_dir = bin_dir.join("fsr");
+                    let installer = root.join("tools").join("install-fsr.ps1");
+                    if already_ready || !installer.is_file() {
+                        if !already_ready {
+                            if let Ok(mut s) = STATE.get().unwrap().lock() {
+                                s.installing_fsr = false;
+                            }
+                        }
+                        open_in_explorer(&fsr_dir);
+                        return LRESULT(0);
+                    }
+                    unsafe {
+                        let _ = EnableWindow(hwnd_fsr_btn, false);
+                    }
+                    set_text(hwnd_status, "Downloading AMD FSR 4.0/3.1 from AMD GPUOpen (~83 MB)...");
+                    let main_hwnd = hwnd.0 as isize;
+                    std::thread::spawn(move || {
+                        let out = Command::new("powershell.exe")
+                            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+                            .arg(&installer)
+                            .args(["-FsrDir"])
+                            .arg(&fsr_dir)
+                            .creation_flags(CREATE_NO_WINDOW)
+                            .output();
+                        let msg = match out {
+                            Ok(o) if o.status.success() => {
+                                "AMD FSR 4.0 / 3.1 installed & SHA-256 verified! Ready to play.".to_owned()
+                            }
+                            Ok(o) => {
+                                let err = String::from_utf8_lossy(&o.stderr);
+                                let first = err.lines().next().unwrap_or("download failed").trim();
+                                format!("FSR 4 install failed: {first}")
+                            }
+                            Err(e) => format!("FSR 4 install failed: {e}"),
+                        };
+                        if let Ok(mut s) = STATE.get().unwrap().lock() {
+                            s.installing_fsr = false;
+                            s.last_status = msg;
+                        }
+                        unsafe {
+                            let _ = PostMessageW(Some(HWND(main_hwnd as _)), WM_FSR_DONE, WPARAM(0), LPARAM(0));
+                        }
+                    });
                 }
                 _ => {}
             }
@@ -525,9 +592,36 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 && let Ok(s) = cell.lock()
                 && s.hwnd_fsr_lbl != 0
             {
-                let summary = format!("Upscaler: {}", logic::UpscalerStatus::detect(&s.layout.bin_dir).summary());
+                let status = logic::UpscalerStatus::detect(&s.layout.bin_dir);
+                let summary = format!("Upscaler: {}", status.summary());
                 set_text(HWND(s.hwnd_fsr_lbl as _), &summary);
+                if s.hwnd_fsr_btn != 0 {
+                    set_text(
+                        HWND(s.hwnd_fsr_btn as _),
+                        if status.fsr_fg { "Open FSR Folder" } else { "Install FSR 4" },
+                    );
+                }
             }
+            LRESULT(0)
+        }
+        WM_FSR_DONE => {
+            let (hwnd_fsr_btn, hwnd_fsr_lbl, hwnd_status, bin_dir, text) = {
+                let s = STATE.get().unwrap().lock().unwrap();
+                (
+                    HWND(s.hwnd_fsr_btn as _),
+                    HWND(s.hwnd_fsr_lbl as _),
+                    HWND(s.hwnd_status as _),
+                    s.layout.bin_dir.clone(),
+                    s.last_status.clone(),
+                )
+            };
+            let status = logic::UpscalerStatus::detect(&bin_dir);
+            unsafe {
+                let _ = EnableWindow(hwnd_fsr_btn, true);
+            }
+            set_text(hwnd_fsr_btn, if status.fsr_fg { "Open FSR Folder" } else { "Install FSR 4" });
+            set_text(hwnd_fsr_lbl, &format!("Upscaler: {}", status.summary()));
+            set_text(hwnd_status, &text);
             LRESULT(0)
         }
         WM_LAUNCH_DONE => {
@@ -563,12 +657,14 @@ fn main() {
         gpu,
         game_dir,
         running: false,
+        installing_fsr: false,
         last_status: String::new(),
         hwnd_main: 0,
         hwnd_game: 0,
         hwnd_preset: 0,
         hwnd_input: 0,
         hwnd_play: 0,
+        hwnd_fsr_btn: 0,
         hwnd_status: 0,
         hwnd_fsr_lbl: 0,
         brush_bg: brush_bg.0 as isize,

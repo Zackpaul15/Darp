@@ -130,9 +130,11 @@ if (Test-Path -LiteralPath $launchersSrc) {
     ''
     'NVIDIA users: run tools\2-Fix-NVIDIA-ShaderHeap-RunAsAdmin.bat once as Administrator.'
 ) | Set-Content -Path (Join-Path $binDir 'dlss\README-DLSS.txt') -Encoding ASCII
-$benchSrc = Join-Path $RepoRoot 'tools\darp-benchmark.ps1'
-if (Test-Path -LiteralPath $benchSrc) {
-    Copy-Item -Force $benchSrc $toolsDst
+foreach ($toolFile in @('install-fsr.ps1', 'darp-benchmark.ps1')) {
+    $src = Join-Path $RepoRoot "tools\$toolFile"
+    if (Test-Path -LiteralPath $src) {
+        Copy-Item -Force $src $toolsDst
+    }
 }
 $controlsExample = Join-Path $RepoRoot 'docs\controls.example.ini'
 if (Test-Path -LiteralPath $controlsExample) {
@@ -145,7 +147,6 @@ foreach ($doc in @('README.md', 'LICENSE')) {
 
 Write-Host "`nDone! Ready-to-run Darp folder staged at: $OutDirFull"
 Write-Host "Next steps:"
-Write-Host "  1. (Optional - AMD FSR 4.0 / 3.1) Copy AMD FidelityFX SDK 2.4.0 DLLs into: $binDir\fsr\"
-Write-Host "  2. (Optional - NVIDIA DLSS)       Copy nvngx_dlss.dll / nvngx_dlssg.dll into: $binDir\dlss\"
-Write-Host "  3. Double-click $OutDirFull\Darp.exe (native GUI launcher: selects game folder, shows GPU/FSR status, auto-backs up saves on clean exit)."
-Write-Host "  4. (Optional) Capture a sanitized benchmark scorecard: .\tools\darp-benchmark.ps1 -DarpDir `"$OutDirFull`" -Label my-run"
+Write-Host "  1. Double-click $OutDirFull\Darp.exe (select your game folder; click 'Install FSR 4' once for 1-click AMD FSR 4.0/3.1 setup; click PLAY DARP)."
+Write-Host "  2. (Optional - NVIDIA DLSS) Copy nvngx_dlss.dll / nvngx_dlssg.dll into: $binDir\dlss\"
+Write-Host "  3. (Optional) Capture a sanitized benchmark scorecard: .\tools\darp-benchmark.ps1 -DarpDir `"$OutDirFull`" -Label my-run"

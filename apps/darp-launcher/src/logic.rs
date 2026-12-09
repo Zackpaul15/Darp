@@ -45,7 +45,7 @@ impl UpscalerStatus {
         } else if self.dlss {
             "NVIDIA DLSS Ready (bin\\dlss\\)".to_owned()
         } else {
-            "No FSR/DLSS DLLs found — click Open FSR Folder to add FidelityFX 2.4.0 DLLs".to_owned()
+            "Not installed — click Install FSR 4 for 1-click AMD FSR 4.0/3.1 setup (or play now)".to_owned()
         }
     }
 }

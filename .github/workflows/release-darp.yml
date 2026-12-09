@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release version label (e.g. v1.2.4-darp.2)'
+        description: 'Release version label (e.g. v1.2.4-darp.3)'
         required: true
-        default: 'v1.2.4-darp.2'
+        default: 'v1.2.4-darp.3'
 
 permissions:
   contents: write
@@ -77,6 +77,7 @@ jobs:
               'NVIDIA users: run tools\2-Fix-NVIDIA-ShaderHeap-RunAsAdmin.bat once as Administrator.'
           ) | Set-Content -Path "$binDir\dlss\README-DLSS.txt" -Encoding ASCII
           Copy-Item -Force 'docs\controls.example.ini' "$stage\controls.example.ini"
+          Copy-Item -Force 'tools\install-fsr.ps1' "$toolsDir\install-fsr.ps1"
           Copy-Item -Force 'tools\darp-benchmark.ps1' "$toolsDir\darp-benchmark.ps1"
           Copy-Item -Force 'README.md' "$stage\README.md"
           Copy-Item -Force 'LICENSE' "$stage\LICENSE"
