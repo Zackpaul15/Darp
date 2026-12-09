@@ -21,9 +21,9 @@
 4. **Opt-In Read-Only Sibling DXIL Pipeline Blob Fallback (`crates/larp-gpu/src/pipeline/blobs.rs`):**
    - Strictly opt-in via `<pipelines>/fallback-parent.txt` (off by default; live caches stay isolated and parent caches are never written to). Accepted hits copy into the candidate's own store for self-containment, cutting isolated candidate cold starts from ~15–25 min to **`~1.6 min`**.
 5. **Zero-Config AMD Auto-Tuner (`crates/larp-hle/src/settings/autotune.rs`, `crates/larp-gpu/src/host.rs`):**
-   - On first launch (only when `settings.ini` doesn't exist yet — never overwrites user edits), probes DXGI VRAM + primary display resolution + `bin\fsr\` DLLs and writes tuned AMD defaults: `2560×1440` + `frame_rate = 30` + FSR Quality + `2x` FG on 12–24 GB Radeon cards, or `1920×1080` + `texture_detail = 1 level down` + FSR Balanced + `2x` FG on 8–10 GB cards to prevent launch-day OOMs.
+   - On first launch (only when `settings.ini` doesn't exist yet — never overwrites user edits), probes DXGI VRAM + primary display resolution + `bin\fsr\` DLLs and writes tuned AMD defaults: `2560×1440` + `frame_rate = 30` + FSR Quality + `2x` FG on 16 GB+ Radeon cards, `2560×1440` + FSR Balanced + `2x` FG on 12 GB cards, or `1920×1080` + `texture_detail = 1 level down` + FSR Balanced + `2x` FG on 8–10 GB cards *(unit-tested; 8–12 GB hardware telemetry welcome)*.
 6. **Smart Memory & VRAM Guardrails (`crates/larp-gpu/src/{pipeline/make.rs,cardmem.rs}`):**
-   - Caps concurrent DXIL pipeline compiler workers by live Windows available commit headroom (`ullAvailPageFile`) to prevent compile-time OOMs on 16–32 GB PCs, and enables zero-FPS-cost alias-pool VRAM sharing automatically on 8–12 GB GPUs (`SHARE_UNDER = 13 GiB`).
+   - Caps concurrent DXIL pipeline compiler workers by live Windows available commit headroom (`ullAvailPageFile`) to help prevent compile-time OOMs on 16–32 GB PCs, and enables alias-pool VRAM sharing automatically on 8–12 GB GPUs (`SHARE_UNDER = 13 GiB`, `LARP_ALIAS_SHARE=0` to opt out; awaiting 12 GB hardware telemetry).
 7. **Unified Launcher, Auto Save Backups & Community Benchmarking (`Darp-Play.bat`, `darp-benchmark.ps1`):**
    - One-click launcher with auto VRAM preset detection (`series-x` vs `series-s`), log/dump retention, automatic rotating save backups on clean exit, and a sanitized benchmark scorecard generator.
 
@@ -31,7 +31,7 @@
 
 ## Quick Start
 
-> **Easiest (No Build Tools Needed):** Download `Darp-<version>-windows-x64.zip` from **[GitHub Releases](https://github.com/Zackpaul15/Darp/releases)**, extract it (e.g. `C:\Darp`), and skip straight to **Step 2**.
+> **Easiest (No Build Tools Needed):** Download the latest `Darp-<version>-windows-x64.zip` from **[GitHub Releases](https://github.com/Zackpaul15/Darp/releases)** (once published), extract it (e.g. `C:\Darp`), and skip straight to **Step 2** — or build from source in 1 command below.
 
 **Building from Source Requirements:** Windows 10/11 x64, [Rust (`stable`)](https://rustup.rs), **Visual Studio 2022 C++ Build Tools** (*Desktop development with C++*), and the **Windows 10/11 SDK** (`dxc.exe`).
 

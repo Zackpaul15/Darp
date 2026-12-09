@@ -13,18 +13,19 @@ All numbers below are measured live on real hardware using PresentMon (`MsBetwee
 
 ---
 
-## 1. Frame Generation On-Screen Pacing (Dedicated High-Priority Present Queue)
+## 1. Frame Generation On-Screen Pacing (Dedicated Present Queue + Async Compute ACEs)
 
-Measured with AMD FidelityFX SDK `2.4.0` (**FSR `4.1.2` Quality** `1712×960 → 2560×1440` + **FSR `4.0.2` 2x FG**, `frame_rate = 30` → `60 FPS` output, `HUDLessColor` ON). Steady-state frames (`after frame 3,000`):
+Measured with AMD FidelityFX SDK `2.4.0` (**FSR `4.1.2` Quality** `1712×960 → 2560×1440` + **FSR `4.0.2` 2x FG**, `frame_rate = 30` → `60 FPS` output, `HUDLessColor` ON). Note: these are separate played sessions of different durations (`9.58 min`, `5.68 min`, `4.54 min`) rather than identical scripted camera paths; both whole-run and steady-state (`after frame 3,000`) figures are shown below:
 
-| Metric (Steady-State On-Screen Display) | Upstream Shared `GRAPHICS` (`N = 29,257`) | Darp Dedicated `present_queue` (`N = 15,204`) | Darp `present_queue` + Async Compute ACEs (`N = 11,339`) | Total Improvement |
-|---|---:|---:|---:|---:|
-| **On-screen `>10 ms` judder (`MBDC_swing10`)** | `94.8%` | `3.3%` | **`1.4%`** | **`67.7×` reduction** |
-| **Odd vs Even `MsBetweenDisplayChange` (p50)** | `22.46 / 10.90 ms` (`11.56 ms` split) | `18.11 / 15.74 ms` | **`18.32 / 15.44 ms`** | **`4.0×` tighter** |
-| **On-screen `p10`–`p90` spread** | `8.50 – 24.98 ms` | `13.33 – 19.96 ms` | **`13.62 – 19.78 ms`** | Eliminated `26–28 ms` stalls |
-| **Steady-state `>50 ms` (`MBP` / `MBDC`)** | `0.007%` / `0.021%` | `0.092%` / `0.099%` | **`0.000%` / `0.000%`** | **Zero hitches >50 ms** |
-| **Peak Dedicated VRAM** | `10.17 GiB` | `10.12 GiB` | **`10.16 GiB`** | Same budget |
-| **D3D12 Errors / Dropped Pipelines** | `0 / 0` | `0 / 0` | **`0 / 0`** | Clean (`flags=0x9` async) |
+| Metric | Darp Pre-Queue Base (`25ac998`, `9.58 min`, `N_steady = 29,257`) | Dedicated `present_queue` (`14ce8dc`, `5.68 min`, `N_steady = 15,204`) | `present_queue` + Async Compute ACEs (`eff9a83`, `4.54 min`, `N_steady = 11,339`) |
+|---|---:|---:|---:|
+| **Steady-state on-screen `>10 ms` judder (`MBDC_swing10`)** | `94.8%` | `3.3%` | **`1.4%`** (`67.7×` reduction) |
+| **Odd vs Even `MsBetweenDisplayChange` (p50)** | `22.46 / 10.90 ms` (`11.56 ms` split) | `18.11 / 15.74 ms` (`2.37 ms` split) | **`18.32 / 15.44 ms`** (`2.88 ms` split) |
+| **Steady-state `MsBetweenDisplayChange` `p10`–`p90`** | `8.50 – 24.98 ms` | `13.33 – 19.96 ms` | **`13.62 – 19.78 ms`** |
+| **Whole-run `>50 ms` (`MsBetweenPresents`, incl. menu/load)** | `0.06%` | `0.32%` | **`0.10%`** |
+| **Steady-state `>50 ms` (`MBP` / `MBDC`)** | `0.007%` / `0.021%` | `0.092%` / `0.099%` | **`0.000%` / `0.000%`** |
+| **Peak Dedicated VRAM** | `10.17 GiB` | `10.12 GiB` | **`10.16 GiB`** |
+| **D3D12 Errors / Dropped Pipelines** | `0 / 0` | `0 / 0` | **`0 / 0`** (`flags=0x9` async) |
 
 *Why it happened:* Submitting `Presenting::show()` onto `queues[GRAPHICS]` caused `Kept` frames to queue behind `4–10 ms` of the title's next-frame draw calls (`7,000–10,000` draws/frame). Moving presentation to a dedicated `D3D12_COMMAND_QUEUE_PRIORITY_HIGH` queue with bidirectional GPU fence sync removed the FIFO stall.
 

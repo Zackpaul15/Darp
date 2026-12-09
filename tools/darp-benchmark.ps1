@@ -142,7 +142,7 @@ $peakPrivGib = [math]::Round($peakPriv / 1024.0, 2)
 $peakVramGib = [math]::Round($vramMaxMb / 1024.0, 2)
 
 # Parse PresentMon CSV if captured
-$pmSection = "- PresentMon not captured (place ``PresentMon*.exe`` in ``$DarpRoot\tools\`` for display-pacing stats)."
+$pmSection = '- PresentMon not captured (place `PresentMon*.exe` in `<Darp>\tools\` for display-pacing stats).'
 if (Test-Path -LiteralPath $PmCsv) {
     $rows = Import-Csv -LiteralPath $PmCsv
     if ($rows.Count -gt 100) {

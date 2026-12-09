@@ -43,6 +43,10 @@ for %%D in (cache data logs mods) do (
 set "DARP_PRESET=series-s"
 for /f "usebackq delims=" %%P in (`powershell -NoProfile -ExecutionPolicy Bypass -File "%LARP_ROOT%\darp-housekeeping.ps1" -Action DetectPreset -LarpRoot "%LARP_ROOT%"`) do set "DARP_PRESET=%%P"
 
+set "DARP_CONSOLE_ARG=--console %DARP_PRESET%"
+echo %* | findstr /i /c:"--console" >nul
+if not errorlevel 1 set "DARP_CONSOLE_ARG="
+
 powershell -NoProfile -ExecutionPolicy Bypass -File "%LARP_ROOT%\darp-housekeeping.ps1" -Action PruneLogs -LarpRoot "%LARP_ROOT%"
 
 for /f %%T in ('powershell -NoProfile -Command "Get-Date -Format yyyyMMdd-HHmmss"') do set "TS=%%T"
@@ -60,12 +64,16 @@ set "LARP_PIPELINE_WAIT_MS=8"
 set "LARP_LOG=info"
 
 echo.
-echo   Darp Launcher: preset=%DARP_PRESET%  (override with --console series-s or series-x)
+if defined DARP_CONSOLE_ARG (
+    echo   Darp Launcher: preset=%DARP_PRESET%  ^(override with --console series-s or series-x^)
+) else (
+    echo   Darp Launcher: using custom --console flag from arguments
+)
 echo   Log: %RUNLOG%
 echo.
 
 pushd "%LARP_ROOT%"
-"%LARP_ROOT%\bin\larp.exe" run "%LARP_GAME_EXE%" --execute --console %DARP_PRESET% %* >"%RUNLOG%" 2>&1
+"%LARP_ROOT%\bin\larp.exe" run "%LARP_GAME_EXE%" --execute %DARP_CONSOLE_ARG% %* >"%RUNLOG%" 2>&1
 set "CODE=%ERRORLEVEL%"
 popd
 
