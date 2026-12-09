@@ -48,9 +48,13 @@ const ID_LOGS_BTN: isize = 107;
 const ID_FSR_BTN: isize = 108;
 const ID_STATUS_LBL: isize = 109;
 const ID_FSR_LBL: isize = 110;
+const ID_CACHE_LBL: isize = 111;
+const ID_ZIP_BTN: isize = 112;
+const ID_UPDATE_BTN: isize = 113;
 
 const WM_LAUNCH_DONE: u32 = WM_APP + 1;
 const WM_FSR_DONE: u32 = WM_APP + 2;
+const WM_UTIL_DONE: u32 = WM_APP + 3;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 // Dark palette (BGR COLORREF)
@@ -73,8 +77,11 @@ struct AppState {
     hwnd_input: isize,
     hwnd_play: isize,
     hwnd_fsr_btn: isize,
+    hwnd_zip_btn: isize,
+    hwnd_update_btn: isize,
     hwnd_status: isize,
     hwnd_fsr_lbl: isize,
+    hwnd_cache_lbl: isize,
     brush_bg: isize,
     brush_field: isize,
     font_title: isize,
@@ -139,6 +146,13 @@ fn pick_folder(owner: HWND) -> Option<PathBuf> {
 fn open_in_explorer(path: &Path) {
     let _ = fs::create_dir_all(path);
     let wide = to_wide(&path.to_string_lossy());
+    unsafe {
+        ShellExecuteW(None, w!("open"), PCWSTR(wide.as_ptr()), None, None, SW_SHOW);
+    }
+}
+
+fn open_url(url: &str) {
+    let wide = to_wide(url);
     unsafe {
         ShellExecuteW(None, w!("open"), PCWSTR(wide.as_ptr()), None, None, SW_SHOW);
     }
@@ -347,7 +361,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     20, 44, 520, 20, 0,
                 );
 
-                let (gpu_line, fsr_line, game_text, auto_preset) = {
+                let (gpu_line, fsr_line, cache_line, game_text, auto_preset) = {
                     let s = STATE.get().unwrap().lock().unwrap();
                     let gpu_line = match &s.gpu {
                         Some(g) => format!(
@@ -359,6 +373,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         None => "GPU: Not detected  |  Auto Preset: series-s".to_owned(),
                     };
                     let fsr_line = format!("Upscaler: {}", logic::UpscalerStatus::detect(&s.layout.bin_dir).summary());
+                    let cache_line = format!("Cache: {}", logic::CacheStatus::detect(&s.layout.cache_dir).summary());
                     let game_text = s
                         .game_dir
                         .as_ref()
@@ -369,44 +384,45 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         .as_ref()
                         .map_or("series-s", |g| logic::recommended_preset(g.vram_mib))
                         .to_owned();
-                    (gpu_line, fsr_line, game_text, auto_preset)
+                    (gpu_line, fsr_line, cache_line, game_text, auto_preset)
                 };
 
                 let _gpu_lbl = make(w!("STATIC"), &gpu_line, (WS_CHILD | WS_VISIBLE).0, 20, 74, 520, 20, 0);
                 let hwnd_fsr_lbl = make(w!("STATIC"), &fsr_line, (WS_CHILD | WS_VISIBLE).0, 20, 96, 520, 20, ID_FSR_LBL);
+                let hwnd_cache_lbl = make(w!("STATIC"), &cache_line, (WS_CHILD | WS_VISIBLE).0, 20, 118, 520, 20, ID_CACHE_LBL);
 
-                let _gd_lbl = make(w!("STATIC"), "Game Folder (contains game_scarlett_master.exe):", (WS_CHILD | WS_VISIBLE).0, 20, 128, 400, 20, 0);
+                let _gd_lbl = make(w!("STATIC"), "Game Folder (contains game_scarlett_master.exe):", (WS_CHILD | WS_VISIBLE).0, 20, 148, 400, 20, 0);
                 let hwnd_game = make(
                     w!("EDIT"),
                     &game_text,
                     (WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP).0 | 0x0800, // ES_READONLY
-                    20, 150, 420, 26, ID_GAME_EDIT,
+                    20, 170, 420, 26, ID_GAME_EDIT,
                 );
                 let _browse = make(
                     w!("BUTTON"),
                     "Browse...",
                     (WS_CHILD | WS_VISIBLE | WS_TABSTOP).0 | BS_PUSHBUTTON as u32,
-                    448, 149, 92, 28, ID_BROWSE_BTN,
+                    448, 169, 92, 28, ID_BROWSE_BTN,
                 );
 
-                let _p_lbl = make(w!("STATIC"), "Console Preset:", (WS_CHILD | WS_VISIBLE).0, 20, 190, 120, 20, 0);
+                let _p_lbl = make(w!("STATIC"), "Console Preset:", (WS_CHILD | WS_VISIBLE).0, 20, 210, 120, 20, 0);
                 let hwnd_preset = make(
                     w!("COMBOBOX"),
                     "",
                     (WS_CHILD | WS_VISIBLE | WS_TABSTOP).0 | CBS_DROPDOWNLIST as u32,
-                    20, 212, 248, 120, ID_PRESET_COMBO,
+                    20, 232, 248, 120, ID_PRESET_COMBO,
                 );
                 add_combo_item(hwnd_preset, &format!("Auto ({auto_preset})"));
                 add_combo_item(hwnd_preset, "Series X (16 GB+ VRAM)");
                 add_combo_item(hwnd_preset, "Series S (8-12 GB VRAM)");
                 SendMessageW(hwnd_preset, CB_SETCURSEL, Some(WPARAM(0)), None);
 
-                let _i_lbl = make(w!("STATIC"), "Controls:", (WS_CHILD | WS_VISIBLE).0, 290, 190, 120, 20, 0);
+                let _i_lbl = make(w!("STATIC"), "Controls:", (WS_CHILD | WS_VISIBLE).0, 290, 210, 120, 20, 0);
                 let hwnd_input = make(
                     w!("COMBOBOX"),
                     "",
                     (WS_CHILD | WS_VISIBLE | WS_TABSTOP).0 | CBS_DROPDOWNLIST as u32,
-                    290, 212, 250, 120, ID_INPUT_COMBO,
+                    290, 232, 250, 120, ID_INPUT_COMBO,
                 );
                 add_combo_item(hwnd_input, "Auto (KBM + Gamepad)");
                 add_combo_item(hwnd_input, "Keyboard & Mouse");
@@ -417,7 +433,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     w!("BUTTON"),
                     "PLAY DARP",
                     (WS_CHILD | WS_VISIBLE | WS_TABSTOP).0 | BS_DEFPUSHBUTTON as u32,
-                    20, 258, 520, 40, ID_PLAY_BTN,
+                    20, 278, 520, 40, ID_PLAY_BTN,
                 );
                 set_font(hwnd_play, font_title);
 
@@ -425,13 +441,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     w!("BUTTON"),
                     "Backup Saves",
                     (WS_CHILD | WS_VISIBLE | WS_TABSTOP).0 | BS_PUSHBUTTON as u32,
-                    20, 310, 166, 30, ID_BACKUP_BTN,
+                    20, 330, 166, 30, ID_BACKUP_BTN,
                 );
                 let _logs = make(
                     w!("BUTTON"),
                     "Open Logs",
                     (WS_CHILD | WS_VISIBLE | WS_TABSTOP).0 | BS_PUSHBUTTON as u32,
-                    197, 310, 166, 30, ID_LOGS_BTN,
+                    197, 330, 166, 30, ID_LOGS_BTN,
                 );
                 let fsr_btn_text = {
                     let s = STATE.get().unwrap().lock().unwrap();
@@ -445,14 +461,27 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     w!("BUTTON"),
                     fsr_btn_text,
                     (WS_CHILD | WS_VISIBLE | WS_TABSTOP).0 | BS_PUSHBUTTON as u32,
-                    374, 310, 166, 30, ID_FSR_BTN,
+                    374, 330, 166, 30, ID_FSR_BTN,
+                );
+
+                let hwnd_zip_btn = make(
+                    w!("BUTTON"),
+                    "Zip Logs (Bug Report)",
+                    (WS_CHILD | WS_VISIBLE | WS_TABSTOP).0 | BS_PUSHBUTTON as u32,
+                    20, 368, 255, 28, ID_ZIP_BTN,
+                );
+                let hwnd_update_btn = make(
+                    w!("BUTTON"),
+                    &format!("Check Updates ({})", logic::DARP_VERSION),
+                    (WS_CHILD | WS_VISIBLE | WS_TABSTOP).0 | BS_PUSHBUTTON as u32,
+                    285, 368, 255, 28, ID_UPDATE_BTN,
                 );
 
                 let hwnd_status = make(
                     w!("STATIC"),
                     "Ready. Saves are backed up automatically on clean exit.",
                     (WS_CHILD | WS_VISIBLE).0,
-                    20, 352, 520, 22, ID_STATUS_LBL,
+                    20, 408, 520, 22, ID_STATUS_LBL,
                 );
 
                 let mut s = STATE.get().unwrap().lock().unwrap();
@@ -462,8 +491,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 s.hwnd_input = hwnd_input.0 as isize;
                 s.hwnd_play = hwnd_play.0 as isize;
                 s.hwnd_fsr_btn = hwnd_fsr_btn.0 as isize;
+                s.hwnd_zip_btn = hwnd_zip_btn.0 as isize;
+                s.hwnd_update_btn = hwnd_update_btn.0 as isize;
                 s.hwnd_status = hwnd_status.0 as isize;
                 s.hwnd_fsr_lbl = hwnd_fsr_lbl.0 as isize;
+                s.hwnd_cache_lbl = hwnd_cache_lbl.0 as isize;
                 s.font_title = font_title.0 as isize;
                 s.font_ui = font_ui.0 as isize;
             }
@@ -475,7 +507,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let ctrl = lparam.0;
             unsafe {
                 SetBkMode(hdc, TRANSPARENT);
-                SetTextColor(hdc, if ctrl == s.hwnd_status || ctrl == s.hwnd_fsr_lbl { TEXT_MUTED } else { TEXT_LIGHT });
+                SetTextColor(
+                    hdc,
+                    if ctrl == s.hwnd_status || ctrl == s.hwnd_fsr_lbl || ctrl == s.hwnd_cache_lbl {
+                        TEXT_MUTED
+                    } else {
+                        TEXT_LIGHT
+                    },
+                );
                 SetBkColor(hdc, BG_DARK);
             }
             LRESULT(s.brush_bg)
@@ -590,6 +629,96 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         }
                     });
                 }
+                ID_ZIP_BTN => {
+                    let (root, layout, hwnd_zip_btn, hwnd_status) = {
+                        let s = STATE.get().unwrap().lock().unwrap();
+                        (
+                            s.root.clone(),
+                            s.layout.clone(),
+                            HWND(s.hwnd_zip_btn as _),
+                            HWND(s.hwnd_status as _),
+                        )
+                    };
+                    let larp_exe = layout.bin_dir.join("larp.exe");
+                    if !larp_exe.is_file() {
+                        set_text(hwnd_status, "larp.exe is missing from this Darp folder.");
+                        return LRESULT(0);
+                    }
+                    unsafe {
+                        let _ = EnableWindow(hwnd_zip_btn, false);
+                    }
+                    set_text(hwnd_status, "Creating sanitized log ZIP (username stripped)...");
+                    let main_hwnd = hwnd.0 as isize;
+                    std::thread::spawn(move || {
+                        let out = Command::new(&larp_exe)
+                            .arg("zip-logs")
+                            .current_dir(&root)
+                            .env("LARP_CACHE_DIR", &layout.cache_dir)
+                            .env("LARP_DATA_DIR", &layout.data_dir)
+                            .creation_flags(CREATE_NO_WINDOW)
+                            .output();
+                        let msg = match out {
+                            Ok(o) if o.status.success() => {
+                                open_in_explorer(&root);
+                                "Sanitized log ZIP created! (Never upload .dmp files.)".to_owned()
+                            }
+                            Ok(o) => {
+                                let err = String::from_utf8_lossy(&o.stderr);
+                                let first = err.lines().next().unwrap_or("zip-logs failed").trim();
+                                format!("Zip Logs failed: {first}")
+                            }
+                            Err(e) => format!("Zip Logs failed: {e}"),
+                        };
+                        if let Ok(mut s) = STATE.get().unwrap().lock() {
+                            s.last_status = msg;
+                        }
+                        unsafe {
+                            let _ = PostMessageW(Some(HWND(main_hwnd as _)), WM_UTIL_DONE, WPARAM(0), LPARAM(0));
+                        }
+                    });
+                }
+                ID_UPDATE_BTN => {
+                    let (hwnd_update_btn, hwnd_status) = {
+                        let s = STATE.get().unwrap().lock().unwrap();
+                        (HWND(s.hwnd_update_btn as _), HWND(s.hwnd_status as _))
+                    };
+                    unsafe {
+                        let _ = EnableWindow(hwnd_update_btn, false);
+                    }
+                    set_text(hwnd_status, "Checking GitHub Releases for updates...");
+                    let main_hwnd = hwnd.0 as isize;
+                    std::thread::spawn(move || {
+                        let ps_cmd = format!(
+                            "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
+                             (Invoke-RestMethod -Uri '{}' -Headers @{{'User-Agent'='Darp-Launcher'}}).tag_name",
+                            logic::RELEASES_API_URL
+                        );
+                        let out = Command::new("powershell.exe")
+                            .args(["-NoProfile", "-Command", &ps_cmd])
+                            .creation_flags(CREATE_NO_WINDOW)
+                            .output();
+                        let msg = match out {
+                            Ok(o) if o.status.success() => {
+                                let tag = String::from_utf8_lossy(&o.stdout).trim().to_owned();
+                                if tag.is_empty() {
+                                    "Could not read latest release tag.".to_owned()
+                                } else if tag == logic::DARP_VERSION {
+                                    format!("Up to date ({})!", logic::DARP_VERSION)
+                                } else {
+                                    open_url(logic::RELEASES_WEB_URL);
+                                    format!("Update available: {tag} (current: {}) — opened Releases.", logic::DARP_VERSION)
+                                }
+                            }
+                            _ => "Update check failed (offline or GitHub unreachable).".to_owned(),
+                        };
+                        if let Ok(mut s) = STATE.get().unwrap().lock() {
+                            s.last_status = msg;
+                        }
+                        unsafe {
+                            let _ = PostMessageW(Some(HWND(main_hwnd as _)), WM_UTIL_DONE, WPARAM(0), LPARAM(0));
+                        }
+                    });
+                }
                 _ => {}
             }
             LRESULT(0)
@@ -643,6 +772,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             set_text(hwnd_status, &text);
             LRESULT(0)
         }
+        WM_UTIL_DONE => {
+            let (hwnd_zip_btn, hwnd_update_btn, hwnd_status, text) = {
+                let s = STATE.get().unwrap().lock().unwrap();
+                (
+                    HWND(s.hwnd_zip_btn as _),
+                    HWND(s.hwnd_update_btn as _),
+                    HWND(s.hwnd_status as _),
+                    s.last_status.clone(),
+                )
+            };
+            unsafe {
+                let _ = EnableWindow(hwnd_zip_btn, true);
+                let _ = EnableWindow(hwnd_update_btn, true);
+            }
+            set_text(hwnd_status, &text);
+            LRESULT(0)
+        }
         WM_LAUNCH_DONE => {
             let (hwnd_play, hwnd_status, text) = {
                 let s = STATE.get().unwrap().lock().unwrap();
@@ -684,8 +830,11 @@ fn main() {
         hwnd_input: 0,
         hwnd_play: 0,
         hwnd_fsr_btn: 0,
+        hwnd_zip_btn: 0,
+        hwnd_update_btn: 0,
         hwnd_status: 0,
         hwnd_fsr_lbl: 0,
+        hwnd_cache_lbl: 0,
         brush_bg: brush_bg.0 as isize,
         brush_field: brush_field.0 as isize,
         font_title: 0,
@@ -714,7 +863,7 @@ fn main() {
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             576,
-            422,
+            478,
             None,
             None,
             Some(hinst),

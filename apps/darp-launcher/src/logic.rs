@@ -11,6 +11,54 @@ pub const VRAM_SERIES_X_FLOOR_MIB: u64 = 14_000;
 pub const DEFAULT_KEEP_LOGS: usize = 20;
 pub const DEFAULT_KEEP_DUMPS: usize = 5;
 pub const DEFAULT_KEEP_SNAPSHOTS: usize = 10;
+pub const DARP_VERSION: &str = "v1.2.4-darp.4";
+pub const RELEASES_API_URL: &str = "https://api.github.com/repos/Zackpaul15/Darp/releases/latest";
+pub const RELEASES_WEB_URL: &str = "https://github.com/Zackpaul15/Darp/releases/latest";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CacheStatus {
+    pub pipeline_blobs: usize,
+    pub dstorage_mb: u64,
+}
+
+impl CacheStatus {
+    /// Scans `<cache_dir>\pipelines\` (scoped blob buckets) and `<cache_dir>\dstorage\data.bin`.
+    pub fn detect(cache_dir: &Path) -> Self {
+        let mut pipeline_blobs = 0usize;
+        let pipes = cache_dir.join("pipelines");
+        if let Ok(scopes) = fs::read_dir(&pipes) {
+            for scope in scopes.filter_map(Result::ok) {
+                let sp = scope.path();
+                if !sp.is_dir() {
+                    continue;
+                }
+                if let Ok(buckets) = fs::read_dir(&sp) {
+                    for bucket in buckets.filter_map(Result::ok) {
+                        let bp = bucket.path();
+                        if !bp.is_dir() {
+                            continue;
+                        }
+                        if let Ok(files) = fs::read_dir(&bp) {
+                            pipeline_blobs += files.filter_map(Result::ok).count();
+                        }
+                    }
+                }
+            }
+        }
+        let dstorage_mb = fs::metadata(cache_dir.join("dstorage").join("data.bin"))
+            .map(|m| m.len() >> 20)
+            .unwrap_or(0);
+        Self { pipeline_blobs, dstorage_mb }
+    }
+
+    pub fn summary(&self) -> String {
+        if self.pipeline_blobs == 0 && self.dstorage_mb == 0 {
+            "Empty (first launch compiles pipelines once)".to_owned()
+        } else {
+            format!("{} pipeline blobs  |  DStorage: {} MB", self.pipeline_blobs, self.dstorage_mb)
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GpuInfo {
@@ -268,6 +316,26 @@ mod tests {
         assert!(snap.join("7952987A").join("saves").join("slot0.sav").is_file());
         assert!(snap.join("7952987A").join("storage").join("index.bin").is_file());
         assert!(snap.join("7952987A").join("settings.ini").is_file());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cache_status_counts_scoped_blobs_and_dstorage_size() {
+        let dir = std::env::temp_dir().join(format!("darp-launcher-cache-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let bucket = dir.join("pipelines").join("amd-1002-test").join("0a");
+        fs::create_dir_all(&bucket).unwrap();
+        fs::write(bucket.join("a.blob"), b"123").unwrap();
+        fs::write(bucket.join("b.blob"), b"456").unwrap();
+        let ds = dir.join("dstorage");
+        fs::create_dir_all(&ds).unwrap();
+        fs::write(ds.join("data.bin"), vec![0u8; 2 << 20]).unwrap();
+
+        let status = CacheStatus::detect(&dir);
+        assert_eq!(status.pipeline_blobs, 2);
+        assert_eq!(status.dstorage_mb, 2);
+        assert!(status.summary().contains("2 pipeline blobs"));
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
