@@ -76,7 +76,7 @@ if ($RunTests) {
     Invoke-Cargo "test -p larp-loader -p larp-hle -p larp-gpu"
 }
 
-Write-Host "`nBuilding release binaries (larp.exe, Darp.exe, compiled shader-replace)..."
+Write-Host "`nBuilding release binaries (Darp.exe, darp-core.exe, compiled shader-replace)..."
 Invoke-Cargo "build --release -p larp -p darp-launcher"
 
 # 3. Stage ready-to-run package outside the repo
@@ -86,10 +86,10 @@ foreach ($d in @($OutDirFull, $binDir, (Join-Path $binDir 'fsr'), (Join-Path $bi
 }
 
 Copy-Item -Force (Join-Path $RepoRoot 'target\release\Darp.exe') (Join-Path $OutDirFull 'Darp.exe')
-Copy-Item -Force (Join-Path $RepoRoot 'target\release\larp.exe') (Join-Path $binDir 'larp.exe')
+Copy-Item -Force (Join-Path $RepoRoot 'target\release\larp.exe') (Join-Path $binDir 'darp-core.exe')
 $pdbSrc = Join-Path $RepoRoot 'target\release\larp.pdb'
 if (Test-Path -LiteralPath $pdbSrc) {
-    Copy-Item -Force $pdbSrc (Join-Path $binDir 'larp.pdb')
+    Copy-Item -Force $pdbSrc (Join-Path $binDir 'darp-core.pdb')
 }
 
 $srSrc = Join-Path $RepoRoot 'target\shader-replace'

@@ -10,31 +10,36 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute,
+};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_FLAGS, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
     IDXGIAdapter1, IDXGIFactory6,
 };
 use windows::Win32::Graphics::Gdi::{
-    CreateFontW, CreateSolidBrush, FONT_CHARSET, FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FONT_QUALITY, FW_BOLD,
-    FW_NORMAL, HBRUSH, HDC, HFONT, SetBkColor, SetBkMode, SetTextColor, TRANSPARENT,
+    BeginPaint, CLEARTYPE_QUALITY, CreateFontW, CreatePen, CreateSolidBrush, DT_CENTER, DT_SINGLELINE, DT_VCENTER,
+    DeleteObject, DrawTextW, Ellipse, EndPaint, FW_BOLD, FW_SEMIBOLD, FillRect, GetStockObject, HBRUSH, HDC, HFONT,
+    HGDIOBJ, NULL_PEN, PAINTSTRUCT, PS_SOLID, RoundRect, SelectObject, SetBkColor, SetBkMode, SetTextColor,
+    TRANSPARENT, FONT_CHARSET, FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FONT_QUALITY,
 };
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_DISABLED, ODS_FOCUS, ODS_SELECTED};
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::Shell::{
     FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CW_USEDEFAULT,
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, IDC_ARROW, LoadCursorW, MSG,
-    PostMessageW, PostQuitMessage, RegisterClassW, SW_SHOW, SendMessageW, SetWindowTextW, ShowWindow,
-    TranslateMessage, WM_ACTIVATE, WM_APP, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY,
-    WM_SETFONT,
-    WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    BS_OWNERDRAW, CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CW_USEDEFAULT, CreateWindowExW,
+    DefWindowProcW, DispatchMessageW, GetMessageW, GetWindowTextW, IDC_ARROW, LoadCursorW, MSG, PostMessageW,
+    PostQuitMessage, RegisterClassW, SW_SHOW, SendMessageW, SetWindowTextW, ShowWindow, TranslateMessage, WM_ACTIVATE,
+    WM_APP, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM,
+    WM_PAINT, WM_SETFONT, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX, WS_SYSMENU, WS_TABSTOP,
+    WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
@@ -51,17 +56,42 @@ const ID_FSR_LBL: isize = 110;
 const ID_CACHE_LBL: isize = 111;
 const ID_ZIP_BTN: isize = 112;
 const ID_UPDATE_BTN: isize = 113;
+const ID_TITLE_LBL: isize = 114;
+const ID_SUB_LBL: isize = 115;
+const ID_GPU_LBL: isize = 116;
+const ID_CARD_LBL_BASE: isize = 120;
 
 const WM_LAUNCH_DONE: u32 = WM_APP + 1;
 const WM_FSR_DONE: u32 = WM_APP + 2;
 const WM_UTIL_DONE: u32 = WM_APP + 3;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-// Dark palette (BGR COLORREF)
-const BG_DARK: COLORREF = COLORREF(0x0020_1916); // #161920
-const FIELD_DARK: COLORREF = COLORREF(0x0030_2622); // #222630
-const TEXT_LIGHT: COLORREF = COLORREF(0x00F4_F0EC);
-const TEXT_MUTED: COLORREF = COLORREF(0x00B8_A89E);
+// ── Unified Royal Purple Dark-Glass Palette (BGR COLORREF, matching F9 HUD) ─
+const BG_DARK: COLORREF = COLORREF(0x0018_090D); // #0D0918
+const CARD_BG: COLORREF = COLORREF(0x0028_0E15); // #150E28
+const CARD_HDR: COLORREF = COLORREF(0x0036_131D); // #1D1336
+const FIELD_DARK: COLORREF = COLORREF(0x0036_131D); // #1D1336
+const BORDER_PURPLE: COLORREF = COLORREF(0x00EA_3393); // #9333EA
+const BORDER_DIM: COLORREF = COLORREF(0x00D9_286D); // #6D28D9
+const PLAY_FILL: COLORREF = COLORREF(0x00ED_3A7C); // #7C3AED
+const PLAY_PRESSED: COLORREF = COLORREF(0x00EA_3393); // #9333EA
+const PLAY_DISABLED: COLORREF = COLORREF(0x004A_2238); // muted violet
+const BTN_FILL: COLORREF = COLORREF(0x0036_131D); // #1D1336
+const BTN_PRESSED: COLORREF = COLORREF(0x0052_1F2E); // #2E1F52
+const TEXT_WHITE: COLORREF = COLORREF(0x00FF_F3F5); // #F5F3FF
+const TEXT_ACCENT: COLORREF = COLORREF(0x00FC_84C0); // #C084FC
+const TEXT_MUTED: COLORREF = COLORREF(0x00CE_9CAC); // #AC9CCE
+const STATUS_GREEN: COLORREF = COLORREF(0x0080_DE4A); // #4ADE80
+
+// Card rectangles (client coords)
+const CARD_X: i32 = 16;
+const CARD_W: i32 = 548;
+const CARD1_Y: i32 = 62;
+const CARD1_H: i32 = 104;
+const CARD2_Y: i32 = 176;
+const CARD2_H: i32 = 132;
+const CARD3_Y: i32 = 318;
+const CARD3_H: i32 = 142;
 
 struct AppState {
     root: PathBuf,
@@ -70,8 +100,12 @@ struct AppState {
     game_dir: Option<PathBuf>,
     running: bool,
     installing_fsr: bool,
+    fsr_ready: bool,
     last_status: String,
     hwnd_main: isize,
+    hwnd_title: isize,
+    hwnd_sub: isize,
+    hwnd_gpu_lbl: isize,
     hwnd_game: isize,
     hwnd_preset: isize,
     hwnd_input: isize,
@@ -83,8 +117,12 @@ struct AppState {
     hwnd_fsr_lbl: isize,
     hwnd_cache_lbl: isize,
     brush_bg: isize,
+    brush_card: isize,
     brush_field: isize,
-    font_title: isize,
+    font_brand: isize,
+    font_card: isize,
+    font_play: isize,
+    font_btn: isize,
     font_ui: isize,
 }
 
@@ -182,6 +220,131 @@ fn combo_index(hwnd: HWND) -> isize {
     unsafe { SendMessageW(hwnd, CB_GETCURSEL, None, None).0 }
 }
 
+unsafe fn draw_card(hdc: HDC, x: i32, y: i32, w: i32, h: i32, title: &str, font_card: HFONT, dot: bool) {
+    unsafe {
+        let hdr_h = 26;
+        // Card body + crisp Royal Purple border
+        let pen_border = CreatePen(PS_SOLID, 1, BORDER_PURPLE);
+        let br_card = CreateSolidBrush(CARD_BG);
+        let old_pen = SelectObject(hdc, HGDIOBJ(pen_border.0));
+        let old_br = SelectObject(hdc, HGDIOBJ(br_card.0));
+        let _ = RoundRect(hdc, x, y, x + w, y + h, 10, 10);
+
+        // Header tint strip inside top of card
+        let br_hdr = CreateSolidBrush(CARD_HDR);
+        let hdr_rc = RECT {
+            left: x + 2,
+            top: y + 2,
+            right: x + w - 2,
+            bottom: y + hdr_h,
+        };
+        FillRect(hdc, &hdr_rc, br_hdr);
+
+        // Subtle divider line under header
+        let br_div = CreateSolidBrush(BORDER_DIM);
+        let div_rc = RECT {
+            left: x + 1,
+            top: y + hdr_h,
+            right: x + w - 1,
+            bottom: y + hdr_h + 1,
+        };
+        FillRect(hdc, &div_rc, br_div);
+
+        // Section title text
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, TEXT_ACCENT);
+        let old_font = SelectObject(hdc, HGDIOBJ(font_card.0));
+        let mut wt: Vec<u16> = title.encode_utf16().collect();
+        let mut trc = RECT {
+            left: x + 14,
+            top: y + 2,
+            right: x + w - 28,
+            bottom: y + hdr_h,
+        };
+        DrawTextW(hdc, &mut wt, &mut trc, DT_VCENTER | DT_SINGLELINE);
+
+        if dot {
+            let br_dot = CreateSolidBrush(STATUS_GREEN);
+            let _ = SelectObject(hdc, GetStockObject(NULL_PEN));
+            let _ = SelectObject(hdc, HGDIOBJ(br_dot.0));
+            let cx = x + w - 16;
+            let cy = y + hdr_h / 2 + 1;
+            let _ = Ellipse(hdc, cx - 4, cy - 4, cx + 5, cy + 5);
+            let _ = DeleteObject(HGDIOBJ(br_dot.0));
+        }
+
+        let _ = SelectObject(hdc, old_font);
+        let _ = SelectObject(hdc, old_pen);
+        let _ = SelectObject(hdc, old_br);
+        let _ = DeleteObject(HGDIOBJ(pen_border.0));
+        let _ = DeleteObject(HGDIOBJ(br_card.0));
+        let _ = DeleteObject(HGDIOBJ(br_hdr.0));
+        let _ = DeleteObject(HGDIOBJ(br_div.0));
+    }
+}
+
+unsafe fn draw_button(dis: &DRAWITEMSTRUCT, font_play: HFONT, font_btn: HFONT) {
+    unsafe {
+        let hdc = dis.hDC;
+        let rc = dis.rcItem;
+        let id = dis.CtlID as isize;
+        let is_play = id == ID_PLAY_BTN;
+        let is_pressed = (dis.itemState.0 & ODS_SELECTED.0) != 0;
+        let is_disabled = (dis.itemState.0 & ODS_DISABLED.0) != 0;
+        let is_focused = (dis.itemState.0 & ODS_FOCUS.0) != 0;
+
+        // Clear corners to card background so rounded edges look clean
+        let bg_color = if is_play || id != ID_BROWSE_BTN { CARD_BG } else { CARD_BG };
+        let br_clear = CreateSolidBrush(bg_color);
+        FillRect(hdc, &rc, br_clear);
+        let _ = DeleteObject(HGDIOBJ(br_clear.0));
+
+        let (fill_col, border_col, txt_col) = if is_play {
+            if is_disabled {
+                (PLAY_DISABLED, BORDER_DIM, TEXT_MUTED)
+            } else if is_pressed {
+                (PLAY_PRESSED, TEXT_ACCENT, TEXT_WHITE)
+            } else {
+                (PLAY_FILL, TEXT_ACCENT, TEXT_WHITE)
+            }
+        } else if is_disabled {
+            (CARD_BG, BORDER_DIM, TEXT_MUTED)
+        } else if is_pressed {
+            (BTN_PRESSED, TEXT_ACCENT, TEXT_WHITE)
+        } else if is_focused {
+            (BTN_FILL, TEXT_ACCENT, TEXT_WHITE)
+        } else {
+            (BTN_FILL, BORDER_PURPLE, TEXT_WHITE)
+        };
+
+        let pen = CreatePen(PS_SOLID, if is_play { 2 } else { 1 }, border_col);
+        let br = CreateSolidBrush(fill_col);
+        let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
+        let old_br = SelectObject(hdc, HGDIOBJ(br.0));
+        let r = if is_play { 10 } else { 8 };
+        let _ = RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, r, r);
+
+        let mut buf = [0u16; 128];
+        let len = GetWindowTextW(dis.hwndItem, &mut buf) as usize;
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, txt_col);
+        let font = if is_play { font_play } else { font_btn };
+        let old_font = SelectObject(hdc, HGDIOBJ(font.0));
+        let mut text_rc = rc;
+        if is_pressed {
+            text_rc.top += 1;
+            text_rc.bottom += 1;
+        }
+        DrawTextW(hdc, &mut buf[..len], &mut text_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+        let _ = SelectObject(hdc, old_font);
+        let _ = SelectObject(hdc, old_pen);
+        let _ = SelectObject(hdc, old_br);
+        let _ = DeleteObject(HGDIOBJ(pen.0));
+        let _ = DeleteObject(HGDIOBJ(br.0));
+    }
+}
+
 fn launch_game(hwnd: HWND) {
     let setup = {
         let mut s = STATE.get().unwrap().lock().unwrap();
@@ -200,12 +363,11 @@ fn launch_game(hwnd: HWND) {
             set_text(hwnd_status, "game_scarlett_master.exe not found in selected folder.");
             return;
         }
-        let larp_exe = s.layout.bin_dir.join("larp.exe");
-        if !larp_exe.is_file() {
+        let Some(runtime_exe) = logic::runtime_exe_path(&s.layout.bin_dir) else {
             drop(s);
-            set_text(hwnd_status, "larp.exe is missing from this Darp folder.");
+            set_text(hwnd_status, "Darp runtime (darp-core.exe / larp.exe) is missing from this folder.");
             return;
-        }
+        };
         let hwnd_preset = HWND(s.hwnd_preset as _);
         let hwnd_input = HWND(s.hwnd_input as _);
         let auto_preset = s
@@ -216,6 +378,7 @@ fn launch_game(hwnd: HWND) {
         (
             s.root.clone(),
             s.layout.clone(),
+            runtime_exe,
             gd,
             hwnd_preset,
             hwnd_input,
@@ -224,7 +387,7 @@ fn launch_game(hwnd: HWND) {
             hwnd_status,
         )
     };
-    let (root, layout, game_dir, hwnd_preset, hwnd_input, auto_preset, hwnd_play, hwnd_status) = setup;
+    let (root, layout, runtime_exe, game_dir, hwnd_preset, hwnd_input, auto_preset, hwnd_play, hwnd_status) = setup;
     let preset = match combo_index(hwnd_preset) {
         1 => "series-x",
         2 => "series-s",
@@ -251,10 +414,9 @@ fn launch_game(hwnd: HWND) {
         logic::prune_logs_and_dumps(&layout.logs_dir);
 
         let log_path = layout.logs_dir.join(format!("play-{}.log", logic::timestamp_slug()));
-        let larp_exe = layout.bin_dir.join("larp.exe");
         let game_exe = logic::game_exe_path(&game_dir);
 
-        let mut cmd = Command::new(&larp_exe);
+        let mut cmd = Command::new(&runtime_exe);
         cmd.args(["run"])
             .arg(&game_exe)
             .args(["--execute", "--console", &preset])
@@ -295,7 +457,7 @@ fn launch_game(hwnd: HWND) {
                     format!("Exited with code {code} — click Open Logs to inspect.")
                 }
             }
-            Err(e) => format!("Failed to launch larp.exe: {e}"),
+            Err(e) => format!("Failed to launch Darp runtime: {e}"),
         };
 
         if let Ok(mut s) = STATE.get().unwrap().lock() {
@@ -312,6 +474,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     match msg {
         WM_CREATE => {
             unsafe {
+                // Windows 11 Royal Purple dark titlebar + neon purple border
                 let dark: i32 = 1;
                 let _ = DwmSetWindowAttribute(
                     hwnd,
@@ -319,17 +482,49 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     &dark as *const _ as *const _,
                     std::mem::size_of::<i32>() as u32,
                 );
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_CAPTION_COLOR,
+                    &CARD_BG.0 as *const _ as *const _,
+                    std::mem::size_of::<u32>() as u32,
+                );
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_BORDER_COLOR,
+                    &BORDER_PURPLE.0 as *const _ as *const _,
+                    std::mem::size_of::<u32>() as u32,
+                );
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_TEXT_COLOR,
+                    &TEXT_ACCENT.0 as *const _ as *const _,
+                    std::mem::size_of::<u32>() as u32,
+                );
 
-                let font_title = CreateFontW(
-                    -22, 0, 0, 0, FW_BOLD.0 as i32, 0, 0, 0,
-                    FONT_CHARSET(0), FONT_OUTPUT_PRECISION(0), FONT_CLIP_PRECISION(0), FONT_QUALITY(5),
-                    0, w!("Segoe UI"),
-                );
-                let font_ui = CreateFontW(
-                    -14, 0, 0, 0, FW_NORMAL.0 as i32, 0, 0, 0,
-                    FONT_CHARSET(0), FONT_OUTPUT_PRECISION(0), FONT_CLIP_PRECISION(0), FONT_QUALITY(5),
-                    0, w!("Segoe UI"),
-                );
+                // Modern condensed gaming typography (Bahnschrift + Segoe UI Semibold)
+                let make_font = |height: i32, weight: i32, face: PCWSTR| -> HFONT {
+                    CreateFontW(
+                        height,
+                        0,
+                        0,
+                        0,
+                        weight,
+                        0,
+                        0,
+                        0,
+                        FONT_CHARSET(0),
+                        FONT_OUTPUT_PRECISION(0),
+                        FONT_CLIP_PRECISION(0),
+                        FONT_QUALITY(CLEARTYPE_QUALITY.0),
+                        0,
+                        face,
+                    )
+                };
+                let font_brand = make_font(-28, FW_BOLD.0 as i32, w!("Bahnschrift"));
+                let font_card = make_font(-13, FW_SEMIBOLD.0 as i32, w!("Bahnschrift"));
+                let font_play = make_font(-19, FW_BOLD.0 as i32, w!("Bahnschrift"));
+                let font_btn = make_font(-14, FW_SEMIBOLD.0 as i32, w!("Bahnschrift"));
+                let font_ui = make_font(-13, FW_SEMIBOLD.0 as i32, w!("Segoe UI Semibold"));
 
                 let inst = GetModuleHandleW(None).unwrap_or_default();
                 let hinst = HINSTANCE(inst.0);
@@ -352,28 +547,36 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     child
                 };
 
-                let title = make(w!("STATIC"), "DARP", (WS_CHILD | WS_VISIBLE).0, 20, 14, 200, 28, 0);
-                set_font(title, font_title);
-                let _sub = make(
+                // Top header outside cards
+                let hwnd_title = make(
                     w!("STATIC"),
-                    "AMD-Focused D3D12 Compatibility Layer (Async Compute FSR FG + Present Queue)",
+                    &format!("DARP  //  {}", logic::DARP_VERSION),
                     (WS_CHILD | WS_VISIBLE).0,
-                    20, 44, 520, 20, 0,
+                    18, 10, 420, 28, ID_TITLE_LBL,
                 );
+                set_font(hwnd_title, font_brand);
+                let hwnd_sub = make(
+                    w!("STATIC"),
+                    "AMD-FOCUSED D3D12 COMPATIBILITY LAYER  •  ASYNC COMPUTE FSR FG + PRESENT QUEUE",
+                    (WS_CHILD | WS_VISIBLE).0,
+                    18, 40, 544, 18, ID_SUB_LBL,
+                );
+                set_font(hwnd_sub, font_card);
 
-                let (gpu_line, fsr_line, cache_line, game_text, auto_preset) = {
+                let (gpu_line, fsr_line, fsr_ready, cache_line, game_text, auto_preset) = {
                     let s = STATE.get().unwrap().lock().unwrap();
                     let gpu_line = match &s.gpu {
                         Some(g) => format!(
-                            "GPU: {} ({:.1} GiB VRAM)  |  Auto Preset: {}",
+                            "GPU:  {}  ({:.1} GiB VRAM)   |   Auto: {}",
                             g.name,
                             g.vram_mib as f64 / 1024.0,
                             logic::recommended_preset(g.vram_mib)
                         ),
-                        None => "GPU: Not detected  |  Auto Preset: series-s".to_owned(),
+                        None => "GPU:  Not detected   |   Auto: series-s".to_owned(),
                     };
-                    let fsr_line = format!("Upscaler: {}", logic::UpscalerStatus::detect(&s.layout.bin_dir).summary());
-                    let cache_line = format!("Cache: {}", logic::CacheStatus::detect(&s.layout.cache_dir).summary());
+                    let up = logic::UpscalerStatus::detect(&s.layout.bin_dir);
+                    let fsr_line = format!("Upscaler:  {}", up.summary());
+                    let cache_line = format!("Cache:  {}", logic::CacheStatus::detect(&s.layout.cache_dir).summary());
                     let game_text = s
                         .game_dir
                         .as_ref()
@@ -384,108 +587,138 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         .as_ref()
                         .map_or("series-s", |g| logic::recommended_preset(g.vram_mib))
                         .to_owned();
-                    (gpu_line, fsr_line, cache_line, game_text, auto_preset)
+                    (gpu_line, fsr_line, up.fsr_fg, cache_line, game_text, auto_preset)
                 };
 
-                let _gpu_lbl = make(w!("STATIC"), &gpu_line, (WS_CHILD | WS_VISIBLE).0, 20, 74, 520, 20, 0);
-                let hwnd_fsr_lbl = make(w!("STATIC"), &fsr_line, (WS_CHILD | WS_VISIBLE).0, 20, 96, 520, 20, ID_FSR_LBL);
-                let hwnd_cache_lbl = make(w!("STATIC"), &cache_line, (WS_CHILD | WS_VISIBLE).0, 20, 118, 520, 20, ID_CACHE_LBL);
+                // ── Card 01 // DARP SYSTEM ──────────────────────────────────
+                let hwnd_gpu_lbl = make(
+                    w!("STATIC"),
+                    &gpu_line,
+                    (WS_CHILD | WS_VISIBLE).0,
+                    CARD_X + 14, CARD1_Y + 34, CARD_W - 28, 20, ID_GPU_LBL,
+                );
+                let hwnd_fsr_lbl = make(
+                    w!("STATIC"),
+                    &fsr_line,
+                    (WS_CHILD | WS_VISIBLE).0,
+                    CARD_X + 14, CARD1_Y + 56, CARD_W - 28, 20, ID_FSR_LBL,
+                );
+                let hwnd_cache_lbl = make(
+                    w!("STATIC"),
+                    &cache_line,
+                    (WS_CHILD | WS_VISIBLE).0,
+                    CARD_X + 14, CARD1_Y + 78, CARD_W - 28, 20, ID_CACHE_LBL,
+                );
 
-                let _gd_lbl = make(w!("STATIC"), "Game Folder (contains game_scarlett_master.exe):", (WS_CHILD | WS_VISIBLE).0, 20, 148, 400, 20, 0);
+                // ── Card 02 // LAUNCH CONFIG ────────────────────────────────
+                let _gd_lbl = make(
+                    w!("STATIC"),
+                    "Game Folder (contains game_scarlett_master.exe):",
+                    (WS_CHILD | WS_VISIBLE).0,
+                    CARD_X + 14, CARD2_Y + 33, 420, 18, ID_CARD_LBL_BASE,
+                );
                 let hwnd_game = make(
                     w!("EDIT"),
                     &game_text,
                     (WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP).0 | 0x0800, // ES_READONLY
-                    20, 170, 420, 26, ID_GAME_EDIT,
+                    CARD_X + 14, CARD2_Y + 53, 424, 26, ID_GAME_EDIT,
                 );
                 let _browse = make(
                     w!("BUTTON"),
-                    "Browse...",
-                    (WS_CHILD | WS_VISIBLE | WS_TABSTOP).0 | BS_PUSHBUTTON as u32,
-                    448, 169, 92, 28, ID_BROWSE_BTN,
+                    "BROWSE...",
+                    (WS_CHILD | WS_VISIBLE | WS_TABSTOP).0 | BS_OWNERDRAW as u32,
+                    CARD_X + 446, CARD2_Y + 52, 88, 28, ID_BROWSE_BTN,
                 );
 
-                let _p_lbl = make(w!("STATIC"), "Console Preset:", (WS_CHILD | WS_VISIBLE).0, 20, 210, 120, 20, 0);
+                let _p_lbl = make(
+                    w!("STATIC"),
+                    "Console Preset:",
+                    (WS_CHILD | WS_VISIBLE).0,
+                    CARD_X + 14, CARD2_Y + 86, 150, 18, ID_CARD_LBL_BASE + 1,
+                );
                 let hwnd_preset = make(
                     w!("COMBOBOX"),
                     "",
                     (WS_CHILD | WS_VISIBLE | WS_TABSTOP).0 | CBS_DROPDOWNLIST as u32,
-                    20, 232, 248, 120, ID_PRESET_COMBO,
+                    CARD_X + 14, CARD2_Y + 104, 252, 120, ID_PRESET_COMBO,
                 );
                 add_combo_item(hwnd_preset, &format!("Auto ({auto_preset})"));
                 add_combo_item(hwnd_preset, "Series X (16 GB+ VRAM)");
                 add_combo_item(hwnd_preset, "Series S (8-12 GB VRAM)");
                 SendMessageW(hwnd_preset, CB_SETCURSEL, Some(WPARAM(0)), None);
 
-                let _i_lbl = make(w!("STATIC"), "Controls:", (WS_CHILD | WS_VISIBLE).0, 290, 210, 120, 20, 0);
+                let _i_lbl = make(
+                    w!("STATIC"),
+                    "Controls:",
+                    (WS_CHILD | WS_VISIBLE).0,
+                    CARD_X + 282, CARD2_Y + 86, 150, 18, ID_CARD_LBL_BASE + 2,
+                );
                 let hwnd_input = make(
                     w!("COMBOBOX"),
                     "",
                     (WS_CHILD | WS_VISIBLE | WS_TABSTOP).0 | CBS_DROPDOWNLIST as u32,
-                    290, 232, 250, 120, ID_INPUT_COMBO,
+                    CARD_X + 282, CARD2_Y + 104, 252, 120, ID_INPUT_COMBO,
                 );
                 add_combo_item(hwnd_input, "Auto (KBM + Gamepad)");
                 add_combo_item(hwnd_input, "Keyboard & Mouse");
                 add_combo_item(hwnd_input, "Gamepad Only");
                 SendMessageW(hwnd_input, CB_SETCURSEL, Some(WPARAM(0)), None);
 
+                // ── Card 03 // ACTIONS & TOOLS ──────────────────────────────
                 let hwnd_play = make(
                     w!("BUTTON"),
                     "PLAY DARP",
-                    (WS_CHILD | WS_VISIBLE | WS_TABSTOP).0 | BS_DEFPUSHBUTTON as u32,
-                    20, 278, 520, 40, ID_PLAY_BTN,
+                    (WS_CHILD | WS_VISIBLE | WS_TABSTOP).0 | BS_OWNERDRAW as u32,
+                    CARD_X + 14, CARD3_Y + 35, CARD_W - 28, 38, ID_PLAY_BTN,
                 );
-                set_font(hwnd_play, font_title);
 
                 let _bak = make(
                     w!("BUTTON"),
-                    "Backup Saves",
-                    (WS_CHILD | WS_VISIBLE | WS_TABSTOP).0 | BS_PUSHBUTTON as u32,
-                    20, 330, 166, 30, ID_BACKUP_BTN,
+                    "BACKUP SAVES",
+                    (WS_CHILD | WS_VISIBLE | WS_TABSTOP).0 | BS_OWNERDRAW as u32,
+                    CARD_X + 14, CARD3_Y + 81, 168, 26, ID_BACKUP_BTN,
                 );
                 let _logs = make(
                     w!("BUTTON"),
-                    "Open Logs",
-                    (WS_CHILD | WS_VISIBLE | WS_TABSTOP).0 | BS_PUSHBUTTON as u32,
-                    197, 330, 166, 30, ID_LOGS_BTN,
+                    "OPEN LOGS",
+                    (WS_CHILD | WS_VISIBLE | WS_TABSTOP).0 | BS_OWNERDRAW as u32,
+                    CARD_X + 190, CARD3_Y + 81, 168, 26, ID_LOGS_BTN,
                 );
-                let fsr_btn_text = {
-                    let s = STATE.get().unwrap().lock().unwrap();
-                    if logic::UpscalerStatus::detect(&s.layout.bin_dir).fsr_fg {
-                        "Open FSR Folder"
-                    } else {
-                        "Install FSR 4"
-                    }
-                };
+                let fsr_btn_text = if fsr_ready { "OPEN FSR FOLDER" } else { "INSTALL FSR 4" };
                 let hwnd_fsr_btn = make(
                     w!("BUTTON"),
                     fsr_btn_text,
-                    (WS_CHILD | WS_VISIBLE | WS_TABSTOP).0 | BS_PUSHBUTTON as u32,
-                    374, 330, 166, 30, ID_FSR_BTN,
+                    (WS_CHILD | WS_VISIBLE | WS_TABSTOP).0 | BS_OWNERDRAW as u32,
+                    CARD_X + 366, CARD3_Y + 81, 168, 26, ID_FSR_BTN,
                 );
 
                 let hwnd_zip_btn = make(
                     w!("BUTTON"),
-                    "Zip Logs (Bug Report)",
-                    (WS_CHILD | WS_VISIBLE | WS_TABSTOP).0 | BS_PUSHBUTTON as u32,
-                    20, 368, 255, 28, ID_ZIP_BTN,
+                    "ZIP LOGS (BUG REPORT)",
+                    (WS_CHILD | WS_VISIBLE | WS_TABSTOP).0 | BS_OWNERDRAW as u32,
+                    CARD_X + 14, CARD3_Y + 111, 256, 24, ID_ZIP_BTN,
                 );
                 let hwnd_update_btn = make(
                     w!("BUTTON"),
-                    &format!("Check Updates ({})", logic::DARP_VERSION),
-                    (WS_CHILD | WS_VISIBLE | WS_TABSTOP).0 | BS_PUSHBUTTON as u32,
-                    285, 368, 255, 28, ID_UPDATE_BTN,
+                    &format!("CHECK UPDATES ({})", logic::DARP_VERSION),
+                    (WS_CHILD | WS_VISIBLE | WS_TABSTOP).0 | BS_OWNERDRAW as u32,
+                    CARD_X + 278, CARD3_Y + 111, 256, 24, ID_UPDATE_BTN,
                 );
 
+                // Bottom status strip
                 let hwnd_status = make(
                     w!("STATIC"),
                     "Ready. Saves are backed up automatically on clean exit.",
                     (WS_CHILD | WS_VISIBLE).0,
-                    20, 408, 520, 22, ID_STATUS_LBL,
+                    18, 468, 544, 20, ID_STATUS_LBL,
                 );
 
                 let mut s = STATE.get().unwrap().lock().unwrap();
+                s.fsr_ready = fsr_ready;
                 s.hwnd_main = hwnd.0 as isize;
+                s.hwnd_title = hwnd_title.0 as isize;
+                s.hwnd_sub = hwnd_sub.0 as isize;
+                s.hwnd_gpu_lbl = hwnd_gpu_lbl.0 as isize;
                 s.hwnd_game = hwnd_game.0 as isize;
                 s.hwnd_preset = hwnd_preset.0 as isize;
                 s.hwnd_input = hwnd_input.0 as isize;
@@ -496,34 +729,74 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 s.hwnd_status = hwnd_status.0 as isize;
                 s.hwnd_fsr_lbl = hwnd_fsr_lbl.0 as isize;
                 s.hwnd_cache_lbl = hwnd_cache_lbl.0 as isize;
-                s.font_title = font_title.0 as isize;
+                s.font_brand = font_brand.0 as isize;
+                s.font_card = font_card.0 as isize;
+                s.font_play = font_play.0 as isize;
+                s.font_btn = font_btn.0 as isize;
                 s.font_ui = font_ui.0 as isize;
             }
             LRESULT(0)
+        }
+        WM_PAINT => {
+            let font_card = STATE
+                .get()
+                .and_then(|c| c.lock().ok())
+                .map_or(0, |s| s.font_card);
+            unsafe {
+                let mut ps = PAINTSTRUCT::default();
+                let hdc = BeginPaint(hwnd, &mut ps);
+                let fc = HFONT(font_card as _);
+                draw_card(hdc, CARD_X, CARD1_Y, CARD_W, CARD1_H, "01 // DARP SYSTEM", fc, true);
+                draw_card(hdc, CARD_X, CARD2_Y, CARD_W, CARD2_H, "02 // LAUNCH CONFIG", fc, false);
+                draw_card(hdc, CARD_X, CARD3_Y, CARD_W, CARD3_H, "03 // ACTIONS & TOOLS", fc, false);
+                let _ = EndPaint(hwnd, &ps);
+            }
+            LRESULT(0)
+        }
+        WM_DRAWITEM => {
+            let (font_play, font_btn) = STATE
+                .get()
+                .and_then(|c| c.lock().ok())
+                .map_or((0, 0), |s| (s.font_play, s.font_btn));
+            unsafe {
+                let dis = &*(lparam.0 as *const DRAWITEMSTRUCT);
+                draw_button(dis, HFONT(font_play as _), HFONT(font_btn as _));
+            }
+            LRESULT(1)
         }
         WM_CTLCOLORSTATIC => {
             let hdc = HDC(wparam.0 as _);
             let s = STATE.get().unwrap().lock().unwrap();
             let ctrl = lparam.0;
+            let on_main_bg = ctrl == s.hwnd_title || ctrl == s.hwnd_sub || ctrl == s.hwnd_status;
+            let text_col = if ctrl == s.hwnd_title {
+                TEXT_WHITE
+            } else if ctrl == s.hwnd_sub {
+                TEXT_ACCENT
+            } else if ctrl == s.hwnd_fsr_lbl && s.fsr_ready {
+                STATUS_GREEN
+            } else if ctrl == s.hwnd_gpu_lbl {
+                TEXT_WHITE
+            } else {
+                TEXT_MUTED
+            };
+            let (bg_col, brush) = if on_main_bg {
+                (BG_DARK, s.brush_bg)
+            } else {
+                (CARD_BG, s.brush_card)
+            };
             unsafe {
                 SetBkMode(hdc, TRANSPARENT);
-                SetTextColor(
-                    hdc,
-                    if ctrl == s.hwnd_status || ctrl == s.hwnd_fsr_lbl || ctrl == s.hwnd_cache_lbl {
-                        TEXT_MUTED
-                    } else {
-                        TEXT_LIGHT
-                    },
-                );
-                SetBkColor(hdc, BG_DARK);
+                SetTextColor(hdc, text_col);
+                SetBkColor(hdc, bg_col);
             }
-            LRESULT(s.brush_bg)
+            LRESULT(brush)
         }
-        WM_CTLCOLOREDIT => {
+        WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
             let hdc = HDC(wparam.0 as _);
             let s = STATE.get().unwrap().lock().unwrap();
             unsafe {
-                SetTextColor(hdc, TEXT_LIGHT);
+                SetTextColor(hdc, TEXT_WHITE);
                 SetBkColor(hdc, FIELD_DARK);
             }
             LRESULT(s.brush_field)
@@ -639,18 +912,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                             HWND(s.hwnd_status as _),
                         )
                     };
-                    let larp_exe = layout.bin_dir.join("larp.exe");
-                    if !larp_exe.is_file() {
-                        set_text(hwnd_status, "larp.exe is missing from this Darp folder.");
+                    let Some(runtime_exe) = logic::runtime_exe_path(&layout.bin_dir) else {
+                        set_text(hwnd_status, "Darp runtime (darp-core.exe / larp.exe) is missing from this folder.");
                         return LRESULT(0);
-                    }
+                    };
                     unsafe {
                         let _ = EnableWindow(hwnd_zip_btn, false);
                     }
                     set_text(hwnd_status, "Creating sanitized log ZIP (username stripped)...");
                     let main_hwnd = hwnd.0 as isize;
                     std::thread::spawn(move || {
-                        let out = Command::new(&larp_exe)
+                        let out = Command::new(&runtime_exe)
                             .arg("zip-logs")
                             .current_dir(&root)
                             .env("LARP_CACHE_DIR", &layout.cache_dir)
@@ -725,8 +997,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_ACTIVATE => {
             if (wparam.0 & 0xFFFF) != 0 {
-                // Release `STATE` lock BEFORE calling `set_text`: `SetWindowTextW`
-                // synchronously sends `WM_CTLCOLORSTATIC`, which locks `STATE`.
                 let info = STATE.get().and_then(|cell| {
                     let s = cell.lock().ok()?;
                     if s.hwnd_fsr_lbl == 0 {
@@ -740,12 +1010,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 });
                 if let Some((bin_dir, hwnd_fsr_lbl, hwnd_fsr_btn)) = info {
                     let status = logic::UpscalerStatus::detect(&bin_dir);
-                    let summary = format!("Upscaler: {}", status.summary());
+                    if let Some(cell) = STATE.get()
+                        && let Ok(mut s) = cell.lock()
+                    {
+                        s.fsr_ready = status.fsr_fg;
+                    }
+                    let summary = format!("Upscaler:  {}", status.summary());
                     set_text(hwnd_fsr_lbl, &summary);
                     if hwnd_fsr_btn != 0 {
                         set_text(
                             HWND(hwnd_fsr_btn as _),
-                            if status.fsr_fg { "Open FSR Folder" } else { "Install FSR 4" },
+                            if status.fsr_fg { "OPEN FSR FOLDER" } else { "INSTALL FSR 4" },
                         );
                     }
                 }
@@ -764,11 +1039,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 )
             };
             let status = logic::UpscalerStatus::detect(&bin_dir);
+            if let Ok(mut s) = STATE.get().unwrap().lock() {
+                s.fsr_ready = status.fsr_fg;
+            }
             unsafe {
                 let _ = EnableWindow(hwnd_fsr_btn, true);
             }
-            set_text(hwnd_fsr_btn, if status.fsr_fg { "Open FSR Folder" } else { "Install FSR 4" });
-            set_text(hwnd_fsr_lbl, &format!("Upscaler: {}", status.summary()));
+            set_text(hwnd_fsr_btn, if status.fsr_fg { "OPEN FSR FOLDER" } else { "INSTALL FSR 4" });
+            set_text(hwnd_fsr_lbl, &format!("Upscaler:  {}", status.summary()));
             set_text(hwnd_status, &text);
             LRESULT(0)
         }
@@ -814,6 +1092,7 @@ fn main() {
     let gpu = probe_gpu();
     let game_dir = logic::read_game_dir(&root).or_else(|| layout.default_game_dir.clone());
     let brush_bg = unsafe { CreateSolidBrush(BG_DARK) };
+    let brush_card = unsafe { CreateSolidBrush(CARD_BG) };
     let brush_field = unsafe { CreateSolidBrush(FIELD_DARK) };
 
     let _ = STATE.set(Mutex::new(AppState {
@@ -823,8 +1102,12 @@ fn main() {
         game_dir,
         running: false,
         installing_fsr: false,
+        fsr_ready: false,
         last_status: String::new(),
         hwnd_main: 0,
+        hwnd_title: 0,
+        hwnd_sub: 0,
+        hwnd_gpu_lbl: 0,
         hwnd_game: 0,
         hwnd_preset: 0,
         hwnd_input: 0,
@@ -836,8 +1119,12 @@ fn main() {
         hwnd_fsr_lbl: 0,
         hwnd_cache_lbl: 0,
         brush_bg: brush_bg.0 as isize,
+        brush_card: brush_card.0 as isize,
         brush_field: brush_field.0 as isize,
-        font_title: 0,
+        font_brand: 0,
+        font_card: 0,
+        font_play: 0,
+        font_btn: 0,
         font_ui: 0,
     }));
 
@@ -862,8 +1149,8 @@ fn main() {
             WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_VISIBLE,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            576,
-            478,
+            596,
+            536,
             None,
             None,
             Some(hinst),

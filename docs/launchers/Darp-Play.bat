@@ -72,8 +72,10 @@ if defined DARP_CONSOLE_ARG (
 echo   Log: %RUNLOG%
 echo.
 
+set "DARP_RUNTIME=%LARP_ROOT%\bin\darp-core.exe"
+if not exist "%DARP_RUNTIME%" set "DARP_RUNTIME=%LARP_ROOT%\bin\larp.exe"
 pushd "%LARP_ROOT%"
-"%LARP_ROOT%\bin\larp.exe" run "%LARP_GAME_EXE%" --execute %DARP_CONSOLE_ARG% %* >"%RUNLOG%" 2>&1
+"%DARP_RUNTIME%" run "%LARP_GAME_EXE%" --execute %DARP_CONSOLE_ARG% %* >"%RUNLOG%" 2>&1
 set "CODE=%ERRORLEVEL%"
 popd
 

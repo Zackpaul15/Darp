@@ -43,6 +43,7 @@ impl Face {
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Align {
     Left,
+    Right,
 }
 
 impl Canvas {
@@ -69,6 +70,119 @@ impl Canvas {
         p[1] = (f32::from(g) * a + f32::from(p[1]) * keep).round() as u8;
         p[2] = (f32::from(b) * a + f32::from(p[2]) * keep).round() as u8;
         p[3] = (255.0 * a + f32::from(p[3]) * keep).round() as u8;
+    }
+
+    /// Filled axis-aligned rectangle `[x, x + w) x [y, y + h)`.
+    pub fn fill_rect(&mut self, x: f32, y: f32, w: f32, h: f32, rgb: [u8; 3], alpha: f32) {
+        if w <= 0.0 || h <= 0.0 || alpha <= 0.0 {
+            return;
+        }
+        let x0 = x.floor().max(0.0) as i32;
+        let y0 = y.floor().max(0.0) as i32;
+        let x1 = (x + w).ceil().min(self.w as f32) as i32;
+        let y1 = (y + h).ceil().min(self.h as f32) as i32;
+        for py in y0..y1 {
+            for px in x0..x1 {
+                self.put(px, py, rgb, alpha);
+            }
+        }
+    }
+
+    /// Anti-aliased filled rounded rectangle.
+    pub fn fill_rounded_rect(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radius: f32,
+        rgb: [u8; 3],
+        alpha: f32,
+    ) {
+        if w <= 0.0 || h <= 0.0 || alpha <= 0.0 {
+            return;
+        }
+        let r = radius.clamp(0.0, (w * 0.5).min(h * 0.5));
+        let x0 = x.floor().max(0.0) as i32;
+        let y0 = y.floor().max(0.0) as i32;
+        let x1 = (x + w).ceil().min(self.w as f32) as i32;
+        let y1 = (y + h).ceil().min(self.h as f32) as i32;
+        let cx = x + w * 0.5;
+        let cy = y + h * 0.5;
+        let bx = w * 0.5 - r;
+        let by = h * 0.5 - r;
+        for py in y0..y1 {
+            let dy = (py as f32 + 0.5 - cy).abs() - by;
+            for px in x0..x1 {
+                let dx = (px as f32 + 0.5 - cx).abs() - bx;
+                let dist = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - r;
+                let cov = (0.5 - dist).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    self.put(px, py, rgb, alpha * cov);
+                }
+            }
+        }
+    }
+
+    /// Anti-aliased rounded rectangle border of `thickness` pixels (drawn inside `[x, x+w)`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn stroke_rounded_rect(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radius: f32,
+        thickness: f32,
+        rgb: [u8; 3],
+        alpha: f32,
+    ) {
+        if w <= 0.0 || h <= 0.0 || thickness <= 0.0 || alpha <= 0.0 {
+            return;
+        }
+        let r = radius.clamp(0.0, (w * 0.5).min(h * 0.5));
+        let x0 = x.floor().max(0.0) as i32;
+        let y0 = y.floor().max(0.0) as i32;
+        let x1 = (x + w).ceil().min(self.w as f32) as i32;
+        let y1 = (y + h).ceil().min(self.h as f32) as i32;
+        let cx = x + w * 0.5;
+        let cy = y + h * 0.5;
+        let bx = w * 0.5 - r;
+        let by = h * 0.5 - r;
+        for py in y0..y1 {
+            let dy = (py as f32 + 0.5 - cy).abs() - by;
+            for px in x0..x1 {
+                let dx = (px as f32 + 0.5 - cx).abs() - bx;
+                let dist = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - r;
+                let outer = (0.5 - dist).clamp(0.0, 1.0);
+                let inner = (0.5 - (dist + thickness)).clamp(0.0, 1.0);
+                let cov = (outer - inner).max(0.0);
+                if cov > 0.0 {
+                    self.put(px, py, rgb, alpha * cov);
+                }
+            }
+        }
+    }
+
+    /// Anti-aliased filled circle centered at `(cx, cy)`.
+    pub fn fill_circle(&mut self, cx: f32, cy: f32, radius: f32, rgb: [u8; 3], alpha: f32) {
+        if radius <= 0.0 || alpha <= 0.0 {
+            return;
+        }
+        let x0 = (cx - radius - 1.0).floor().max(0.0) as i32;
+        let y0 = (cy - radius - 1.0).floor().max(0.0) as i32;
+        let x1 = (cx + radius + 1.0).ceil().min(self.w as f32) as i32;
+        let y1 = (cy + radius + 1.0).ceil().min(self.h as f32) as i32;
+        for py in y0..y1 {
+            let dy = py as f32 + 0.5 - cy;
+            for px in x0..x1 {
+                let dx = px as f32 + 0.5 - cx;
+                let cov = (radius + 0.5 - dx.hypot(dy)).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    self.put(px, py, rgb, alpha * cov);
+                }
+            }
+        }
     }
 
     /// `text` in Segoe UI of `size` pixels and `weight` (400 normal, 600 semibold, 700 bold),
@@ -107,6 +221,7 @@ impl Canvas {
         let (w, h, mask) = (found.0, found.1, &found.2);
         let x0 = match align {
             Align::Left => x,
+            Align::Right => x - w as f32,
         }
         .round() as i32;
         // (Bahnschrift's letters sit higher in their cell: the same middle as Segoe UI's.)

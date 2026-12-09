@@ -49,9 +49,9 @@ jobs:
               New-Item -ItemType Directory -Force -Path $d | Out-Null
           }
           Copy-Item -Force 'target\release\Darp.exe' "$stage\Darp.exe"
-          Copy-Item -Force 'target\release\larp.exe' "$binDir\larp.exe"
+          Copy-Item -Force 'target\release\larp.exe' "$binDir\darp-core.exe"
           if (Test-Path 'target\release\larp.pdb') {
-              Copy-Item -Force 'target\release\larp.pdb' "$binDir\larp.pdb"
+              Copy-Item -Force 'target\release\larp.pdb' "$binDir\darp-core.pdb"
           }
           Copy-Item -Recurse -Force 'target\shader-replace' "$binDir\shader-replace"
           # Primary CLI fallback at root (next to Darp.exe); optional admin helpers in tools\
@@ -86,12 +86,12 @@ jobs:
           Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -Force
           $zipHash = (Get-FileHash -Algorithm SHA256 $zipPath).Hash.ToLower()
           $darpHash = (Get-FileHash -Algorithm SHA256 "$stage\Darp.exe").Hash.ToLower()
-          $exeHash = (Get-FileHash -Algorithm SHA256 "$binDir\larp.exe").Hash.ToLower()
+          $exeHash = (Get-FileHash -Algorithm SHA256 "$binDir\darp-core.exe").Hash.ToLower()
           $sumPath = Join-Path $env:RUNNER_TEMP 'SHA256SUMS.txt'
           @(
               "$zipHash  Darp-$tag-windows-x64.zip"
               "$darpHash  Darp.exe"
-              "$exeHash  bin/larp.exe"
+              "$exeHash  bin/darp-core.exe"
           ) | Set-Content -Path $sumPath -Encoding ASCII
 
           "TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append

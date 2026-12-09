@@ -177,6 +177,18 @@ pub struct Layout {
     pub default_game_dir: Option<PathBuf>,
 }
 
+/// Locates the Darp runtime executable inside `bin_dir`, preferring `darp-core.exe`
+/// (standard release name) and falling back to `larp.exe` for existing local installs.
+pub fn runtime_exe_path(bin_dir: &Path) -> Option<PathBuf> {
+    for name in ["darp-core.exe", "larp.exe"] {
+        let p = bin_dir.join(name);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
 impl Layout {
     /// Resolves paths relative to `Darp.exe`'s folder.
     /// Supports both the standard release package (`bin\`, `cache\`, `data\`, `logs\`)
@@ -185,7 +197,7 @@ impl Layout {
     pub fn detect(root: &Path) -> Self {
         let rt = root.join("runtime");
         let rt_bin = rt.join("builds").join("v1.2.4-amd");
-        if rt_bin.join("larp.exe").is_file() {
+        if runtime_exe_path(&rt_bin).is_some() {
             let gd = root.join("game");
             return Self {
                 bin_dir: rt_bin,

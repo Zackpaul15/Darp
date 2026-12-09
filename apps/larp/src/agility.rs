@@ -42,7 +42,7 @@ pub fn choose() {
     let bytes = core.as_ref().and_then(|c| std::fs::read(c).ok());
     let (version, why) = match (off, bytes.as_deref().map(agility_version)) {
         (true, _) => (os_runtime(), "LARP_AGILITY=0"),
-        (false, None) => (os_runtime(), "no D3D12\\D3D12Core.dll beside larp.exe"),
+        (false, None) => (os_runtime(), "no D3D12\\D3D12Core.dll beside Darp runtime"),
         (false, Some(None)) => (os_runtime(), "D3D12\\D3D12Core.dll is no Agility SDK runtime"),
         (false, Some(Some(620))) => return,
         (false, Some(Some(v))) => (v, "the version of D3D12\\D3D12Core.dll"),
