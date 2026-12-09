@@ -35,13 +35,20 @@ const LOW: u32 = 1 << 24;
 /// Input bytes per schedule round.
 const ROUND_BYTES: usize = 8;
 
+#[cfg(target_arch = "x86_64")]
+mod avx2;
+
 /// The tables larp ships with (see [`Tables::parse`]).
 const BUILTIN: &[u8] = include_bytes!("bcpack-tables.bin");
 
-/// What decides this decoder's output: its source and its tables. The
+/// What decides this decoder's output: its sources and its tables. The
 /// storage module's store of decoded results is valid only for the decoder
-/// that filled it, and is emptied when either changes.
-pub const IDENTITY: [&[u8]; 2] = [include_bytes!("bcpack.rs"), BUILTIN];
+/// that filled it, and is emptied when any of them changes.
+pub const IDENTITY: [&[u8]; 3] = [
+    include_bytes!("bcpack.rs"),
+    include_bytes!("bcpack/avx2.rs"),
+    BUILTIN,
+];
 
 /// Bytes of the table file (see [`Tables::parse`]).
 pub const TABLES_SIZE: usize = MODELS * BUCKETS * 2
@@ -296,6 +303,20 @@ thread_local! {
 /// the block count. The stream carries no size: bytes after the last one the
 /// lanes need are ignored, a stream that runs out is an error.
 pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(), Error> {
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = std::is_x86_feature_detected!("avx2");
+    #[cfg(not(target_arch = "x86_64"))]
+    let use_avx2 = false;
+    decode_with_mode(bc, src, dst, tables, use_avx2)
+}
+
+fn decode_with_mode(
+    bc: u8,
+    src: &[u8],
+    dst: &mut [u8],
+    tables: &Tables,
+    use_avx2: bool,
+) -> Result<(), Error> {
     let block = match bc {
         1 | 4 => 8,
         3 | 5 | 6 | 7 => 16,
@@ -320,7 +341,7 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(),
         records.resize(blocks * stride, 0);
         let res = (|| {
             let mut next = src.iter().copied();
-            lanes(tables, widths, per, blocks, |_| next.next(), &mut records)?;
+            lanes_with_mode(tables, widths, per, blocks, |_| next.next(), &mut records, use_avx2)?;
             let records = records.chunks_exact(stride);
             let out = dst.chunks_exact_mut(block);
             let t = tables;
@@ -360,13 +381,32 @@ struct Lane {
     left: u32,
 }
 
+#[inline]
+pub(super) fn decode_symbol_scalar(t: &Tables, model: u8, x: u32) -> (u8, u32) {
+    let m = usize::from(model);
+    let freq = &t.freq[m];
+    let start = &t.start[m];
+    let slot = x & 0xffff;
+    let b = bucket_of(t, model, slot);
+    let (sym, f, rem) = if b == 0 {
+        (0, freq[0] - 1, slot.wrapping_sub(1))
+    } else {
+        let offset = slot - start[b];
+        let q = ((u64::from(offset) * t.recip[m][b]) >> 32) as u32;
+        ((1u32 << (b - 1)) + q, freq[b], offset - q * freq[b])
+    };
+    let next = (x >> 16).wrapping_mul(f).wrapping_add(rem);
+    (sym as u8, next)
+}
+
 impl Lane {
-    /// One step: take the latched byte (header, length or payload) and
-    /// decode at most one symbol.
-    fn step(&mut self, t: &Tables) -> Result<(), Error> {
+    /// Advances non-decode phases (header, length, payload latch, fragment end).
+    /// Returns `true` when the lane has `phase == 3` and `x > LOW` and needs
+    /// one rANS symbol decoded for this round.
+    fn prepare_round(&mut self) -> bool {
         if self.phase != 3 {
             let Some(b) = self.latch.take() else {
-                return Ok(());
+                return false;
             };
             self.need = true;
             match self.phase {
@@ -392,7 +432,7 @@ impl Lane {
                     self.phase = 3;
                 }
             }
-            return Ok(());
+            return false;
         }
         let mut x = self.x;
         if x < LOW
@@ -403,24 +443,8 @@ impl Lane {
         }
         self.need = self.left != 0 && self.latch.is_none();
         if x > LOW {
-            let freq = &t.freq[usize::from(self.model)];
-            let start = &t.start[usize::from(self.model)];
-            let slot = x & 0xffff;
-            // The bucket: starts are ascending, and 65536 past the model's last.
-            let b = bucket_of(t, self.model, slot);
-            // Bucket 0 holds symbol 0, which owns slots 1 .. f[0] - 1 (slot 0
-            // is never used). Bucket b > 0 holds 2^(b-1) symbols of frequency
-            // f[b] from start[b] on; offset and frequency are below 2^16, where
-            // the reciprocal divides exactly.
-            let (sym, f, rem) = if b == 0 {
-                (0, freq[0] - 1, slot.wrapping_sub(1))
-            } else {
-                let offset = slot - start[b];
-                let q = ((u64::from(offset) * t.recip[usize::from(self.model)][b]) >> 32) as u32;
-                ((1u32 << (b - 1)) + q, freq[b], offset - q * freq[b])
-            };
-            self.x = (x >> 16).wrapping_mul(f).wrapping_add(rem);
-            self.out = Some(sym as u8);
+            self.x = x;
+            return true;
         } else if self.left != 0 {
             // At exactly 2^24 the lane neither reads nor decodes again; only a
             // lane that has delivered its symbols may end up there.
@@ -433,7 +457,7 @@ impl Lane {
                 self.x = 0;
             }
         }
-        Ok(())
+        false
     }
 }
 
@@ -457,13 +481,14 @@ fn bucket_of(t: &Tables, model: u8, slot: u32) -> usize {
 // shortcut: one lane step at a time (BC1 roughly 30-60 MB/s, BC7 15-20 MB/s
 // on one core); if texture streaming needs more, run the schedule only to
 // split the input per lane and decode the lanes apart.
-fn lanes(
+fn lanes_with_mode(
     t: &Tables,
     widths: &[u8],
     per: usize,
     blocks: usize,
     mut fetch: impl FnMut(usize) -> Option<u8>,
     records: &mut [u8],
+    use_avx2: bool,
 ) -> Result<(), Error> {
     let mut lanes = [Lane::default(); 16];
     let lanes = &mut lanes[..widths.len()];
@@ -477,13 +502,35 @@ fn lanes(
     // Where symbol `pos` of lane 0 goes; lane j's is `per * j` further on.
     let mut at = 0;
     while pos < blocks * per {
+        // Step 1: advance headers/latches/fragment-ends and collect active rANS lanes.
+        let mut active = 0u32;
+        for (j, lane) in lanes.iter_mut().enumerate() {
+            if !lane.stalled && lane.prepare_round() {
+                active |= 1u32 << j;
+            }
+        }
+        // Step 2: decode active rANS lanes (AVX2 8-wide when >= 8 active, else scalar).
+        if active != 0 {
+            #[cfg(target_arch = "x86_64")]
+            if use_avx2 && active.count_ones() >= 8 {
+                // SAFETY: caller verified AVX2 support; every bit in `active` has `x > LOW`.
+                unsafe { avx2::decode_round(t, lanes, active) };
+                active = 0;
+            }
+            while active != 0 {
+                let j = active.trailing_zeros() as usize;
+                active &= active - 1;
+                let lane = &mut lanes[j];
+                let (sym, next) = decode_symbol_scalar(t, lane.model, lane.x);
+                lane.x = next;
+                lane.out = Some(sym);
+            }
+        }
+        // Step 3: fetch next latched bytes, update stalls, and emit completed symbols.
         let (mut taken, mut moved) = (0, false);
         for (j, lane) in lanes.iter_mut().enumerate() {
             let bit = 1 << j;
             let before = taken;
-            if !lane.stalled {
-                lane.step(t)?;
-            }
             let waiting = lane.out.is_some() && done & bit != 0;
             if lane.need && !waiting && taken < ROUND_BYTES {
                 // Past the end nothing arrives; in a valid stream only finished lanes ask there.
@@ -1248,5 +1295,53 @@ mod tests {
         let _ = decode(1, &src, &mut dst[..8 * 8], &tables);
         let cap_second = RECORDS.with(|s| s.borrow().capacity());
         assert_eq!(cap_second, cap_first);
+    }
+
+    #[test]
+    fn avx2_and_scalar_reject_bc2_and_truncated_streams_identically() {
+        let tables = Tables::parse_with(BUILTIN, false).unwrap();
+        let src = [0x11u8; 256];
+        let mut dst_scalar = vec![0u8; 16 * 8];
+        let mut dst_avx2 = vec![0u8; 16 * 8];
+
+        // BC2 is unsupported on both paths.
+        assert!(decode_with_mode(2, &src, &mut dst_scalar, &tables, false).is_err());
+        assert!(decode_with_mode(2, &src, &mut dst_avx2, &tables, true).is_err());
+
+        // Truncated input fails identically on all supported formats (BC1, BC3-BC7).
+        for &(bc, block) in &[(1u8, 8usize), (3, 16), (4, 8), (5, 16), (6, 16), (7, 16)] {
+            let mut a = vec![0u8; block * 4];
+            let mut b = vec![0u8; block * 4];
+            let ra = decode_with_mode(bc, &[0x05, 0x02, 0x10], &mut a, &tables, false);
+            let rb = decode_with_mode(bc, &[0x05, 0x02, 0x10], &mut b, &tables, true);
+            assert!(ra.is_err() && rb.is_err(), "BC{bc} must fail on truncated input");
+        }
+    }
+
+    #[test]
+    fn avx2_and_scalar_decode_bc1_and_bc3_to_bc7_bit_exact() {
+        #[cfg(target_arch = "x86_64")]
+        if !std::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let tables = Tables::parse_with(BUILTIN, false).unwrap();
+        // Deterministic pseudo-random byte stream rich enough to drive all 12-16 lanes
+        // through multiple header + payload rounds without hitting EOF.
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut src = Vec::with_capacity(64 * 1024);
+        for _ in 0..64 * 1024 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let b = ((state >> 33) & 0xff) as u8;
+            // Avoid 0x00 runs that stall rANS state at 0.
+            src.push(b | 0x01);
+        }
+        for &(bc, block) in &[(1u8, 8usize), (3, 16), (4, 8), (5, 16), (6, 16), (7, 16)] {
+            let mut dst_scalar = vec![0u8; block * 32];
+            let mut dst_avx2 = vec![0u8; block * 32];
+            let ra = decode_with_mode(bc, &src, &mut dst_scalar, &tables, false);
+            let rb = decode_with_mode(bc, &src, &mut dst_avx2, &tables, true);
+            assert_eq!(ra.is_ok(), rb.is_ok(), "BC{bc} ok/err mismatch: {ra:?} vs {rb:?}");
+            assert_eq!(dst_scalar, dst_avx2, "BC{bc} scalar vs AVX2 output mismatch");
+        }
     }
 }
