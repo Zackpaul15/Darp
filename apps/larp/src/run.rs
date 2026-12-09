@@ -999,8 +999,17 @@ fn dumps_dir_in(data_dir: &Path, exe: Option<&Path>, fallback_temp: &Path) -> st
             .map(|r| r.join("logs"))
             .filter(|d| larp_core::ensure_outside_repo(d).is_ok())
     };
+    let package_logs = |p: &Path, folder: &str| {
+        p.file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case(folder))
+            .then(|| p.parent().map(|root| root.join("logs")))
+            .flatten()
+            .filter(|d| larp_core::ensure_outside_repo(d).is_ok())
+    };
     runtime_logs(data_dir)
         .or_else(|| exe.and_then(runtime_logs))
+        .or_else(|| exe.and_then(|e| e.parent()).and_then(|bin| package_logs(bin, "bin")))
+        .or_else(|| package_logs(data_dir, "data"))
         .unwrap_or_else(|| fallback_temp.join("larp-dumps"))
 }
 
@@ -1019,10 +1028,21 @@ mod dumps_dir_tests {
     }
 
     #[test]
-    fn falls_back_to_temp_dumps_outside_runtime_layout() {
-        let base = std::env::temp_dir().join(format!("larp-dumps-fallback-{}", std::process::id()));
+    fn resolves_package_logs_from_bin_or_data_layout() {
+        let base = std::env::temp_dir().join(format!("larp-dumps-pkg-{}", std::process::id()));
         let data = base.join("data");
         let exe = base.join("bin").join("larp.exe");
+        assert_eq!(
+            dumps_dir_in(&data, Some(&exe), &base),
+            base.join("logs")
+        );
+    }
+
+    #[test]
+    fn falls_back_to_temp_dumps_outside_standard_layouts() {
+        let base = std::env::temp_dir().join(format!("larp-dumps-fallback-{}", std::process::id()));
+        let data = base.join("custom-profile");
+        let exe = base.join("larp.exe");
         assert_eq!(
             dumps_dir_in(&data, Some(&exe), &base),
             base.join("larp-dumps")

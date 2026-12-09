@@ -139,18 +139,40 @@ Attach the generated `Larp\logs\larp-logs-*.zip` along with your GPU, driver ver
 
 ---
 
-## Building from Source
+## Building & Running Darp from Source (4 Steps)
 
-Requirements: Windows 10/11 x64, Rust (`stable`), Visual Studio 2022 C++ Build Tools, and Windows 10/11 SDK (`dxc.exe`).
+**Requirements:** Windows 10/11 x64, [Rust (`stable`)](https://rustup.rs), **Visual Studio 2022 C++ Build Tools** (*Desktop development with C++*), and the **Windows 10/11 SDK** (`dxc.exe`).
 
-```powershell
-$env:RUSTUP_TOOLCHAIN = 'stable'
-cargo test --workspace
-cargo build --release -p larp
-# Then copy target\release\larp.exe into your Larp\bin\ folder!
-```
+1. **Clone & Build (one command — auto-finds VS 2022 and stages a ready-to-run folder outside the repo):**
+   ```powershell
+   git clone -b darp-v1.2.4-amd https://github.com/Zackpaul15/Darp.git
+   cd Darp
+   .\tools\build-darp.ps1 -OutDir C:\Darp
+   ```
+   *(Pass `-RunTests` to also run the `larp-loader`, `larp-hle`, and `larp-gpu` unit tests before building. To build manually instead: `cargo build --release -p larp` and copy `target\release\larp.exe`, `target\release\larp.pdb`, and `target\shader-replace\` into `C:\Darp\bin\`.)*
 
-See **[CONTRIBUTING.md](CONTRIBUTING.md)** for PR rules, CI checks, and how to join our triage/reviewer team.
+2. **(Optional) Enable AMD FSR 4.0 / 3.1 Upscaling & Frame Generation:**
+   - Place AMD FidelityFX SDK `2.4.0` DX12 DLLs (`amd_fidelityfx_loader_dx12.dll`, `amd_fidelityfx_upscaler_dx12.dll`, `amd_fidelityfx_framegeneration_dx12.dll`) in `C:\Darp\bin\fsr\`.
+   - In-game press **F10** (or edit `C:\Darp\data\7952987A\settings.ini`) and set:
+     ```ini
+     frame_rate = 30
+     upscaler = fsr
+     upscaler_mode = quality
+     frame_generation = 2x
+     frame_generator = fsr
+     ```
+   - *Tip:* Keeping `frame_rate = 30` base with `2x` FG (`60 FPS` output) preserves authentic console physics while Darp's dedicated high-priority present queue delivers flat 60 FPS display pacing.
+   - *(NVIDIA users: place DLSS/DLSS-G DLLs in `C:\Darp\bin\dlss\` and run `2-Fix-NVIDIA-ShaderHeap-RunAsAdmin.bat` once.)*
+
+3. **Select Your Game Folder & Launch:**
+   - Run `C:\Darp\1-Select-Game-Folder.bat` and point it at your unpacked game folder (`game_scarlett_master.exe` + `.rpf` files).
+   - Launch `C:\Darp\3-Play-SeriesX-KBM.bat` (16 GB+ VRAM) or `3-Play-SeriesS-KBM.bat` (8–12 GB VRAM) — or the `4-` / `5-` gamepad launchers.
+   - Wait for the pipeline compilation bar at the top of the window to reach 100% on first launch.
+
+4. **(Optional) Fast Candidate Cache Reuse (`fallback-parent.txt`):**
+   - When testing a new build in a separate sibling cache folder (`caches\<new>\pipelines\`), create `caches\<new>\pipelines\fallback-parent.txt` containing the parent cache folder name (one per line, e.g. `v1.2.4-amd`). Darp will read unchanged DXIL blobs read-only from the parent and copy accepted hits into the new cache (~1.6 min cold start instead of 15–25 min).
+
+See **[CONTRIBUTING.md](CONTRIBUTING.md)** for PR rules and CI checks.
 
 ---
 
