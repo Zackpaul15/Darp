@@ -1,28 +1,43 @@
-# Contributing to larp
+# Contributing to Darp
 
-Thank you for helping improve `larp`! Because this project moves fast across Windows NVIDIA, Windows AMD, and Linux/Proton, please follow these guidelines so maintainers can review and merge your work quickly and safely.
+Thank you for helping improve **Darp**! Whether you're submitting a Rust PR, testing on 8–12 GB AMD GPUs, or sharing a PresentMon benchmark scorecard, these guidelines keep `main` fast, clean, and safe to review.
+
+---
 
 ## Pull Request Rules
-1. **Keep PRs small and focused.** One PR = one bug fix, optimization, or feature. Large multi-feature PRs are hard to bisect and will be asked to split.
-2. **Never break Windows NVIDIA Stable (`main`).** Any AMD-only or Linux/Wine-only workaround must be cleanly vendor-gated (`is_amd()`, `on_wine()`) or target `amd-test` / `linux-test`.
-3. **State cache impact honestly.** Any change to `crates/larp-shader/` or `shaders/` invalidates users' compiled shader/pipeline caches — note `NONE`, `PARTIAL`, or `FULL` in the PR template.
-4. **Add tests and report real hardware honestly.** Always run:
-   ```pwsh
-   cargo test --workspace
-   cargo check --workspace --features diagnostics
-   cargo build --release -p larp
+
+1. **Keep PRs small and focused.** One PR = one bug fix, optimization, or feature.
+2. **Zero new permanent environment switches.** User-facing options belong in `settings.ini` / the **F10** menu; internal diagnostics belong behind `#[cfg(feature = "diagnostics")]`.
+3. **Keep vendor fixes cleanly scoped.** AMD-specific workarounds must be gated (`is_amd()`) so NVIDIA and other GPUs are never regressed.
+4. **State shader-cache impact honestly.** Any change under `crates/larp-shader/` or `shaders/` invalidates users' compiled pipeline caches (forcing a one-time full recompile) — call this out clearly in your PR description.
+5. **Test locally and report real hardware honestly.** Before opening a PR, run:
+   ```powershell
+   cargo test -p larp -p darp-launcher -p larp-loader -p larp-hle -p larp-gpu -p larp-shader
+   cargo build --release -p larp -p darp-launcher
    ```
-   Clearly state whether a change was tested in-game (and on which GPU/driver/OS) or unit-tested only.
-5. **Respect `blobs.rs` scoping (PR #376).** Native Windows PSO blobs must stay scoped by adapter, driver version, and PIX mode (`legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory` must pass).
-6. **Pure LF on Linux scripts.** All files under `linux/` must use LF line endings and pass `bash -n`.
-7. **Zero copyrighted or binary files.** Never commit `.exe`, `.dll`, `.pdb`, game files, dumps, keys, or piracy/repack links. All contributions are licensed under **GPL-3.0-or-later**.
+   Or build & stage an isolated test folder outside the repo in one command:
+   ```powershell
+   .\tools\build-darp.ps1 -OutDir C:\Darp-Test -RunTests
+   ```
+   State clearly whether your change was **tested live in-game** (GPU, driver version, resolution, PresentMon pacing if applicable) or **unit-tested only**.
+6. **Respect `blobs.rs` scoping and isolation.** Native Windows PSO blobs must stay scoped by adapter, driver version, and PIX mode, and sibling blob fallback must remain strictly opt-in (`fallback-parent.txt`).
+7. **Zero copyrighted files, binaries, minidumps, or personal paths.**
+   - Never commit `.exe`, `.dll`, `.pdb`, `.dmp`, game files, keys, or piracy/repack links.
+   - Never hardcode personal machine paths (e.g. `C:\Users\<name>\...`) in code, tests, or scripts.
+   - All contributions are licensed under **GPL-3.0-or-later**.
 
-## Becoming a Triage or Subsystem Maintainer
-Active contributors with a track record of clean, well-tested PRs or accurate log triage may be invited to:
-1. **Triage role:** label issues, request missing `zip-logs`, close verified duplicates.
-2. **Subsystem Reviewer / Maintainer:** review PRs in your area of expertise (GPU/D3D12, Shaders, AMD, Linux/Proton, Audio, Input). All merges to `main`, `amd-test`, and `linux-test` require green CI and PR review; release tags (`v*`) remain repository-admin only.
+---
 
-### Maintainer Triage Queues
-- **New issues to triage:** `is:issue is:open label:triage`
-- **Safe zero-recompile PRs to review first:** `is:pr is:open label:cache:none -label:size:XL`
-- **Verified & ready for final merge:** `is:pr is:open label:reviewed-ready`
+## Helping Without Writing Code
+
+- **Hardware Benchmarks (especially 8–12 GB Radeon GPUs):**
+  Run `.\tools\darp-benchmark.ps1 -DarpDir C:\Darp -Label my-gpu` and open an issue with the generated sanitized `BENCHMARK.md` scorecard. Real telemetry on RX 6000 / 7000 / 9000 cards directly helps tune Darp's Auto-Tuner and 12 GB VRAM guardrails.
+- **Bug & Crash Reports:**
+  Include your GPU, driver version, Darp release tag, and the sanitized archive from `bin\larp.exe zip-logs`.
+  > **Important:** Never upload `.dmp` minidump files to GitHub issues — they contain process memory.
+
+---
+
+## Upstream Credit
+
+Darp is a standalone fork of **[LarpCity (`larpcity/larp`)](https://github.com/larpcity/larp)** (`GPL-3.0-or-later`). Whenever porting a fix from upstream or another GPL-3.0 fork, credit the original author and PR/commit in both the commit message and `README.md`.
