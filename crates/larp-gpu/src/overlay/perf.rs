@@ -40,7 +40,16 @@ impl Size {
 /// Compact hardware & active upscaler metadata displayed in [`Size::Full`].
 static ADAPTER_LABEL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 static CPU_LABEL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+static SESSION_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 static UPSCALER_INFO: std::sync::Mutex<Option<(String, [u32; 2], [u32; 2])>> = std::sync::Mutex::new(None);
+
+fn session_elapsed() -> String {
+    let secs = SESSION_START.get_or_init(std::time::Instant::now).elapsed().as_secs();
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    format!("{h:02}:{m:02}:{s:02}")
+}
 
 /// Reads the CPU brand string once via x86_64 CPUID leaves `0x80000002..=0x80000004`
 /// and trims vendor/core-count boilerplate for compact display in [`Size::Full`].
@@ -87,6 +96,7 @@ fn cpu_label() -> &'static str {
 
 /// Records the selected render adapter name and optional AMD RDNA generation once.
 pub(crate) fn set_adapter(name: &str, amd_gen: Option<&str>) {
+    let _ = SESSION_START.get_or_init(std::time::Instant::now);
     let short = name
         .trim()
         .trim_start_matches("AMD Radeon ")
@@ -634,6 +644,7 @@ mod sampler {
                     console_name.to_owned()
                 };
                 rows.push(line("Profile", cap_text, Tone::Dim));
+                rows.push(line("Session", super::session_elapsed(), Tone::Dim));
                 rows.push(Row { band: Band::Rule, spans: Vec::new() });
             }
             rows.push(Row { band: Band::Head, spans: head });
