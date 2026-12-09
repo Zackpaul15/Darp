@@ -20,12 +20,18 @@
    - *Safety note:* `.dmp` files contain process memory and must **never** be committed to Git or uploaded to public issues.
 4. **Opt-In Read-Only Sibling DXIL Pipeline Blob Fallback (`crates/larp-gpu/src/pipeline/blobs.rs`):**
    - Strictly opt-in via `<pipelines>/fallback-parent.txt` (off by default; live caches stay isolated and parent caches are never written to). Accepted hits copy into the candidate's own store for self-containment, cutting isolated candidate cold starts from ~15–25 min to **`~1.6 min`**.
+5. **Zero-Config AMD Auto-Tuner (`crates/larp-hle/src/settings/autotune.rs`, `crates/larp-gpu/src/host.rs`):**
+   - On first launch (only when `settings.ini` doesn't exist yet — never overwrites user edits), probes DXGI VRAM + primary display resolution + `bin\fsr\` DLLs and writes tuned AMD defaults: `2560×1440` + `frame_rate = 30` + FSR Quality + `2x` FG on 12–24 GB Radeon cards, or `1920×1080` + `texture_detail = 1 level down` + FSR Balanced + `2x` FG on 8–10 GB cards to prevent launch-day OOMs.
+6. **Unified Launcher, Auto Save Backups & Community Benchmarking (`Darp-Play.bat`, `darp-benchmark.ps1`):**
+   - One-click launcher with auto VRAM preset detection (`series-x` vs `series-s`), log/dump retention, automatic rotating save backups on clean exit, and a sanitized benchmark scorecard generator.
 
 ---
 
-## Quick Start (Build & Run in 4 Steps)
+## Quick Start
 
-**Requirements:** Windows 10/11 x64, [Rust (`stable`)](https://rustup.rs), **Visual Studio 2022 C++ Build Tools** (*Desktop development with C++*), and the **Windows 10/11 SDK** (`dxc.exe`).
+> **Easiest (No Build Tools Needed):** Download `Darp-<version>-windows-x64.zip` from **[GitHub Releases](https://github.com/Zackpaul15/Darp/releases)**, extract it (e.g. `C:\Darp`), and skip straight to **Step 2**.
+
+**Building from Source Requirements:** Windows 10/11 x64, [Rust (`stable`)](https://rustup.rs), **Visual Studio 2022 C++ Build Tools** (*Desktop development with C++*), and the **Windows 10/11 SDK** (`dxc.exe`).
 
 1. **Clone & Build (one command — auto-finds VS 2022 and stages a ready-to-run folder outside the repo):**
    ```powershell

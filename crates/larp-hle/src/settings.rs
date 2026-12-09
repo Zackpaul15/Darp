@@ -19,6 +19,7 @@
 //! (`larp_game::settings::When::Reset`).
 
 mod extra;
+mod autotune;
 mod file;
 mod look;
 mod menu;
@@ -596,12 +597,23 @@ pub fn load(path: PathBuf) {
     let text = match read_text(&path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let text = file::default_text();
+            let (text, tuned) = autotune::first_run_text();
             match save(&path, &text) {
-                Ok(()) => println!(
+                Ok(()) if tuned.is_empty() => println!(
                     "settings       {} written with its defaults",
                     path.display()
                 ),
+                Ok(()) => {
+                    let summary = tuned
+                        .iter()
+                        .map(|(k, v)| format!("{k}={v}"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    println!(
+                        "settings       {} written with AMD auto-tuned defaults ({summary})",
+                        path.display()
+                    );
+                }
                 Err(e) => tracing::warn!(
                     "settings: {} not written ({e}), the defaults are used",
                     path.display()

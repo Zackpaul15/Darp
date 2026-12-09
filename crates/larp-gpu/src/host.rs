@@ -2489,6 +2489,26 @@ fn create() -> windows::core::Result<Host> {
     }
 }
 
+/// Probes the primary high-performance hardware DXGI adapter without creating
+/// a D3D12 device, returning `(vendor_id, dedicated_vram_mib)` for first-run
+/// hardware auto-tuning (`larp_hle::settings::autotune`).
+pub fn probe_primary_adapter() -> Option<(u32, u64)> {
+    // SAFETY: read-only DXGI factory/adapter enumeration.
+    unsafe {
+        let factory = CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+        let mut idx = 0u32;
+        while let Ok(adapter) = factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(idx, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE) {
+            idx += 1;
+            if let Ok(desc) = adapter.GetDesc1()
+                && (desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) == 0
+            {
+                return Some((desc.VendorId, (desc.DedicatedVideoMemory as u64) >> 20));
+            }
+        }
+        None
+    }
+}
+
 /// Selects the first high-performance hardware D3D12 adapter that supports
 /// enhanced barriers (`#852`), so hybrid-GPU laptops do not stall on an iGPU
 /// that lacks `D3D12_OPTIONS12.EnhancedBarriersSupported`. Falls back to the

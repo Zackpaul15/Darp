@@ -88,6 +88,7 @@ mod halves;
 pub mod hdr;
 pub(crate) mod hudless;
 mod host;
+pub use host::probe_primary_adapter;
 pub mod nvapi;
 mod indirect;
 pub mod list;
