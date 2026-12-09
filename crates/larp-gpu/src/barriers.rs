@@ -1024,6 +1024,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         self::read(count, groups, read);
         read.widen();
         read.host_access();
+        read.dedup_adjacent_globals();
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             let recorded = if read.kept.is_empty() && read.textures.is_empty() {
@@ -1602,5 +1603,31 @@ pub(crate) mod stats {
             c[SYNC_420],
             c[SYNC_418],
         );
+    }
+}
+
+impl Read {
+    /// Collapses consecutive identical `D3D12_GLOBAL_BARRIER` entries within a
+    /// single `Barrier()` call. Because every title buffer barrier translates to
+    /// a global barrier, a `BarrierX` call over N buffers with matching sync and
+    /// access masks otherwise emits N identical global flushes. Strictly
+    /// adjacent-only deduplication preserves D3D12 intra-call barrier ordering.
+    fn dedup_adjacent_globals(&mut self) {
+        self.kept.dedup();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dedup_adjacent_globals_collapses_consecutive_duplicates_and_preserves_order() {
+        let a = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING], access: [ACCESS_COMMON, ACCESS_COMMON] };
+        let b = Global { sync: [SYNC_COPY, SYNC_COMPUTE_SHADING], access: [ACCESS_COMMON, ACCESS_COMMON] };
+        let mut read = Read::default();
+        read.kept = vec![a, a, a, b, b, a];
+        read.dedup_adjacent_globals();
+        assert_eq!(read.kept, vec![a, b, a]);
     }
 }
