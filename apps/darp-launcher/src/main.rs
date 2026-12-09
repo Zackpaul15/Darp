@@ -59,6 +59,7 @@ const TEXT_MUTED: COLORREF = COLORREF(0x00B8_A89E);
 
 struct AppState {
     root: PathBuf,
+    layout: logic::Layout,
     gpu: Option<logic::GpuInfo>,
     game_dir: Option<PathBuf>,
     running: bool,
@@ -164,7 +165,7 @@ fn combo_index(hwnd: HWND) -> isize {
 }
 
 fn launch_game(hwnd: HWND) {
-    let (root, game_dir, preset, input_mode, hwnd_play, hwnd_status) = {
+    let (root, layout, game_dir, preset, input_mode, hwnd_play, hwnd_status) = {
         let mut s = STATE.get().unwrap().lock().unwrap();
         if s.running {
             return;
@@ -181,9 +182,9 @@ fn launch_game(hwnd: HWND) {
             );
             return;
         }
-        let larp_exe = s.root.join("bin").join("larp.exe");
+        let larp_exe = s.layout.bin_dir.join("larp.exe");
         if !larp_exe.is_file() {
-            set_text(HWND(s.hwnd_status as _), "bin\\larp.exe is missing from this Darp folder.");
+            set_text(HWND(s.hwnd_status as _), "larp.exe is missing from this Darp folder.");
             return;
         }
         let preset_idx = combo_index(HWND(s.hwnd_preset as _));
@@ -206,6 +207,7 @@ fn launch_game(hwnd: HWND) {
         s.running = true;
         (
             s.root.clone(),
+            s.layout.clone(),
             gd,
             preset,
             input_mode,
@@ -221,13 +223,13 @@ fn launch_game(hwnd: HWND) {
 
     let main_hwnd = hwnd.0 as isize;
     std::thread::spawn(move || {
-        for sub in ["cache", "data", "logs", "mods"] {
-            let _ = fs::create_dir_all(root.join(sub));
+        for dir in [&layout.cache_dir, &layout.data_dir, &layout.logs_dir] {
+            let _ = fs::create_dir_all(dir);
         }
-        logic::prune_logs_and_dumps(&root);
+        logic::prune_logs_and_dumps(&layout.logs_dir);
 
-        let log_path = root.join("logs").join(format!("play-{}.log", logic::timestamp_slug()));
-        let larp_exe = root.join("bin").join("larp.exe");
+        let log_path = layout.logs_dir.join(format!("play-{}.log", logic::timestamp_slug()));
+        let larp_exe = layout.bin_dir.join("larp.exe");
         let game_exe = logic::game_exe_path(&game_dir);
 
         let mut cmd = Command::new(&larp_exe);
@@ -235,11 +237,11 @@ fn launch_game(hwnd: HWND) {
             .arg(&game_exe)
             .args(["--execute", "--console", &preset])
             .current_dir(&root)
-            .env("LARP_CACHE_DIR", root.join("cache"))
-            .env("LARP_DATA_DIR", root.join("data"))
-            .env("LARP_DLSS_PATH", root.join("bin").join("dlss"))
-            .env("LARP_FSR_PATH", root.join("bin").join("fsr"))
-            .env("LARP_SHADER_REPLACE", root.join("bin").join("shader-replace"))
+            .env("LARP_CACHE_DIR", &layout.cache_dir)
+            .env("LARP_DATA_DIR", &layout.data_dir)
+            .env("LARP_DLSS_PATH", layout.bin_dir.join("dlss"))
+            .env("LARP_FSR_PATH", layout.bin_dir.join("fsr"))
+            .env("LARP_SHADER_REPLACE", layout.bin_dir.join("shader-replace"))
             .env("LARP_CONTROLS_INI", root.join("controls.ini"))
             .env("LARP_CONTROLS", &input_mode)
             .env("LARP_NO_MODS", "1")
@@ -258,7 +260,7 @@ fn launch_game(hwnd: HWND) {
             Ok(status) => {
                 let code = status.code().unwrap_or(-1);
                 if code == 0 {
-                    match logic::backup_save_folder(&root, logic::DEFAULT_KEEP_SNAPSHOTS) {
+                    match logic::backup_save_folder(&layout.data_dir, &layout.backups_dir, logic::DEFAULT_KEEP_SNAPSHOTS) {
                         Ok(Some(_)) => "Exited cleanly (0) — Save folder backed up!".to_owned(),
                         Ok(None) => "Exited cleanly (0).".to_owned(),
                         Err(e) => format!("Exited cleanly (0) — Backup warning: {e}"),
@@ -267,7 +269,7 @@ fn launch_game(hwnd: HWND) {
                     format!("Exited with code {code} — click Open Logs to inspect.")
                 }
             }
-            Err(e) => format!("Failed to launch bin\\larp.exe: {e}"),
+            Err(e) => format!("Failed to launch larp.exe: {e}"),
         };
 
         if let Ok(mut s) = STATE.get().unwrap().lock() {
@@ -344,7 +346,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         ),
                         None => "GPU: Not detected  |  Auto Preset: series-s".to_owned(),
                     };
-                    let fsr_line = format!("Upscaler: {}", logic::UpscalerStatus::detect(&s.root.join("bin")).summary());
+                    let fsr_line = format!("Upscaler: {}", logic::UpscalerStatus::detect(&s.layout.bin_dir).summary());
                     let game_text = s
                         .game_dir
                         .as_ref()
@@ -485,27 +487,27 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 }
                 ID_PLAY_BTN => launch_game(hwnd),
                 ID_BACKUP_BTN => {
-                    let (root, hwnd_status) = {
+                    let (layout, hwnd_status) = {
                         let s = STATE.get().unwrap().lock().unwrap();
-                        (s.root.clone(), HWND(s.hwnd_status as _))
+                        (s.layout.clone(), HWND(s.hwnd_status as _))
                     };
-                    match logic::backup_save_folder(&root, logic::DEFAULT_KEEP_SNAPSHOTS) {
+                    match logic::backup_save_folder(&layout.data_dir, &layout.backups_dir, logic::DEFAULT_KEEP_SNAPSHOTS) {
                         Ok(Some(p)) => set_text(hwnd_status, &format!("Backed up saves to {}", p.display())),
                         Ok(None) => set_text(hwnd_status, "No saves found yet in data\\7952987A\\saves."),
                         Err(e) => set_text(hwnd_status, &format!("Backup failed: {e}")),
                     }
                 }
                 ID_LOGS_BTN => {
-                    let root = STATE.get().unwrap().lock().unwrap().root.clone();
-                    open_in_explorer(&root.join("logs"));
+                    let logs_dir = STATE.get().unwrap().lock().unwrap().layout.logs_dir.clone();
+                    open_in_explorer(&logs_dir);
                 }
                 ID_FSR_BTN => {
-                    let (root, hwnd_fsr_lbl) = {
+                    let (bin_dir, hwnd_fsr_lbl) = {
                         let s = STATE.get().unwrap().lock().unwrap();
-                        (s.root.clone(), HWND(s.hwnd_fsr_lbl as _))
+                        (s.layout.bin_dir.clone(), HWND(s.hwnd_fsr_lbl as _))
                     };
-                    open_in_explorer(&root.join("bin").join("fsr"));
-                    let summary = format!("Upscaler: {}", logic::UpscalerStatus::detect(&root.join("bin")).summary());
+                    open_in_explorer(&bin_dir.join("fsr"));
+                    let summary = format!("Upscaler: {}", logic::UpscalerStatus::detect(&bin_dir).summary());
                     set_text(hwnd_fsr_lbl, &summary);
                 }
                 _ => {}
@@ -533,13 +535,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 
 fn main() {
     let root = darp_root();
+    let layout = logic::Layout::detect(&root);
     let gpu = probe_gpu();
-    let game_dir = logic::read_game_dir(&root);
+    let game_dir = logic::read_game_dir(&root).or_else(|| layout.default_game_dir.clone());
     let brush_bg = unsafe { CreateSolidBrush(BG_DARK) };
     let brush_field = unsafe { CreateSolidBrush(FIELD_DARK) };
 
     let _ = STATE.set(Mutex::new(AppState {
         root,
+        layout,
         gpu,
         game_dir,
         running: false,

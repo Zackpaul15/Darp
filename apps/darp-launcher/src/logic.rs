@@ -119,12 +119,51 @@ pub fn prune_old_files(dir: &Path, keep: usize, predicate: impl Fn(&str) -> bool
     removed
 }
 
-pub fn prune_logs_and_dumps(root: &Path) {
-    let logs = root.join("logs");
-    let _ = prune_old_files(&logs, DEFAULT_KEEP_LOGS, |n| {
+#[derive(Debug, Clone)]
+pub struct Layout {
+    pub bin_dir: PathBuf,
+    pub cache_dir: PathBuf,
+    pub data_dir: PathBuf,
+    pub logs_dir: PathBuf,
+    pub backups_dir: PathBuf,
+    pub default_game_dir: Option<PathBuf>,
+}
+
+impl Layout {
+    /// Resolves paths relative to `Darp.exe`'s folder.
+    /// Supports both the standard release package (`bin\`, `cache\`, `data\`, `logs\`)
+    /// and a `runtime\` workspace (`runtime\builds\v1.2.4-amd\`, `runtime\caches\v1.2.4-amd\`,
+    /// `runtime\profiles\play\data\`, `runtime\logs\`).
+    pub fn detect(root: &Path) -> Self {
+        let rt = root.join("runtime");
+        let rt_bin = rt.join("builds").join("v1.2.4-amd");
+        if rt_bin.join("larp.exe").is_file() {
+            let gd = root.join("game");
+            return Self {
+                bin_dir: rt_bin,
+                cache_dir: rt.join("caches").join("v1.2.4-amd"),
+                data_dir: rt.join("profiles").join("play").join("data"),
+                logs_dir: rt.join("logs"),
+                backups_dir: root.join("backups").join("saves"),
+                default_game_dir: gd.join("game_scarlett_master.exe").is_file().then_some(gd),
+            };
+        }
+        Self {
+            bin_dir: root.join("bin"),
+            cache_dir: root.join("cache"),
+            data_dir: root.join("data"),
+            logs_dir: root.join("logs"),
+            backups_dir: root.join("backups").join("saves"),
+            default_game_dir: None,
+        }
+    }
+}
+
+pub fn prune_logs_and_dumps(logs_dir: &Path) {
+    let _ = prune_old_files(logs_dir, DEFAULT_KEEP_LOGS, |n| {
         n.starts_with("play-") && n.ends_with(".log")
     });
-    let _ = prune_old_files(&logs, DEFAULT_KEEP_DUMPS, |n| n.ends_with(".dmp"));
+    let _ = prune_old_files(logs_dir, DEFAULT_KEEP_DUMPS, |n| n.ends_with(".dmp"));
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> io::Result<()> {
@@ -142,21 +181,20 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Snapshots the entire `data\7952987A\` folder (`saves\` + `storage\` + `settings.ini`)
-/// into `backups\saves\play-<ts>\7952987A\` and rotates to the newest `keep` snapshots.
-pub fn backup_save_folder(root: &Path, keep: usize) -> io::Result<Option<PathBuf>> {
-    let src = root.join("data").join("7952987A");
+/// Snapshots the entire `<data_dir>\7952987A\` folder (`saves\` + `storage\` + `settings.ini`)
+/// into `<backups_root>\play-<ts>\7952987A\` and rotates to the newest `keep` snapshots.
+pub fn backup_save_folder(data_dir: &Path, backups_root: &Path, keep: usize) -> io::Result<Option<PathBuf>> {
+    let src = data_dir.join("7952987A");
     if !src.join("saves").is_dir() {
         return Ok(None);
     }
-    let backups_root = root.join("backups").join("saves");
-    fs::create_dir_all(&backups_root)?;
+    fs::create_dir_all(backups_root)?;
     let snap_dir = backups_root.join(format!("play-{}", timestamp_slug()));
     let dst = snap_dir.join("7952987A");
     copy_dir_recursive(&src, &dst)?;
 
     // Rotate old snapshot directories
-    if let Ok(entries) = fs::read_dir(&backups_root) {
+    if let Ok(entries) = fs::read_dir(backups_root) {
         let mut snaps: Vec<(SystemTime, PathBuf)> = entries
             .filter_map(Result::ok)
             .filter_map(|e| {
@@ -224,7 +262,9 @@ mod tests {
         fs::write(title.join("storage").join("index.bin"), b"idx").unwrap();
         fs::write(title.join("settings.ini"), b"frame_rate = 30").unwrap();
 
-        let snap = backup_save_folder(&dir, 5).unwrap().expect("snapshot created");
+        let snap = backup_save_folder(&dir.join("data"), &dir.join("backups").join("saves"), 5)
+            .unwrap()
+            .expect("snapshot created");
         assert!(snap.join("7952987A").join("saves").join("slot0.sav").is_file());
         assert!(snap.join("7952987A").join("storage").join("index.bin").is_file());
         assert!(snap.join("7952987A").join("settings.ini").is_file());
