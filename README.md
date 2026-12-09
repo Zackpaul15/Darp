@@ -81,6 +81,18 @@
 
 ---
 
+## Build History
+
+Darp evolved through measured, telemetry-gated iterations on AMD Ryzen 7 7800X3D + Radeon RX 9070 XT (RDNA 4) hardware:
+
+1. **Baseline & AMD Heap Bring-Up:** Started from `larpcity/larp` (`f2097561`) with a 1,000,000-view AMD descriptor heap fix, passing a 59-minute Hardware RT stability run (`0.33% >50 ms`).
+2. **`v1.2.4-amd` Rebase (`15c6efc`):** Adopted upstream's RDNA 4 wave32 fixes, memory improvements, and water shader fixes — reaching **`0` dropped pipelines**, `0.063% >50 ms`, and cutting peak VRAM from `13.82 GiB` down to **`9.54 GiB`**.
+3. **Stability, Audio & Fast Iteration:** Ported and QC-hardened ReVIctory's crash/panic/hang `.dmp` minidumps, AVX2+FMA stereo/512-frame DSP convolution reverb (`0.119 ms/block`), and an opt-in read-only sibling DXIL blob cache (`~1.6 min` cold starts vs 15–25 min).
+4. **FSR 4.0 & Dedicated Present Queue:** Brought up native FSR `4.1.2` ML upscaling + FSR `4.0.2` 2x Frame Generation on RDNA 4, isolated an on-screen `22.5 / 10.9 ms` display pacing split (`94.8%` `MBDC_swing10`) caused by `Kept` frames stalling behind Frame `N+1` on `queues[GRAPHICS]`, and solved it with a dedicated high-priority D3D12 `present_queue` (**`94.8% → 3.3%`**, a `28.7×` reduction in display judder).
+5. **Standalone Release Polish:** Added a Zero-Config AMD Auto-Tuner, unified `Darp-Play.bat` launcher with auto VRAM preset + rotating save backups, sanitized community benchmarking (`darp-benchmark.ps1`), and automated Windows x64 GitHub Releases.
+
+---
+
 ## Credits & License
 
 Darp stands on the shoulders of the upstream compatibility-layer community:
