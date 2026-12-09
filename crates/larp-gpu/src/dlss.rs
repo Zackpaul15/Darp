@@ -296,6 +296,9 @@ pub fn resetting() {
     let asked = asked_for();
     let was = TAKEN.swap(asked, Relaxed);
     if was != asked {
+        if upscaler_of(asked) == OWN {
+            crate::overlay::perf::clear_upscaler();
+        }
         tracing::info!(
             upscaler = name(upscaler_of(asked)),
             scale = f32::from_bits(asked as u32),

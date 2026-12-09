@@ -1844,6 +1844,11 @@ pub(crate) static LISTS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync:
 /// a late present then an early one each time the panel was made (every
 /// 250 ms).
 pub(crate) fn private_bytes() -> u64 {
+    working_set_and_commit().1
+}
+
+/// Fast single-syscall read of `(WorkingSetSize, PagefileUsage)` in bytes.
+pub(crate) fn working_set_and_commit() -> (u64, u64) {
     use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut c = PROCESS_MEMORY_COUNTERS {
@@ -1852,7 +1857,7 @@ pub(crate) fn private_bytes() -> u64 {
     };
     // SAFETY: our own process and a sized structure.
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
-    c.PagefileUsage as u64
+    (c.WorkingSetSize as u64, c.PagefileUsage as u64)
 }
 
 /// The process's private memory that is in the PC's physical memory (the
@@ -2566,6 +2571,7 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
                             // SAFETY: live D3D12 device.
                             crate::mfg::set_device_adapter(unsafe { dev.GetAdapterLuid() });
                         }
+                        crate::overlay::perf::set_adapter(&name, amd_gen);
                         tracing::info!(
                             adapter = %name,
                             vendor = format_args!("{vendor:#06x}"),

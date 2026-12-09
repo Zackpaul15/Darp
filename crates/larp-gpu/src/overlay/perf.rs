@@ -17,22 +17,60 @@
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-/// The panel's size: off, small or medium.
+/// The panel's size: off, small, medium or full (hardware & active settings).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Size {
     Off = 0,
     Small = 1,
     Medium = 2,
+    Full = 3,
 }
 
 impl Size {
     pub fn of(n: u32) -> Size {
-        match n % 3 {
+        match n % 4 {
             1 => Size::Small,
             2 => Size::Medium,
+            3 => Size::Full,
             _ => Size::Off,
         }
     }
+}
+
+/// Compact hardware & active upscaler metadata displayed in [`Size::Full`].
+static ADAPTER_LABEL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+static UPSCALER_INFO: std::sync::Mutex<Option<(String, [u32; 2], [u32; 2])>> = std::sync::Mutex::new(None);
+
+/// Records the selected render adapter name and optional AMD RDNA generation once.
+pub(crate) fn set_adapter(name: &str, amd_gen: Option<&str>) {
+    let short = name
+        .trim()
+        .trim_start_matches("AMD Radeon ")
+        .trim_start_matches("NVIDIA GeForce ")
+        .trim_start_matches("Intel(R) ");
+    let label = match amd_gen {
+        Some(g) => {
+            // Keep it compact: "RDNA 4 (RX 9000)" -> "RDNA 4"
+            let tag = g.split(" (").next().unwrap_or(g);
+            format!("{short} [{tag}]")
+        }
+        None => short.to_owned(),
+    };
+    let _ = ADAPTER_LABEL.set(label);
+}
+
+/// Records active upscaler name/version and render/output dimensions for [`Size::Full`].
+pub(crate) fn set_upscaler(name: &str, version: Option<&str>, render: [u32; 2], output: [u32; 2]) {
+    let label = match version.filter(|v| !v.is_empty() && *v != "?") {
+        Some(v) => format!("{name} {v}"),
+        None => name.to_owned(),
+    };
+    *UPSCALER_INFO.lock().unwrap_or_else(|e| e.into_inner()) = Some((label, render, output));
+}
+
+/// Clears active upscaler metadata when the title switches back to its built-in scaler.
+pub(crate) fn clear_upscaler() {
+    *UPSCALER_INFO.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 /// Presses of F9 so far (the size is this modulo 3, [`Size::of`]), with the environment's start
@@ -49,6 +87,7 @@ fn toggles() -> u32 {
     let start = match std::env::var("LARP_PERF_OVERLAY").unwrap_or_default().trim().to_ascii_lowercase().as_str() {
         "" | "0" | "off" => Size::Off,
         "mini" | "small" => Size::Small,
+        "full" | "2" | "detailed" => Size::Full,
         _ => Size::Medium,
     };
     let _ = TOGGLES.compare_exchange(UNREAD, start as u32, Ordering::AcqRel, Ordering::Acquire);
@@ -116,7 +155,7 @@ pub fn toggle() {
 pub fn set_size(size: Size) {
     let t = toggles();
     let _sampler = sampler::lock();
-    let ahead = (size as u32 + 3 - t % 3) % 3;
+    let ahead = (size as u32 + 4 - t % 4) % 4;
     if ahead == 0 {
         return;
     }
@@ -130,8 +169,8 @@ pub fn set_size(size: Size) {
 /// Sessions of the panel so far: one more each time it shows after being off, so that its history
 /// starts anew then but not from size to size.
 fn session(t: u32) -> u32 {
-    // Each round of three presses is one session; the start size counts as the first round's.
-    t / 3
+    // Each round of four presses is one session; the start size counts as the first round's.
+    t / 4
 }
 
 /// Frame generation now: frames shown for each of the title's (0: off), its name, whether it is
@@ -212,6 +251,16 @@ fn frame_lows_match_the_sorted_tail_across_cutoffs_and_ties() {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn size_cycles_through_off_small_medium_and_full() {
+    assert_eq!(Size::of(0), Size::Off);
+    assert_eq!(Size::of(1), Size::Small);
+    assert_eq!(Size::of(2), Size::Medium);
+    assert_eq!(Size::of(3), Size::Full);
+    assert_eq!(Size::of(4), Size::Off);
+}
+
 mod sampler {
     use std::collections::VecDeque;
     use std::sync::{Mutex, MutexGuard};
@@ -258,6 +307,9 @@ mod sampler {
         /// narrow again as a row comes and goes or a figure loses a digit,
         /// which would move every value at the refresh.
         columns: u16,
+        /// The last text-panel size rendered (`Medium` vs `Full`), so toggling
+        /// between them redraws immediately without waiting for [`REFRESH`].
+        last_size: Size,
     }
 
     static SAMPLER: Mutex<Option<Sampler>> = Mutex::new(None);
@@ -281,7 +333,8 @@ mod sampler {
         }
         let mut held = lock();
         let t = TOGGLES.load(Ordering::Acquire);
-        if Size::of(t) != Size::Medium {
+        let active_size = Size::of(t);
+        if !matches!(active_size, Size::Medium | Size::Full) {
             return;
         }
         let now = Instant::now();
@@ -295,9 +348,15 @@ mod sampler {
                 refreshed: None,
                 presents: VecDeque::with_capacity(PRESENT_SAMPLES + 1),
                 columns: COLUMNS,
+                last_size: active_size,
             });
         }
         let s = held.as_mut().expect("made above");
+        let size_changed = s.last_size != active_size;
+        if size_changed {
+            s.last_size = active_size;
+            s.columns = COLUMNS;
+        }
         if s.refreshed.is_some() {
             let ms = now.duration_since(s.last).as_secs_f32() * 1000.0;
             s.times.push_back(ms);
@@ -311,7 +370,7 @@ mod sampler {
             }
         }
         s.last = now;
-        if s.refreshed.is_some_and(|at| now.duration_since(at) < REFRESH) {
+        if !size_changed && s.refreshed.is_some_and(|at| now.duration_since(at) < REFRESH) {
             return;
         }
         s.refreshed = Some(now);
@@ -319,7 +378,7 @@ mod sampler {
         if s.presents.len() > PRESENT_SAMPLES {
             s.presents.pop_front();
         }
-        let panel = s.panel().fit(s.columns);
+        let panel = s.panel(active_size == Size::Full).fit(s.columns);
         s.columns = panel.columns;
         super::super::show_in_corner(panel);
     }
@@ -442,7 +501,7 @@ mod sampler {
     }
 
     impl Sampler {
-        fn panel(&self) -> Panel {
+        fn panel(&self, full: bool) -> Panel {
             // The title's frames: the last second's rate, large, and its
             // frame time; after the rate, in brackets, what the swap chain
             // was given while frame generation runs.
@@ -565,6 +624,56 @@ mod sampler {
                     larp_core::i18n::format("perf.compiling_detail", &[&making, &queued]),
                     Tone::Fixed,
                 ));
+            }
+            if full {
+                rows.push(Row { band: Band::Rule, spans: Vec::new() });
+                if let Some(adapter) = super::ADAPTER_LABEL.get() {
+                    rows.push(line("Adapter", adapter.as_str(), Tone::Text));
+                }
+                let (ws, _) = crate::host::working_set_and_commit();
+                let avail = crate::host::available_physical_ram();
+                let ram_val = match avail {
+                    Some(av) => format!("{:.1} GB  ({:.1} free)", gb(ws), gb(av)),
+                    None => format!("{:.1} GB", gb(ws)),
+                };
+                rows.push(line("RAM WS", ram_val, Tone::Value));
+                let host_pools = crate::hostmem::now().total(Place::Pc);
+                rows.push(line("Host Pools", size(host_pools), Tone::Dim));
+
+                let up = super::UPSCALER_INFO.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                match up {
+                    Some((label, render, output)) => {
+                        rows.push(line("Upscaler", label, Tone::Value));
+                        rows.push(line(
+                            "Scale",
+                            format!("{}x{} -> {}x{}", render[0], render[1], output[0], output[1]),
+                            Tone::Text,
+                        ));
+                    }
+                    None => {
+                        rows.push(line("Upscaler", "Native / Title", Tone::Dim));
+                    }
+                }
+                let (fg_each, fg_name, _, _) = super::generation();
+                let fg_text = if fg_each > 1 {
+                    format!("{fg_each}x {fg_name}")
+                } else {
+                    "Off".to_owned()
+                };
+                rows.push(line("Frame Gen", fg_text, if fg_each > 1 { Tone::Now } else { Tone::Dim }));
+
+                let console_name = match crate::console::current() {
+                    crate::console::Console::SeriesX => "Series X",
+                    crate::console::Console::SeriesS => "Series S",
+                };
+                let interval = crate::frame::current();
+                let cap_text = if interval > 0 {
+                    let cap = (10_000_000u64 + interval / 2) / interval;
+                    format!("{console_name}  {cap} fps cap")
+                } else {
+                    console_name.to_owned()
+                };
+                rows.push(line("Profile", cap_text, Tone::Text));
             }
             Panel { columns: COLUMNS, rows }
         }

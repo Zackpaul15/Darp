@@ -343,6 +343,7 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
         runs = running.as_deref().unwrap_or("?"),
         "{name}: the title's upscaler context made"
     );
+    crate::overlay::perf::set_upscaler(name, running.as_deref(), title.max_render, title.max_upscale);
     *RUNNING[library as usize].lock().unwrap_or_else(|e| e.into_inner()) = running;
     (Context { runtime: Some(Arc::new(Runtime { library, context: Mutex::new(context) })) }, ffx::OK)
 }
