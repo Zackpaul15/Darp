@@ -62,25 +62,44 @@ type Message = unsafe extern "C" fn(kind: u32, text: *const u16);
 /// them).
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct DispatchUpscale {
+pub(crate) struct DispatchUpscale {
     header: Header,
     command_list: *mut c_void,
     /// Colour, depth, motion vectors, exposure, reactive, transparency and
     /// composition, output.
-    resources: [ffx::Resource; 7],
-    jitter: [f32; 2],
-    vectors_scale: [f32; 2],
-    render: [u32; 2],
-    upscale: [u32; 2],
+    pub(crate) resources: [ffx::Resource; 7],
+    pub(crate) jitter: [f32; 2],
+    pub(crate) vectors_scale: [f32; 2],
+    pub(crate) render: [u32; 2],
+    pub(crate) upscale: [u32; 2],
     sharpen: u8,
     sharpness: f32,
     frame_ms: f32,
-    pre_exposure: f32,
-    reset: u8,
+    pub(crate) pre_exposure: f32,
+    pub(crate) reset: u8,
     planes: [f32; 2],
     fov: f32,
     meters: f32,
     flags: u32,
+}
+
+impl DispatchUpscale {
+    pub(crate) fn frame_generation_inputs(&self, flags: u32) -> crate::dlssfg::Dispatched {
+        crate::dlssfg::Dispatched {
+            depth: self.resources[1].resource as This,
+            vectors: self.resources[2].resource as This,
+            render: self.render,
+            upscale: self.upscale,
+            vectors_scale: self.vectors_scale,
+            jitter: self.jitter,
+            reset: self.reset != 0,
+            planes: self.planes,
+            fov: self.fov,
+            depth_inverted: flags & DEPTH_INVERTED != 0,
+            vectors_jittered: flags & MV_JITTERED != 0,
+            vectors_at_output: flags & DISPLAY_RESOLUTION_MV != 0,
+        }
+    }
 }
 
 const _: () = {
@@ -375,7 +394,7 @@ pub(crate) fn query(ctx: &Context, desc: *mut u8) -> Option<u32> {
 
 /// `FfxApiResourceState` bits as the legacy D3D12 states the runtime's
 /// barriers give them (`ffxGetDX12StateFromResourceState`).
-fn legacy_state(state: u32) -> u32 {
+pub(crate) fn legacy_state(state: u32) -> u32 {
     const MAP: [(u32, u32); 9] = [
         (ffx::STATE_UNORDERED_ACCESS, 0x8),
         (ffx::STATE_COMPUTE_READ, 0x40),
@@ -503,24 +522,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         code = ffx::OK;
         // The frame's depth, motion vectors and camera, for the frame
         // generated at its present.
-        crate::dlssfg::dispatched(
-            list,
-            title_list,
-            &crate::dlssfg::Dispatched {
-                depth: named[1],
-                vectors: named[2],
-                render: title.render,
-                upscale: title.upscale,
-                vectors_scale: title.vectors_scale,
-                jitter: title.jitter,
-                reset: title.reset != 0,
-                planes: title.planes,
-                fov: title.fov,
-                depth_inverted: ctx_flags & DEPTH_INVERTED != 0,
-                vectors_jittered: ctx_flags & MV_JITTERED != 0,
-                vectors_at_output: ctx_flags & DISPLAY_RESOLUTION_MV != 0,
-            },
-        );
+        crate::dlssfg::dispatched(list, title_list, &title.frame_generation_inputs(ctx_flags));
         crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
     });
     if !ran {

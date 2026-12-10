@@ -4,6 +4,16 @@
 
 ---
 
+### XeSS Super Resolution
+
+When the local build includes Intel XeSS beside the core executable in the xess folder,
+choose **XeSS** under **F10 → Picture → Upscaler** or set upscaler=xess in settings.ini.
+XeSS uses the SDK's quality presets and Darp aligns the input size to the game's render grid.
+
+For local packaging, run tools/stage-xess.ps1 with the pinned Intel XeSS SDK v3.0.2 checkout
+as -SdkRoot and the folder containing the built Darp core as -CoreDirectory. The tool
+checks the D3D12 runtime hash and stages the DLL with its license and notices.
+
 ## 1. Prerequisites & Folder Layout
 
 To run the game, you need **two things**:
