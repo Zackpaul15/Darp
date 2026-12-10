@@ -176,12 +176,10 @@ impl Generator {
     }
 }
 
-/// The count last given to [`ask`].
-static ASKED: AtomicU32 = AtomicU32::new(0);
-
-/// The generator last given to [`ask_generator`]: 1 DLSS, 2 FSR, 3 MVFG,
-/// 4 DittoSR, 0 the default.
-static ASKED_GENERATOR: AtomicU32 = AtomicU32::new(0);
+/// Requested count (low byte) and generator (high bytes). A generator of
+/// zero selects the default. The presenter reads both from the same request.
+static REQUESTED: AtomicU32 = AtomicU32::new(0);
+const GENERATOR_SHIFT: u32 = 8;
 
 /// [`prepare`]'s findings by generator: the raw hardware/driver most frames
 /// each generates to one of the title's, or why it is not there.
@@ -224,8 +222,8 @@ fn offered_by(generator: Generator) -> Result<u32, String> {
 
 /// The generator [`ask_generator`] named; unless it named one, DLSS where it
 /// can generate, else FSR where it can.
-fn chosen() -> Generator {
-    match ASKED_GENERATOR.load(Relaxed) {
+fn chosen(named: u32) -> Generator {
+    match named {
         1 => Generator::Dlss,
         2 => Generator::Fsr,
         3 => Generator::Mvfg,
@@ -241,9 +239,10 @@ fn chosen() -> Generator {
 /// layer's, no camera hook, an old driver, no AMD runtime, given up after
 /// failures, ...).
 pub fn offered() -> Result<(Generator, u32), String> {
-    let generator = chosen();
+    let named = REQUESTED.load(Relaxed) >> GENERATOR_SHIFT;
+    let generator = chosen(named);
     offered_by(generator).map(|most| (generator, most)).map_err(|why| {
-        if ASKED_GENERATOR.load(Relaxed) == 0 {
+        if named == 0 {
             let fsr = offered_by(Generator::Fsr).err().unwrap_or_default();
             format!("DLSS: {why}; FSR: {fsr}")
         } else {
@@ -256,7 +255,7 @@ pub fn offered() -> Result<(Generator, u32), String> {
 /// any thread at any time; taken at the title's next present. What will be
 /// generated: `count` within what [`offered`] says, 0 where it offers none.
 pub fn ask(count: u32) -> u32 {
-    ASKED.store(count.min(MOST_GENERATED), Relaxed);
+    ask_settings(Some(count), None);
     wanted().1
 }
 
@@ -264,13 +263,35 @@ pub fn ask(count: u32) -> u32 {
 /// default, DLSS where it can generate, else FSR), from any thread at any
 /// time; taken at the title's next present.
 pub fn ask_generator(which: Option<u32>) {
-    ASKED_GENERATOR.store(
-        match which {
-            Some(n @ (1..=4)) => n,
-            _ => 0,
-        },
-        Relaxed,
-    );
+    ask_settings(None, Some(which));
+}
+
+/// Publishes the frame count and generator together. An omitted field keeps
+/// its current request. A present generator of None means auto.
+pub fn ask_settings(count: Option<u32>, generator: Option<Option<u32>>) {
+    update_request(&REQUESTED, count, generator);
+}
+
+fn update_request(request: &AtomicU32, count: Option<u32>, generator: Option<Option<u32>>) {
+    let count = count.map(|n| n.min(MOST_GENERATED));
+    let generator = generator.map(|which| which.filter(|&n| (1..=4).contains(&n)).unwrap_or(0));
+    let _ = request.fetch_update(Relaxed, Relaxed, |previous| {
+        let count = count.unwrap_or(previous & 0xff);
+        let generator = generator.unwrap_or(previous >> GENERATOR_SHIFT);
+        Some(generator << GENERATOR_SHIFT | count)
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn a_combined_fg_request_keeps_the_count_and_generator_together() {
+    let requested = AtomicU32::new(0);
+    update_request(&requested, Some(2), Some(Some(3)));
+    assert_eq!(requested.load(Relaxed), (3 << GENERATOR_SHIFT) | 2);
+    update_request(&requested, Some(u32::MAX), None);
+    assert_eq!(requested.load(Relaxed), (3 << GENERATOR_SHIFT) | MOST_GENERATED);
+    update_request(&requested, None, Some(None));
+    assert_eq!(requested.load(Relaxed), MOST_GENERATED);
 }
 
 /// For the settings menu: how frame generation stands against what was
@@ -327,14 +348,15 @@ fn fsr_version() -> String {
 
 /// What was asked for.
 fn asked() -> u32 {
-    ASKED.load(Relaxed)
+    REQUESTED.load(Relaxed) & 0xff
 }
 
 /// The generator asked for, and the count asked for within what it offers.
 fn wanted() -> (Generator, u32) {
-    let generator = chosen();
+    let requested = REQUESTED.load(Relaxed);
+    let generator = chosen(requested >> GENERATOR_SHIFT);
     match offered_by(generator) {
-        Ok(most) if can(generator) => (generator, asked().min(most)),
+        Ok(most) if can(generator) => (generator, (requested & 0xff).min(most)),
         _ => (generator, 0),
     }
 }
@@ -2003,7 +2025,7 @@ fn give_up(
 ) {
     let why = why.to_string();
     if GAVE_UP[generator.index()].set(why.clone()).is_ok() {
-        let named = ASKED_GENERATOR.load(Relaxed) != 0;
+        let named = REQUESTED.load(Relaxed) >> GENERATOR_SHIFT != 0;
         tracing::error!(
             "{}",
             give_up_line(generator, &why, named, to_try().as_deref())
