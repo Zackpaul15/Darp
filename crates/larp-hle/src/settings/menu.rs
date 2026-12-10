@@ -923,8 +923,17 @@ pub(super) fn edit_option(s: &mut State, o: usize, to: Pick) {
 }
 
 pub(super) fn apply_pending(s: &mut State) {
+    for line in apply_batch(s) {
+        println!("{line}");
+    }
+}
+
+/// Saves and requests every pending edit at once; the log lines it made, one
+/// per option and the batch's last (none when nothing was applied).
+fn apply_batch(s: &mut State) -> Vec<String> {
+    let mut lines = Vec::new();
     if !has_pending(s) {
-        return;
+        return lines;
     }
     let mut file = s.file.clone();
     for (&o, &to) in &s.menu.pending {
@@ -934,7 +943,7 @@ pub(super) fn apply_pending(s: &mut State) {
     if let Err(error) = save(&s.path, &file.text()) {
         s.menu.note = Some(larp_core::i18n::format("menu.apply.save_failed", &[&error]));
         tracing::warn!(%error, path = %s.path.display(), "settings: could not save pending changes");
-        return;
+        return lines;
     }
 
     s.file = file;
@@ -944,31 +953,36 @@ pub(super) fn apply_pending(s: &mut State) {
     let mut scale = None;
     let mut generated = None;
     let mut generator = None;
+    let saved = format!("written to {} by Apply ({count} together)", s.path.display());
     for (o, to) in pending {
+        let was = s.opts[o].text(s.opts[o].wanted);
         let opt = &mut s.opts[o];
         opt.wanted = to;
         let value = to.map(|i| opt.def.choices[i].value);
-        match (opt.def.target, opt.when(s.live)) {
+        let when = match (opt.def.target, opt.when(s.live)) {
             (Target::Upscaler, When::Reset) => {
                 opt.running = to;
                 upscaler = Some(value.map(|v| v as u32));
+                LAYER_RESET.to_owned()
             }
             (Target::UpscalerScale, When::Reset) => {
                 opt.running = to;
                 scale = Some(value.unwrap_or(0.5));
+                LAYER_RESET.to_owned()
             }
             (Target::FrameGeneration, When::Now) => {
                 opt.running = to;
                 generated = Some(value.unwrap_or(0.0) as u32);
+                LAYER_NOW.to_owned()
             }
             (Target::FrameGenerator, When::Now) => {
                 opt.running = to;
                 generator = Some(value.map(|v| v as u32));
+                LAYER_NOW.to_owned()
             }
-            _ => {
-                request_change(s, o, to);
-            }
-        }
+            _ => request_change(s, o, to),
+        };
+        lines.push(change_line(s.opts[o].def.key, &was, &s.opts[o].text(to), &when, &saved));
     }
     if upscaler.is_some() || scale.is_some() {
         larp_gpu::dlss::ask_settings(upscaler, scale);
@@ -976,8 +990,9 @@ pub(super) fn apply_pending(s: &mut State) {
     if generated.is_some() || generator.is_some() {
         larp_gpu::dlssfg::ask_settings(generated, generator);
     }
-    println!("settings       menu: applied {count} pending changes; written to {}", s.path.display());
+    lines.push(format!("settings       menu: applied {count} pending changes; written to {}", s.path.display()));
     s.menu.note = Some(larp_core::i18n::text("menu.apply.saved").to_owned());
+    lines
 }
 
 /// The file's value of option `o` becomes `to`: written to the file at
@@ -997,12 +1012,17 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
         Err(e) => format!("not written to {} ({e})", s.path.display()),
     };
     let when = request_change(s, o, to);
-    println!(
-        "settings       menu: {} {} -> {}, {when}; {saved}",
-        def.key,
-        was,
-        s.opts[o].text(to)
-    );
+    println!("{}", change_line(def.key, &was, &s.opts[o].text(to), &when, &saved));
+}
+
+/// When a change of the layer's own option takes effect, as the log says it.
+const LAYER_NOW: &str = "at once, by the layer";
+const LAYER_RESET: &str = "at the title's frame reset, which the layer asks for";
+
+/// The log line for one option's change: the same for a single edit and for
+/// each option of an Apply, so a play log names every setting that changed.
+fn change_line(key: &str, was: &str, now: &str, when: &str, saved: &str) -> String {
+    format!("settings       menu: {key} {was} -> {now}, {when}; {saved}")
 }
 
 fn request_change(s: &mut State, o: usize, to: Pick) -> String {
@@ -1012,12 +1032,7 @@ fn request_change(s: &mut State, o: usize, to: Pick) -> String {
         w @ (When::Now | When::Reset) if !def.target.in_block() => {
             opt.running = to;
             super::ours(def.target, to.map(|i| def.choices[i].value));
-            if w == When::Now {
-                "at once, by the layer"
-            } else {
-                "at the title's frame reset, which the layer asks for"
-            }
-            .to_owned()
+            if w == When::Now { LAYER_NOW } else { LAYER_RESET }.to_owned()
         }
         w @ (When::Now | When::Reset) => {
             opt.queued = Some(to);
@@ -1712,6 +1727,36 @@ pub(super) mod deferred_apply_tests {
         std::fs::remove_file(&s.path).unwrap();
         apply_pending(&mut s);
         assert!(!s.path.exists(), "an empty Apply must not write again");
+    }
+
+    #[test]
+    fn apply_logs_every_changed_setting_then_the_batch() {
+        let mut s = state_with(&["reflection_quality", "mirror_quality"], true);
+        s.path = std::env::temp_dir().join(format!("darp-f10-apply-log-{}.ini", std::process::id()));
+        edit_option(&mut s, 0, Some(0));
+        edit_option(&mut s, 1, Some(1));
+        let was = [s.opts[0].text(None), s.opts[1].text(None)];
+        let now = [s.opts[0].text(Some(0)), s.opts[1].text(Some(1))];
+
+        let lines = apply_batch(&mut s);
+        std::fs::remove_file(&s.path).unwrap();
+
+        assert_eq!(lines.len(), 3, "one line per setting and one for the batch: {lines:#?}");
+        for (i, key) in ["reflection_quality", "mirror_quality"].into_iter().enumerate() {
+            let line = &lines[i];
+            assert!(line.starts_with(&format!("settings       menu: {key} {} -> {}, ", was[i], now[i])), "{line}");
+            assert!(line.ends_with("by Apply (2 together)"), "{line}");
+        }
+        assert!(lines[2].contains("applied 2 pending changes"), "{}", lines[2]);
+    }
+
+    #[test]
+    fn a_failed_or_empty_apply_logs_no_setting_lines() {
+        let mut s = state_with(&["reflection_quality"], true);
+        assert!(apply_batch(&mut s).is_empty());
+        edit_option(&mut s, 0, Some(0));
+        assert!(apply_batch(&mut s).is_empty(), "the empty path cannot be saved, so nothing applies");
+        assert!(has_pending(&s));
     }
 
     #[test]
