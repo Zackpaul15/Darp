@@ -3,6 +3,7 @@
 mod combo;
 mod fonts;
 mod hardware;
+mod hash;
 mod layout;
 mod logic;
 
@@ -330,6 +331,70 @@ unsafe fn draw_button(dis: &DRAWITEMSTRUCT, font_play: HFONT, font_btn: HFONT) {
     }
 }
 
+/// Runs the game to its exit and backs the save folder up after a clean one. Returns the status line.
+fn run_and_back_up(
+    root: &Path,
+    layout: &logic::Layout,
+    runtime_exe: &Path,
+    game_dir: &Path,
+    preset: &str,
+    input_mode: &str,
+) -> String {
+    for dir in [&layout.cache_dir, &layout.data_dir, &layout.logs_dir] {
+        let _ = fs::create_dir_all(dir);
+    }
+    logic::prune_logs_and_dumps(&layout.logs_dir);
+
+    let log_path = layout.logs_dir.join(format!("play-{}.log", logic::timestamp_slug()));
+    let game_exe = logic::game_exe_path(game_dir);
+
+    let mut cmd = Command::new(runtime_exe);
+    cmd.args(["run"])
+        .arg(&game_exe)
+        .args(["--execute", "--console", preset])
+        .current_dir(root)
+        .env("LARP_CACHE_DIR", &layout.cache_dir)
+        .env("LARP_DATA_DIR", &layout.data_dir)
+        .env("LARP_DLSS_PATH", layout.bin_dir.join("dlss"))
+        .env("LARP_FSR_PATH", layout.bin_dir.join("fsr"))
+        .env("LARP_SHADER_REPLACE", layout.bin_dir.join("shader-replace"))
+        .env("LARP_CONTROLS", input_mode)
+        .env("LARP_NO_MODS", "1")
+        .env("LARP_DISPLAY_MODE", "borderless")
+        .env("LARP_PIPELINE_WAIT_MS", "8")
+        .env("LARP_LOG", "info")
+        .creation_flags(CREATE_NO_WINDOW);
+
+    let controls_ini = root.join("controls.ini");
+    if controls_ini.is_file() {
+        cmd.env("LARP_CONTROLS_INI", controls_ini);
+    }
+
+    if let Ok(log_file) = File::create(&log_path)
+        && let Ok(err_file) = log_file.try_clone()
+    {
+        cmd.stdout(Stdio::from(log_file)).stderr(Stdio::from(err_file));
+    }
+
+    match cmd.status() {
+        Ok(status) => {
+            let code = status.code().unwrap_or(-1);
+            if code == 0 {
+                let report = logic::backup_save_folder_mirrored(
+                    &layout.data_dir,
+                    &layout.backups_dir,
+                    layout.backup_mirror.as_deref(),
+                    logic::DEFAULT_KEEP_SNAPSHOTS,
+                );
+                format!("Exited cleanly (0) — {}", report.summary())
+            } else {
+                format!("Exited with code {code} — click Open Logs to inspect.")
+            }
+        }
+        Err(e) => format!("Failed to launch Darp runtime: {e}"),
+    }
+}
+
 fn launch_game(hwnd: HWND) {
     let setup = {
         let mut s = STATE.get().unwrap().lock().unwrap();
@@ -393,56 +458,10 @@ fn launch_game(hwnd: HWND) {
 
     let main_hwnd = hwnd.0 as isize;
     std::thread::spawn(move || {
-        for dir in [&layout.cache_dir, &layout.data_dir, &layout.logs_dir] {
-            let _ = fs::create_dir_all(dir);
-        }
-        logic::prune_logs_and_dumps(&layout.logs_dir);
-
-        let log_path = layout.logs_dir.join(format!("play-{}.log", logic::timestamp_slug()));
-        let game_exe = logic::game_exe_path(&game_dir);
-
-        let mut cmd = Command::new(&runtime_exe);
-        cmd.args(["run"])
-            .arg(&game_exe)
-            .args(["--execute", "--console", &preset])
-            .current_dir(&root)
-            .env("LARP_CACHE_DIR", &layout.cache_dir)
-            .env("LARP_DATA_DIR", &layout.data_dir)
-            .env("LARP_DLSS_PATH", layout.bin_dir.join("dlss"))
-            .env("LARP_FSR_PATH", layout.bin_dir.join("fsr"))
-            .env("LARP_SHADER_REPLACE", layout.bin_dir.join("shader-replace"))
-            .env("LARP_CONTROLS", &input_mode)
-            .env("LARP_NO_MODS", "1")
-            .env("LARP_DISPLAY_MODE", "borderless")
-            .env("LARP_PIPELINE_WAIT_MS", "8")
-            .env("LARP_LOG", "info")
-            .creation_flags(CREATE_NO_WINDOW);
-
-        let controls_ini = root.join("controls.ini");
-        if controls_ini.is_file() {
-            cmd.env("LARP_CONTROLS_INI", controls_ini);
-        }
-
-        if let Ok(log_file) = File::create(&log_path)
-            && let Ok(err_file) = log_file.try_clone()
-        {
-            cmd.stdout(Stdio::from(log_file)).stderr(Stdio::from(err_file));
-        }
-
-        let msg = match cmd.status() {
-            Ok(status) => {
-                let code = status.code().unwrap_or(-1);
-                if code == 0 {
-                    match logic::backup_save_folder(&layout.data_dir, &layout.backups_dir, logic::DEFAULT_KEEP_SNAPSHOTS) {
-                        Ok(Some(_)) => "Exited cleanly (0) — Save folder backed up!".to_owned(),
-                        Ok(None) => "Exited cleanly (0).".to_owned(),
-                        Err(e) => format!("Exited cleanly (0) — Backup warning: {e}"),
-                    }
-                } else {
-                    format!("Exited with code {code} — click Open Logs to inspect.")
-                }
-            }
-            Err(e) => format!("Failed to launch Darp runtime: {e}"),
+        // The pin is checked before anything is created or pruned for this launch.
+        let msg = match logic::check_runtime_pin(&root, &runtime_exe) {
+            Err(blocked) => blocked,
+            Ok(()) => run_and_back_up(&root, &layout, &runtime_exe, &game_dir, &preset, &input_mode),
         };
 
         if let Ok(mut s) = STATE.get().unwrap().lock() {
@@ -751,11 +770,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         let s = STATE.get().unwrap().lock().unwrap();
                         (s.layout.clone(), HWND(s.hwnd_status as _))
                     };
-                    match logic::backup_save_folder(&layout.data_dir, &layout.backups_dir, logic::DEFAULT_KEEP_SNAPSHOTS) {
-                        Ok(Some(p)) => set_text(hwnd_status, &format!("Backed up saves to {}", p.display())),
-                        Ok(None) => set_text(hwnd_status, "No saves found yet in data\\7952987A\\saves."),
-                        Err(e) => set_text(hwnd_status, &format!("Backup failed: {e}")),
-                    }
+                    let report = logic::backup_save_folder_mirrored(
+                        &layout.data_dir,
+                        &layout.backups_dir,
+                        layout.backup_mirror.as_deref(),
+                        logic::DEFAULT_KEEP_SNAPSHOTS,
+                    );
+                    set_text(hwnd_status, &report.summary());
                 }
                 ID_LOGS_BTN => {
                     let logs_dir = STATE.get().unwrap().lock().unwrap().layout.logs_dir.clone();

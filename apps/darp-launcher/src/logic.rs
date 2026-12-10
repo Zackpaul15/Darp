@@ -1,6 +1,7 @@
 //! Pure, unit-tested launcher logic for `Darp.exe`:
 //! VRAM preset selection, FSR/DLSS DLL detection, game-dir validation,
-//! log/minidump retention, and rotating save snapshots.
+//! log/minidump retention, rotating save snapshots (with an optional mirror),
+//! and the optional runtime pin.
 
 use std::fs;
 use std::io;
@@ -107,8 +108,21 @@ pub fn recommended_preset(vram_mib: u64) -> &'static str {
     }
 }
 
+pub const BACKUP_MIRROR_FILE: &str = "backup-mirror.txt";
+pub const RUNTIME_PIN_FILE: &str = "runtime-sha256.txt";
+
 pub fn read_game_dir(root: &Path) -> Option<PathBuf> {
-    let raw = fs::read_to_string(root.join("game-dir.txt")).ok()?;
+    read_path_file(root, "game-dir.txt")
+}
+
+/// The optional second folder for save snapshots, from `backup-mirror.txt` beside `Darp.exe`.
+pub fn read_backup_mirror(root: &Path) -> Option<PathBuf> {
+    read_path_file(root, BACKUP_MIRROR_FILE)
+}
+
+/// Reads one folder path from a small text file in `root` (BOM, quotes and a trailing `\` removed).
+fn read_path_file(root: &Path, name: &str) -> Option<PathBuf> {
+    let raw = fs::read_to_string(root.join(name)).ok()?;
     let trimmed = raw
         .trim_start_matches('\u{FEFF}')
         .trim()
@@ -174,6 +188,8 @@ pub struct Layout {
     pub data_dir: PathBuf,
     pub logs_dir: PathBuf,
     pub backups_dir: PathBuf,
+    /// Second snapshot folder from `backup-mirror.txt`, when the user set one.
+    pub backup_mirror: Option<PathBuf>,
     pub default_game_dir: Option<PathBuf>,
 }
 
@@ -205,6 +221,7 @@ impl Layout {
                 data_dir: rt.join("profiles").join("play").join("data"),
                 logs_dir: rt.join("logs"),
                 backups_dir: root.join("backups").join("saves"),
+                backup_mirror: read_backup_mirror(root),
                 default_game_dir: gd.join("game_scarlett_master.exe").is_file().then_some(gd),
             };
         }
@@ -214,6 +231,7 @@ impl Layout {
             data_dir: root.join("data"),
             logs_dir: root.join("logs"),
             backups_dir: root.join("backups").join("saves"),
+            backup_mirror: read_backup_mirror(root),
             default_game_dir: None,
         }
     }
@@ -241,15 +259,95 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// What one backup request did in each destination.
+#[derive(Debug)]
+pub struct BackupReport {
+    pub primary: io::Result<Option<PathBuf>>,
+    /// `None` when no mirror is set.
+    pub mirror: Option<io::Result<Option<PathBuf>>>,
+}
+
+impl BackupReport {
+    /// One line for the launcher's status row. A failed copy is always named.
+    pub fn summary(&self) -> String {
+        let primary = match &self.primary {
+            Ok(Some(p)) => format!("Saves backed up to {}", p.display()),
+            Ok(None) => return "No saves found yet in data\\7952987A\\saves.".to_owned(),
+            Err(e) => format!("Backup FAILED: {e}"),
+        };
+        match &self.mirror {
+            None => primary,
+            Some(Ok(Some(p))) => format!("{primary} and mirrored to {}", p.display()),
+            Some(Ok(None)) => primary,
+            Some(Err(e)) => format!("{primary} — mirror FAILED: {e}"),
+        }
+    }
+}
+
+/// Snapshots the save folder into `backups_root` and, when set, into `mirror`, under one
+/// snapshot name. The two copies are independent: one failing does not stop the other.
+pub fn backup_save_folder_mirrored(
+    data_dir: &Path,
+    backups_root: &Path,
+    mirror: Option<&Path>,
+    keep: usize,
+) -> BackupReport {
+    let name = format!("play-{}", timestamp_slug());
+    BackupReport {
+        primary: backup_save_folder_as(data_dir, backups_root, &name, keep),
+        mirror: mirror.map(|m| backup_save_folder_as(data_dir, m, &name, keep)),
+    }
+}
+
+/// The pinned SHA-256 from `runtime-sha256.txt` beside `Darp.exe`: `Ok(None)` when there is no
+/// pin file, `Err` when the file is there but does not hold a 64-digit hex hash.
+pub fn read_runtime_pin(root: &Path) -> Result<Option<String>, String> {
+    let path = root.join(RUNTIME_PIN_FILE);
+    let raw = match fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("Launch blocked: cannot read {RUNTIME_PIN_FILE}: {e}")),
+    };
+    let token = raw
+        .trim_start_matches('\u{FEFF}')
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Ok(Some(token))
+    } else {
+        Err(format!("Launch blocked: {RUNTIME_PIN_FILE} does not start with a 64-digit SHA-256."))
+    }
+}
+
+/// Refuses a runtime exe that is not the pinned one. With no pin file every exe passes.
+pub fn check_runtime_pin(root: &Path, runtime_exe: &Path) -> Result<(), String> {
+    let Some(pinned) = read_runtime_pin(root)? else {
+        return Ok(());
+    };
+    let found = crate::hash::sha256_file_hex(runtime_exe)
+        .map_err(|e| format!("Launch blocked: cannot hash {}: {e}", runtime_exe.display()))?;
+    if found == pinned {
+        Ok(())
+    } else {
+        Err(format!(
+            "Launch blocked: runtime is {}… but {RUNTIME_PIN_FILE} pins {}…. The build folder changed without a promotion.",
+            &found[..8],
+            &pinned[..8]
+        ))
+    }
+}
+
 /// Snapshots the entire `<data_dir>\7952987A\` folder (`saves\` + `storage\` + `settings.ini`)
-/// into `<backups_root>\play-<ts>\7952987A\` and rotates to the newest `keep` snapshots.
-pub fn backup_save_folder(data_dir: &Path, backups_root: &Path, keep: usize) -> io::Result<Option<PathBuf>> {
+/// into `<backups_root>\<name>\7952987A\` and rotates to the newest `keep` snapshots.
+fn backup_save_folder_as(data_dir: &Path, backups_root: &Path, name: &str, keep: usize) -> io::Result<Option<PathBuf>> {
     let src = data_dir.join("7952987A");
     if !src.join("saves").is_dir() {
         return Ok(None);
     }
     fs::create_dir_all(backups_root)?;
-    let snap_dir = backups_root.join(format!("play-{}", timestamp_slug()));
+    let snap_dir = backups_root.join(name);
     let dst = snap_dir.join("7952987A");
     copy_dir_recursive(&src, &dst)?;
 
@@ -322,12 +420,109 @@ mod tests {
         fs::write(title.join("storage").join("index.bin"), b"idx").unwrap();
         fs::write(title.join("settings.ini"), b"frame_rate = 30").unwrap();
 
-        let snap = backup_save_folder(&dir.join("data"), &dir.join("backups").join("saves"), 5)
+        let snap = backup_save_folder_as(&dir.join("data"), &dir.join("backups").join("saves"), "play-1", 5)
             .unwrap()
             .expect("snapshot created");
         assert!(snap.join("7952987A").join("saves").join("slot0.sav").is_file());
         assert!(snap.join("7952987A").join("storage").join("index.bin").is_file());
         assert!(snap.join("7952987A").join("settings.ini").is_file());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("darp-launcher-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn fake_profile(dir: &Path) -> PathBuf {
+        let title = dir.join("data").join("7952987A");
+        fs::create_dir_all(title.join("saves")).unwrap();
+        fs::write(title.join("saves").join("slot0.sav"), b"save").unwrap();
+        fs::write(title.join("settings.ini"), b"frame_rate = 30").unwrap();
+        dir.join("data")
+    }
+
+    #[test]
+    fn backup_mirror_file_is_read_like_game_dir() {
+        let dir = scratch("mirror-file");
+        assert_eq!(read_backup_mirror(&dir), None);
+        fs::write(dir.join(BACKUP_MIRROR_FILE), "\u{FEFF}\"D:\\Vault\\\"\r\n").unwrap();
+        assert_eq!(read_backup_mirror(&dir), Some(PathBuf::from("D:\\Vault")));
+        assert_eq!(Layout::detect(&dir).backup_mirror, Some(PathBuf::from("D:\\Vault")));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mirrored_backup_writes_one_snapshot_name_to_both_roots() {
+        let dir = scratch("mirror-both");
+        let data = fake_profile(&dir);
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        let report = backup_save_folder_mirrored(&data, &a, Some(&b), 5);
+        let pa = report.primary.as_ref().unwrap().clone().expect("primary snapshot");
+        let pb = report.mirror.as_ref().unwrap().as_ref().unwrap().clone().expect("mirror snapshot");
+        assert_eq!(pa.file_name(), pb.file_name());
+        for snap in [&pa, &pb] {
+            assert!(snap.join("7952987A").join("saves").join("slot0.sav").is_file());
+            assert!(snap.join("7952987A").join("settings.ini").is_file());
+        }
+        assert!(report.summary().contains("mirrored to"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_mirror_keeps_the_primary_snapshot_and_is_reported() {
+        let dir = scratch("mirror-fail");
+        let data = fake_profile(&dir);
+        // A file where the mirror folder should be: creating the folder fails.
+        let blocked = dir.join("not-a-folder");
+        fs::write(&blocked, b"x").unwrap();
+        let report = backup_save_folder_mirrored(&data, &dir.join("a"), Some(&blocked), 5);
+        assert!(report.primary.as_ref().unwrap().is_some());
+        assert!(report.mirror.as_ref().unwrap().is_err());
+        assert!(report.summary().contains("mirror FAILED"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backup_without_a_mirror_reports_only_the_primary() {
+        let dir = scratch("mirror-none");
+        let data = fake_profile(&dir);
+        let report = backup_save_folder_mirrored(&data, &dir.join("a"), None, 5);
+        assert!(report.mirror.is_none());
+        assert!(report.summary().starts_with("Saves backed up to"));
+        // The scratch path itself contains "mirror", so look for the two mirror phrases.
+        assert!(!report.summary().contains("mirrored to") && !report.summary().contains("FAILED"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn runtime_pin_passes_a_match_and_blocks_everything_else() {
+        let dir = scratch("pin");
+        let exe = dir.join("larp.exe");
+        fs::write(&exe, b"abc").unwrap();
+        let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+        // No pin file: nothing is checked.
+        assert_eq!(check_runtime_pin(&dir, &exe), Ok(()));
+
+        // A match, in upper case and with trailing text, passes.
+        fs::write(dir.join(RUNTIME_PIN_FILE), format!("{}  larp.exe\r\n", abc.to_uppercase())).unwrap();
+        assert_eq!(check_runtime_pin(&dir, &exe), Ok(()));
+
+        // The exe changes under the pin: blocked, naming both hashes.
+        fs::write(&exe, b"abd").unwrap();
+        let err = check_runtime_pin(&dir, &exe).unwrap_err();
+        assert!(err.contains("Launch blocked") && err.contains("ba7816bf"), "{err}");
+
+        // A pin that is not a hash blocks too.
+        fs::write(dir.join(RUNTIME_PIN_FILE), "not a hash").unwrap();
+        assert!(check_runtime_pin(&dir, &exe).unwrap_err().contains("64-digit"));
+
+        // A pinned exe that is missing blocks.
+        fs::write(dir.join(RUNTIME_PIN_FILE), abc).unwrap();
+        assert!(check_runtime_pin(&dir, &dir.join("gone.exe")).unwrap_err().contains("cannot hash"));
         let _ = fs::remove_dir_all(&dir);
     }
 
