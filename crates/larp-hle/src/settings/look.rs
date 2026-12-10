@@ -30,7 +30,7 @@ pub(super) struct Place {
     /// Per tab: the row picked (an index into the tab's rows).
     row: Vec<usize>,
     /// Asking whether to reset the tab's options to their defaults.
-    ask_reset: bool,
+    pub(super) ask_reset: bool,
     /// Choosing a value of the row from its list (Enter opened it): the
     /// value the cursor is on.
     pub(super) choosing: Option<usize>,
@@ -57,6 +57,7 @@ pub(super) enum Item {
     Import,
     /// Starts the game again (two presses).
     Restart,
+    Apply,
     /// Keyboard driving (takes effect after a restart).
     KeyboardDriving,
 }
@@ -221,6 +222,13 @@ fn tabs(s: &State) -> Vec<Tab> {
         t.sections.retain(|s| !s.items.is_empty());
     }
     tabs.retain(|t| !t.sections.is_empty());
+    if menu::has_pending(s) {
+        for tab in &mut tabs {
+            if let Some(section) = tab.sections.last_mut() {
+                section.items.push(Item::Apply);
+            }
+        }
+    }
     tabs
 }
 
@@ -237,7 +245,7 @@ fn t(key: &str) -> &str {
 /// the help lists them; none for a row whose value is not chosen here.
 fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
     match *item {
-        Item::Opt(o) if s.opts[o].env.is_none() => Some((s.opts[o].def.choices.len() + 1, menu::index(s.opts[o].wanted))),
+        Item::Opt(o) if s.opts[o].env.is_none() => Some((s.opts[o].def.choices.len() + 1, menu::index(menu::display_pick(s, o)))),
         Item::Style => Some((2, usize::from(menu::classic(s)))),
         Item::Text => Some((TEXTS.len(), TEXTS.iter().position(|t| t.0 == text_size(s).0).unwrap_or(0))),
         Item::Heap => {
@@ -255,11 +263,7 @@ fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
 /// The row given its value `to`, an index as [`values_of`] counts.
 fn set_to(s: &mut State, item: Item, to: usize) {
     match item {
-        Item::Opt(o) => {
-            if menu::index(s.opts[o].wanted) != to {
-                menu::change(s, o, menu::pick(to));
-            }
-        }
+        Item::Opt(o) => menu::edit_option(s, o, menu::pick(to)),
         Item::Style => {
             if (to == 1) != menu::classic(s) {
                 menu::switch_style(s);
@@ -285,7 +289,7 @@ fn set_to(s: &mut State, item: Item, to: usize) {
             }
         }
         Item::KeyboardDriving => menu::set_keyboard_driving(s, to != 0),
-        Item::Restart | Item::Export | Item::Import => {}
+        Item::Restart | Item::Export | Item::Import | Item::Apply => {}
     }
 }
 
@@ -298,6 +302,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
     let tab = s.menu.look.tab;
     let list = rows(&tabs[tab]);
     let at = s.menu.look.row[tab].min(list.len().saturating_sub(1));
+    s.menu.look.row[tab] = at;
     let armed = s.menu.note.as_deref() == Some(t("look.restart.again"));
     s.menu.note = None;
     // Reset the tab? Yes or no, nothing else.
@@ -307,7 +312,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                 if let Item::Opt(o) = *item
                     && s.opts[o].env.is_none()
                 {
-                    menu::change(s, o, None);
+                    menu::edit_option(s, o, None);
                 }
             }
             s.menu.look.ask_reset = false;
@@ -360,6 +365,14 @@ pub(super) fn act_on(s: &mut State, act: u32) {
             Some(Item::Import) => {
                 if act & CONFIRM != 0 {
                     s.menu.note = Some(super::share::start_import(s));
+                }
+            }
+            Some(Item::Apply) => {
+                if act & CONFIRM != 0 {
+                    menu::apply_pending(s);
+                    if !menu::has_pending(s) {
+                        s.menu.look.row[tab] = at.saturating_sub(1);
+                    }
                 }
             }
             Some(Item::Restart) => {
@@ -441,12 +454,12 @@ pub(super) fn act_on(s: &mut State, act: u32) {
             }
             Some(&Item::Opt(o)) => match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
                 Some(var) => s.menu.note = Some(larp_core::i18n::format("menu.note.fixed_by_env", &[&var])),
-                None if act & RESET != 0 => menu::change(s, o, None),
+                None if act & RESET != 0 => menu::edit_option(s, o, None),
                 None => {
                     let count = s.opts[o].def.choices.len() + 1;
-                    let now = menu::index(s.opts[o].wanted);
+                    let now = menu::index(menu::display_pick(s, o));
                     let next = if back { (now + count - 1) % count } else { (now + 1) % count };
-                    menu::change(s, o, menu::pick(next));
+                    menu::edit_option(s, o, menu::pick(next));
                 }
             },
             None => {}
@@ -456,6 +469,84 @@ pub(super) fn act_on(s: &mut State, act: u32) {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn newer_layout_stages_arrow_edits_and_shows_apply() {
+    use super::menu::deferred_apply_tests::state_with;
+
+    let mut s = state_with(&["upscaler_mode"], false);
+    let settings_tabs = tabs(&s);
+    let (tab, row) = settings_tabs.iter().enumerate().find_map(|(tab, spec)| {
+        rows(spec).iter().position(|item| *item == Item::Opt(0)).map(|row| (tab, row))
+    }).unwrap();
+    s.menu.look.tab = tab;
+    s.menu.look.row.resize(settings_tabs.len(), 0);
+    s.menu.look.row[tab] = row;
+
+    for _ in 0..4 {
+        act_on(&mut s, RIGHT);
+    }
+    assert_eq!(s.opts[0].wanted, None);
+    assert_eq!(menu::display_pick(&s, 0), Some(3));
+    assert!(matches!(rows(&tabs(&s)[tab]).last(), Some(Item::Apply)));
+
+    act_on(&mut s, RESET);
+    assert!(!menu::has_pending(&s));
+    assert!(!rows(&tabs(&s)[tab]).contains(&Item::Apply));
+}
+
+#[cfg(test)]
+#[test]
+fn newer_layout_can_retry_apply_and_keeps_the_cursor_on_a_real_option() {
+    use super::menu::deferred_apply_tests::state_with;
+
+    let mut s = state_with(&["reflection_quality"], false);
+    let directory = std::env::temp_dir().join(format!("darp-f10-apply-look-{}", std::process::id()));
+    s.path = directory.join("settings.ini");
+    menu::edit_option(&mut s, 0, Some(0));
+
+    let settings_tabs = tabs(&s);
+    let tab = settings_tabs.iter().position(|spec| rows(spec).contains(&Item::Opt(0))).unwrap();
+    let apply = rows(&settings_tabs[tab]).len() - 1;
+    s.menu.look.tab = tab;
+    s.menu.look.row.resize(settings_tabs.len(), 0);
+    s.menu.look.row[tab] = apply;
+    act_on(&mut s, CONFIRM);
+    assert!(menu::has_pending(&s));
+    assert_eq!(s.menu.look.row[tab], apply);
+    assert_eq!(s.opts[0].wanted, None);
+
+    std::fs::create_dir(&directory).unwrap();
+    act_on(&mut s, CONFIRM);
+    assert_eq!(s.opts[0].wanted, Some(0));
+    assert!(!menu::has_pending(&s));
+    assert_eq!(s.menu.look.row[tab], apply - 1);
+    assert_eq!(std::fs::read_to_string(&s.path).unwrap(), s.file.text());
+
+    // Simulate revisiting a tab whose cursor was still on the old Apply row.
+    s.menu.look.row[tab] = apply;
+    act_on(&mut s, RIGHT);
+    assert!(menu::has_pending(&s));
+    assert_eq!(s.menu.look.row[tab], apply - 1);
+
+    std::fs::remove_file(&s.path).unwrap();
+    std::fs::remove_dir(directory).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn render_scale_help_uses_the_staged_upscaler_and_respects_overrides() {
+    use super::menu::deferred_apply_tests::state_with;
+
+    let mut s = state_with(&["upscaler", "upscaler_mode"], false);
+    s.opts[0].wanted = Some(0); // Off
+    assert!(unused(&s, &s.opts[1]));
+    menu::edit_option(&mut s, 0, Some(2)); // FSR
+    assert!(!unused(&s, &s.opts[1]));
+    s.opts[0].env = Some(("off".to_owned(), 0.0));
+    assert!(unused(&s, &s.opts[1]));
+}
+
 /// A row's control at the right of the list.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Control {
@@ -463,6 +554,7 @@ enum Control {
     Switch(bool),
     /// One of a list: the value, its place ("2 / 5") and both arrows.
     Choice,
+    Action,
 }
 
 /// A line of the list as it is laid out.
@@ -586,6 +678,14 @@ fn view(s: &State) -> View {
                     dim: false,
                     pending: false,
                 },
+                Item::Apply => Line::Row {
+                    label: t("menu.apply.label").to_owned(),
+                    value: String::new(),
+                    values: Vec::new(),
+                    control: Control::Action,
+                    dim: false,
+                    pending: false,
+                },
                 Item::Restart => Line::Row {
                     label: t("look.restart.label").to_owned(),
                     value: t("look.restart.value").to_owned(),
@@ -683,15 +783,16 @@ fn view(s: &State) -> View {
                                 .chain((0..opt.def.choices.len()).map(|i| opt.display_text(Some(i))))
                                 .collect();
                             let texts: Vec<&str> = opt.def.choices.iter().map(|c| c.text).collect();
-                            let control = match opt.wanted {
+                            let selected = menu::display_pick(s, o);
+                            let control = match selected {
                                 Some(i) if texts == ["off", "on"] => Control::Switch(i == 1),
                                 _ => Control::Choice,
                             };
                             let pending = opt.wanted != opt.running && matches!(opt.when(s.live), When::Start(_));
                             pending_any |= pending;
                             let values: Vec<String> = values.into_iter().enumerate().map(|(j, v)| with_size(s, opt, j.checked_sub(1), v)).collect();
-                            let value = with_size(s, opt, opt.wanted, opt.display_text(opt.wanted));
-                            Line::Row { label, value, values, control, dim: unused(s, opt), pending }
+                            let value = with_size(s, opt, selected, opt.display_text(selected));
+                            Line::Row { label, value, values, control, dim: unused(s, opt), pending: pending || menu::is_pending(s, o) }
                         }
                     }
                 }
@@ -716,6 +817,12 @@ fn view(s: &State) -> View {
             t("look.share.import.about").to_owned(),
             Vec::new(),
             vec![t("look.share.effect").to_owned()],
+        ),
+        Some(Item::Apply) => (
+            t("menu.apply.label").to_owned(),
+            t("menu.apply.about").to_owned(),
+            Vec::new(),
+            Vec::new(),
         ),
         Some(Item::Restart) => (
             t("look.restart.label").to_owned(),
@@ -815,8 +922,9 @@ fn view(s: &State) -> View {
                 Some(d) if !d.is_empty() => format!("{whose}: {d}"),
                 _ => whose.to_owned(),
             };
-            let mut options = vec![(with_size(s, opt, None, default_text), opt.wanted.is_none())];
-            options.extend((0..opt.def.choices.len()).map(|i| (with_size(s, opt, Some(i), opt.display_text(Some(i))), opt.wanted == Some(i))));
+            let selected = menu::display_pick(s, o);
+            let mut options = vec![(with_size(s, opt, None, default_text), selected.is_none())];
+            options.extend((0..opt.def.choices.len()).map(|i| (with_size(s, opt, Some(i), opt.display_text(Some(i))), selected == Some(i))));
             let mut notes = Vec::new();
             if matches!(opt.def.key, "scaling_mode" | "upscaler_mode") {
                 let (w, h) = output_size(s);
@@ -836,7 +944,7 @@ fn view(s: &State) -> View {
                         super::ours_status(opt.def.target)
                     };
                     // A line after a tab: plain help under the pink note, in white.
-                    notes.push(format!("{}\t{running}", super::file::when_localized(when)));
+                    notes.push(format!("{}\t{running}", menu::effect_text(opt, s.live)));
                 }
             }
             if opt.env.is_none() {
@@ -856,6 +964,7 @@ fn view(s: &State) -> View {
     }
     let foot_note = match &s.menu.note {
         Some(note) => Some(note.clone()),
+        None if menu::has_pending(s) => Some(t("menu.apply.notice").to_owned()),
         None if pending_any => Some(t("look.pending_restart").to_owned()),
         None => None,
     };
@@ -893,21 +1002,17 @@ fn view(s: &State) -> View {
     }
 }
 
-fn opt_of<'a>(s: &'a State, key: &str) -> Option<&'a super::Opt> {
-    s.opts.iter().find(|o| o.def.key == key)
-}
-
-/// The value an option has in the file (the environment's first), if any.
-fn value_of(opt: &super::Opt) -> Option<f64> {
+fn configured_value(s: &State, key: &str) -> Option<f64> {
+    let (index, opt) = s.opts.iter().enumerate().find(|(_, opt)| opt.def.key == key)?;
     match &opt.env {
-        Some((_, v)) => Some(*v),
-        None => opt.wanted.map(|i| opt.def.choices[i].value),
+        Some((_, value)) => Some(*value),
+        None => menu::display_pick(s, index).map(|choice| opt.def.choices[choice].value),
     }
 }
 
 /// The output size chosen (at the next start), else the console's default.
 fn output_size(s: &State) -> (u32, u32) {
-    match opt_of(s, "resolution").and_then(value_of) {
+    match configured_value(s, "resolution") {
         Some(v) => larp_game::settings::size_of(v),
         None if crate::console::current() == crate::console::Console::SeriesS => (1920, 1080),
         None => (3840, 2160),
@@ -916,7 +1021,7 @@ fn output_size(s: &State) -> (u32, u32) {
 
 /// Whether DLSS or FSR upscales (the default is the layer's DLSS or FSR).
 fn upscaler_on(s: &State) -> bool {
-    opt_of(s, "upscaler").and_then(value_of).is_none_or(|v| v != 0.0)
+    configured_value(s, "upscaler").is_none_or(|v| v != 0.0)
 }
 
 /// Whether the option does nothing as the others stand.
@@ -1377,6 +1482,7 @@ fn draw_control(
     let ink = if picked { INK } else if dim { DIM } else { WHITE };
     let chevron_h = geo.s(17.0);
     match control {
+        Control::Action => {}
         Control::Switch(on) => {
             // The word, then the switch at the right.
             let (x, wd, ht) = (geo.x(875.0), geo.s(61.0), geo.s(28.0));

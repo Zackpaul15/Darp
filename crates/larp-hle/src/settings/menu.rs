@@ -5,6 +5,7 @@
 //! until everything is let go after it closes, the title is given no pad
 //! or keyboard input. Drawn by `larp_gpu::overlay`.
 
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use larp_game::settings::{Page, Target, When};
@@ -153,6 +154,8 @@ pub(super) struct Menu {
     /// While a value is being chosen: its index in the option's picks
     /// (0 the default on settings pages).
     edit: Option<usize>,
+    /// Uncommitted choices, indexed by option. A stored None means the default.
+    pending: BTreeMap<usize, Pick>,
     /// While waiting for the user to press a key to rebind.
     rebind: Option<Rebind>,
     /// Ignore navigation keys until the bound key is released after a rebind finishes.
@@ -269,6 +272,9 @@ fn on_page(s: &State, page: usize) -> Vec<usize> {
     if page == TAB_PICTURE {
         list.extend([STYLE_ROW, EXPORT_ROW, IMPORT_ROW]);
     }
+    if has_pending(s) {
+        list.push(APPLY_ROW);
+    }
     list
 }
 
@@ -277,10 +283,11 @@ const STYLE_ROW: usize = usize::MAX;
 /// The settings export and import, rows of the classic panel after the style.
 const EXPORT_ROW: usize = usize::MAX - 1;
 const IMPORT_ROW: usize = usize::MAX - 2;
+const APPLY_ROW: usize = usize::MAX - 3;
 
 /// Whether a row of a page is one of these and no option.
 fn special(o: usize) -> bool {
-    o >= IMPORT_ROW
+    o >= APPLY_ROW
 }
 
 /// Where `pick` stands in an option's picks: the default first.
@@ -539,6 +546,8 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
 pub(super) fn close(s: &mut State) {
     s.menu.open = false;
     s.menu.look.choosing = None;
+    s.menu.look.ask_reset = false;
+    discard_pending(s);
     super::set_menu_open(false);
     s.menu.edit = None;
     s.menu.rebind = None;
@@ -579,8 +588,15 @@ fn act_on(s: &mut State, act: u32) {
     }
     let list = on_page(s, page);
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
+    s.menu.cursor[page] = at;
     let Some(&o) = list.get(at) else { return };
     s.menu.note = None;
+    if o == APPLY_ROW && act & CONFIRM != 0 {
+        apply_pending(s);
+        s.menu.cursor[page] = at.min(on_page(s, page).len().saturating_sub(1));
+        keep_cursor_in_view(s);
+        return;
+    }
     if o == STYLE_ROW && act & CONFIRM != 0 {
         switch_style(s);
         return;
@@ -601,7 +617,7 @@ fn act_on(s: &mut State, act: u32) {
             s.menu.edit = Some((e + 1) % n);
         } else if act & CONFIRM != 0 {
             s.menu.edit = None;
-            change(s, o, pick(e));
+            edit_option(s, o, pick(e));
         } else if act & BACK != 0 {
             s.menu.edit = None;
         }
@@ -620,7 +636,7 @@ fn act_on(s: &mut State, act: u32) {
             Some(var) => {
                 s.menu.note = Some(larp_core::i18n::format("menu.note.fixed_by_env", &[&var]));
             }
-            None => s.menu.edit = Some(index(s.opts[o].wanted)),
+            None => s.menu.edit = Some(index(display_pick(s, o))),
         }
     } else if act & BACK != 0 {
         close(s);
@@ -868,9 +884,106 @@ fn act_on_controls(s: &mut State, act: u32) {
     keep_cursor_in_view(s);
 }
 
+fn discard_pending(s: &mut State) {
+    s.menu.pending.clear();
+}
+
+pub(super) fn has_pending(s: &State) -> bool {
+    !s.menu.pending.is_empty()
+}
+
+pub(super) fn is_pending(s: &State, o: usize) -> bool {
+    s.menu.pending.contains_key(&o)
+}
+
+pub(super) fn display_pick(s: &State, o: usize) -> Pick {
+    s.menu.pending.get(&o).copied().unwrap_or(s.opts[o].wanted)
+}
+
+pub(super) fn requires_apply(opt: &super::Opt, live: bool) -> bool {
+    matches!(opt.def.when, When::Reset)
+        || matches!(opt.when(live), When::Reset)
+        || matches!(opt.def.target, Target::FrameGeneration | Target::FrameGenerator)
+        || opt.def.key == "frame_rate"
+}
+
+/// Stage an expensive row edit. Imports and preset actions use change directly.
+pub(super) fn edit_option(s: &mut State, o: usize, to: Pick) {
+    let opt = &s.opts[o];
+    if opt.env.is_some() {
+        return;
+    }
+    if !requires_apply(opt, s.live) {
+        change(s, o, to);
+    } else if opt.wanted == to {
+        s.menu.pending.remove(&o);
+    } else {
+        s.menu.pending.insert(o, to);
+    }
+}
+
+pub(super) fn apply_pending(s: &mut State) {
+    if !has_pending(s) {
+        return;
+    }
+    let mut file = s.file.clone();
+    for (&o, &to) in &s.menu.pending {
+        let def = s.opts[o].def;
+        file.set(def.key, to.map_or("default", |i| def.choices[i].text), def.page);
+    }
+    if let Err(error) = save(&s.path, &file.text()) {
+        s.menu.note = Some(larp_core::i18n::format("menu.apply.save_failed", &[&error]));
+        tracing::warn!(%error, path = %s.path.display(), "settings: could not save pending changes");
+        return;
+    }
+
+    s.file = file;
+    let pending = std::mem::take(&mut s.menu.pending);
+    let count = pending.len();
+    let mut upscaler = None;
+    let mut scale = None;
+    let mut generated = None;
+    let mut generator = None;
+    for (o, to) in pending {
+        let opt = &mut s.opts[o];
+        opt.wanted = to;
+        let value = to.map(|i| opt.def.choices[i].value);
+        match (opt.def.target, opt.when(s.live)) {
+            (Target::Upscaler, When::Reset) => {
+                opt.running = to;
+                upscaler = Some(value.map(|v| v as u32));
+            }
+            (Target::UpscalerScale, When::Reset) => {
+                opt.running = to;
+                scale = Some(value.unwrap_or(0.5));
+            }
+            (Target::FrameGeneration, When::Now) => {
+                opt.running = to;
+                generated = Some(value.unwrap_or(0.0) as u32);
+            }
+            (Target::FrameGenerator, When::Now) => {
+                opt.running = to;
+                generator = Some(value.map(|v| v as u32));
+            }
+            _ => {
+                request_change(s, o, to);
+            }
+        }
+    }
+    if upscaler.is_some() || scale.is_some() {
+        larp_gpu::dlss::ask_settings(upscaler, scale);
+    }
+    if generated.is_some() || generator.is_some() {
+        larp_gpu::dlssfg::ask_settings(generated, generator);
+    }
+    println!("settings       menu: applied {count} pending changes; written to {}", s.path.display());
+    s.menu.note = Some(larp_core::i18n::text("menu.apply.saved").to_owned());
+}
+
 /// The file's value of option `o` becomes `to`: written to the file at
 /// once, and given to the title at once or at the next start.
 pub(super) fn change(s: &mut State, o: usize, to: Pick) {
+    s.menu.pending.remove(&o);
     let opt = &mut s.opts[o];
     if opt.wanted == to {
         return;
@@ -883,8 +996,19 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
         Ok(()) => format!("written to {}", s.path.display()),
         Err(e) => format!("not written to {} ({e})", s.path.display()),
     };
+    let when = request_change(s, o, to);
+    println!(
+        "settings       menu: {} {} -> {}, {when}; {saved}",
+        def.key,
+        was,
+        s.opts[o].text(to)
+    );
+}
+
+fn request_change(s: &mut State, o: usize, to: Pick) -> String {
     let opt = &mut s.opts[o];
-    let when = match opt.when(s.live) {
+    let def = opt.def;
+    match opt.when(s.live) {
         w @ (When::Now | When::Reset) if !def.target.in_block() => {
             opt.running = to;
             super::ours(def.target, to.map(|i| def.choices[i].value));
@@ -906,13 +1030,7 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
             .to_owned()
         }
         When::Start(why) => format!("at the next start ({why})"),
-    };
-    println!(
-        "settings       menu: {} {} -> {}, {when}; {saved}",
-        def.key,
-        was,
-        opt.text(to)
-    );
+    }
 }
 
 /// Words / characters of `text` in lines of at most `width` display columns.
@@ -986,6 +1104,20 @@ fn when_text(when: When) -> (&'static str, Tone) {
         When::Now => (larp_core::i18n::text("menu.when.now"), Tone::Now),
         When::Reset => (larp_core::i18n::text("menu.when.reset"), Tone::Now),
         When::Start(_) => (larp_core::i18n::text("menu.when.start"), Tone::Later),
+    }
+}
+
+pub(super) fn effect_text(opt: &super::Opt, live: bool) -> String {
+    let when = opt.when(live);
+    if requires_apply(opt, live) {
+        let key = match when {
+            When::Start(_) => "menu.apply.effect_start",
+            When::Reset => "menu.apply.effect_reset",
+            When::Now => "menu.apply.effect_now",
+        };
+        larp_core::i18n::text(key).to_owned()
+    } else {
+        file::when_localized(when)
     }
 }
 
@@ -1273,6 +1405,7 @@ fn show_classic(s: &State) {
             let (label, value, when) = match o {
                 STYLE_ROW => ("look.menu_style.label", "look.menu_style.classic", "menu.when.now"),
                 EXPORT_ROW => ("look.share.export.label", "look.share.export.value", "menu.when.now"),
+                APPLY_ROW => ("menu.apply.label", "menu.apply.confirm", "menu.when.now"),
                 _ => ("look.share.import.label", "look.share.import.value", "menu.when.now"),
             };
             rows.push(row(
@@ -1288,6 +1421,13 @@ fn show_classic(s: &State) {
         let opt = &s.opts[o];
         let label_tone = if selected { Tone::Heading } else { Tone::Text };
         let mut spans = vec![span(LABEL_AT, setting_label(opt.def), label_tone)];
+        let timing = if is_pending(s, o) {
+            (larp_core::i18n::text("menu.apply.pending"), Tone::Later)
+        } else if requires_apply(opt, s.live) {
+            (larp_core::i18n::text("menu.apply.when"), Tone::Later)
+        } else {
+            when_text(opt.when(s.live))
+        };
         match (&opt.env, s.menu.edit.filter(|_| selected)) {
             (Some((text, _)), _) => {
                 spans.push(span(VALUE_AT, text.clone(), Tone::Fixed));
@@ -1303,13 +1443,11 @@ fn show_classic(s: &State) {
                     format!("< {} >", opt.display_text(pick(e))),
                     Tone::Value,
                 ));
-                let (w, t) = when_text(opt.when(s.live));
-                spans.push(span(WHEN_AT, w, t));
+                spans.push(span(WHEN_AT, timing.0, timing.1));
             }
             (None, None) => {
-                spans.push(span(VALUE_AT, opt.display_text(opt.wanted), Tone::Value));
-                let (w, t) = when_text(opt.when(s.live));
-                spans.push(span(WHEN_AT, w, t));
+                spans.push(span(VALUE_AT, opt.display_text(display_pick(s, o)), Tone::Value));
+                spans.push(span(WHEN_AT, timing.0, timing.1));
             }
         }
         // A value longer than its column: the when-column gives way to it.
@@ -1332,6 +1470,7 @@ fn show_classic(s: &State) {
         (Some(o), _) => wrap(setting_about(o.def), (COLUMNS - 2) as usize),
         (None, Some(STYLE_ROW)) => wrap(larp_core::i18n::text("look.menu_style.about"), (COLUMNS - 2) as usize),
         (None, Some(EXPORT_ROW)) => wrap(&larp_core::i18n::format("look.share.export.about", &[&share::FILE_NAME]), (COLUMNS - 2) as usize),
+        (None, Some(APPLY_ROW)) => wrap(larp_core::i18n::text("menu.apply.about"), (COLUMNS - 2) as usize),
         (None, Some(_)) => wrap(larp_core::i18n::text("look.share.import.about"), (COLUMNS - 2) as usize),
         (None, None) => Vec::new(),
     };
@@ -1358,7 +1497,7 @@ fn show_classic(s: &State) {
                 } else {
                     super::ours_status(o.def.target)
                 };
-                (file::when_localized(when), tone, running)
+                (effect_text(o, s.live), tone, running)
             }
         },
         None => (String::new(), Tone::Dim, String::new()),
@@ -1368,7 +1507,9 @@ fn show_classic(s: &State) {
     for line in effect.into_iter().take(EFFECT_ROWS) {
         rows.push(row(Band::Plain, vec![span(1, line, effect_tone)]));
     }
-    let line = s.menu.note.clone().unwrap_or(state_line);
+    let line = s.menu.note.clone().unwrap_or_else(|| {
+        if has_pending(s) { larp_core::i18n::text("menu.apply.notice").to_owned() } else { state_line }
+    });
     rows.push(row(Band::Plain, vec![span(1, line, Tone::Later)]));
     if s.manager.is_none() && selected.is_some_and(|o| o.def.target.in_block()) {
         let last = rows.len() - 1;
@@ -1495,6 +1636,123 @@ mod swallow_tests {
         let sw = Swallow::start(TOGGLE, 0, &[0x79], t0);
         assert!(sw.active(TOGGLE, 0, &[0x79], t0 + Duration::from_secs(1)));
         assert!(!sw.active(TOGGLE, 0, &[0x79], t0 + SWALLOW_MAX));
+    }
+}
+
+#[cfg(test)]
+pub(super) mod deferred_apply_tests {
+    use super::*;
+    use crate::settings::{Opt, file::File};
+    use larp_game::settings::SETTINGS;
+
+    pub(in crate::settings) fn state_with(keys: &[&str], live: bool) -> State {
+        State {
+            path: std::path::PathBuf::new(),
+            file: File::parse("[untested]\n; preserve this comment\n"),
+            opts: keys.iter().map(|key| Opt {
+                def: SETTINGS.iter().find(|def| def.key == *key).unwrap(),
+                wanted: None,
+                running: None,
+                queued: None,
+                title: None,
+                env: None,
+            }).collect(),
+            menu: Menu {
+                values: Some(Default::default()),
+                page: TAB_UNTESTED,
+                open: true,
+                ..Menu::default()
+            },
+            manager: None,
+            live,
+            applied: true,
+        }
+    }
+
+    #[test]
+    fn confirming_a_reset_row_stages_it_without_saving_or_queueing() {
+        let mut s = state_with(&["reflection_quality"], true);
+        let saved = s.file.text();
+        act_on(&mut s, CONFIRM);
+        act_on(&mut s, RIGHT);
+        act_on(&mut s, CONFIRM);
+        assert_eq!(s.file.text(), saved);
+        assert_eq!(s.opts[0].wanted, None);
+        assert_eq!(s.opts[0].running, None);
+        assert_eq!(s.opts[0].queued, None);
+        assert_eq!(display_pick(&s, 0), Some(0));
+    }
+
+    #[test]
+    fn selecting_apply_saves_all_choices_once() {
+        let mut s = state_with(&["reflection_quality", "mirror_quality"], true);
+        s.path = std::env::temp_dir().join(format!("darp-f10-apply-{}.ini", std::process::id()));
+        let before = s.file.text();
+        save(&s.path, &before).unwrap();
+        for (o, to) in [(0, Some(0)), (1, Some(1))] {
+            s.menu.cursor[TAB_UNTESTED] = o;
+            act_on(&mut s, CONFIRM);
+            for _ in 0..index(to) {
+                act_on(&mut s, RIGHT);
+            }
+            act_on(&mut s, CONFIRM);
+        }
+        assert_eq!(std::fs::read_to_string(&s.path).unwrap(), before);
+        assert!(s.opts.iter().all(|o| o.queued.is_none()));
+
+        s.menu.cursor[TAB_UNTESTED] = on_page(&s, TAB_UNTESTED).len() - 1;
+        act_on(&mut s, CONFIRM);
+        assert!(!has_pending(&s));
+        assert_eq!((s.opts[0].wanted, s.opts[1].wanted), (Some(0), Some(1)));
+        assert_eq!((s.opts[0].queued, s.opts[1].queued), (Some(Some(0)), Some(Some(1))));
+        let after = std::fs::read_to_string(&s.path).unwrap();
+        assert_eq!(after, s.file.text());
+        assert!(after.contains("; preserve this comment"));
+
+        std::fs::remove_file(&s.path).unwrap();
+        apply_pending(&mut s);
+        assert!(!s.path.exists(), "an empty Apply must not write again");
+    }
+
+    #[test]
+    fn reverting_to_the_saved_choice_or_closing_discards_staged_edits() {
+        let mut s = state_with(&["upscaler_mode", "frame_generation"], false);
+        let saved = s.file.text();
+        edit_option(&mut s, 0, Some(2));
+        edit_option(&mut s, 0, None);
+        assert!(!has_pending(&s));
+
+        edit_option(&mut s, 1, Some(1));
+        assert!(has_pending(&s));
+        discard_pending(&mut s);
+        assert!(!has_pending(&s));
+        assert_eq!(s.file.text(), saved);
+        assert_eq!(s.opts[1].wanted, None);
+    }
+
+    #[test]
+    fn a_save_failure_keeps_the_batch_pending_and_leaves_live_values_alone() {
+        let mut s = state_with(&["reflection_quality"], true);
+        let saved = s.file.text();
+        edit_option(&mut s, 0, Some(0));
+        apply_pending(&mut s);
+        assert!(has_pending(&s));
+        assert!(s.menu.note.is_some());
+        assert_eq!(s.file.text(), saved);
+        assert_eq!(s.opts[0].wanted, None);
+        assert_eq!(s.opts[0].queued, None);
+    }
+
+    #[test]
+    fn lightweight_changes_still_apply_without_an_explicit_batch() {
+        let mut s = state_with(&["exposure", "upscaler_mode"], false);
+        edit_option(&mut s, 1, Some(2));
+        edit_option(&mut s, 0, Some(2));
+        assert_eq!(s.opts[0].wanted, Some(2));
+        assert_eq!(s.opts[0].running, Some(2));
+        assert_eq!(s.opts[1].wanted, None);
+        assert_eq!(display_pick(&s, 1), Some(2));
+        super::super::ours(Target::Exposure, None);
     }
 }
 

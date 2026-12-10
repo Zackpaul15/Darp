@@ -76,6 +76,25 @@ mod wanted_tests {
     use super::wanted_for;
 
     #[test]
+    fn a_combined_request_updates_both_values_and_single_edits_keep_the_other() {
+        use super::{DEFAULT, DLSS, FSR, UPSCALER_SHIFT, update_request, upscaler_of};
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+        let requested = AtomicU64::new(u64::from(DLSS) << UPSCALER_SHIFT | u64::from(0.5f32.to_bits()));
+        update_request(&requested, Some(Some(FSR)), Some(0.75));
+        let combined = requested.load(Relaxed);
+        assert_eq!((upscaler_of(combined), f32::from_bits(combined as u32)), (FSR, 0.75));
+
+        update_request(&requested, None, Some(0.625));
+        let scaled = requested.load(Relaxed);
+        assert_eq!((upscaler_of(scaled), f32::from_bits(scaled as u32)), (FSR, 0.625));
+
+        update_request(&requested, Some(None), None);
+        let default = requested.load(Relaxed);
+        assert_eq!((upscaler_of(default), f32::from_bits(default as u32)), (DEFAULT, 0.625));
+    }
+
+    #[test]
     fn upscaler_off_by_text_or_number_is_unhooked() {
         assert!(wanted_for(None));
         for off in ["off", " OFF ", "0", " 0 "] {
@@ -97,8 +116,9 @@ const DEFAULT: u32 = u32::MAX;
 
 /// What is asked for: the upscaler, and the render size as a part of the
 /// output size (an `f32`'s bits).
-static ASKED_UPSCALER: AtomicU32 = AtomicU32::new(DEFAULT);
-static ASKED_SCALE: AtomicU32 = AtomicU32::new(0x3F00_0000);
+// Higher word: requested backend. Lower word: requested scale as f32 bits.
+// The render thread must see both changes from one Apply together.
+static ASKED_SETTINGS: AtomicU64 = AtomicU64::new((DEFAULT as u64) << UPSCALER_SHIFT | 0x3F00_0000);
 
 /// What the title is answered with: the scale's bits, the upscaler above
 /// them ([`UPSCALER_SHIFT`]); nothing until the title first asks.
@@ -153,8 +173,8 @@ fn upscaler_of(taken: u64) -> u32 {
 /// The upscaler asked for, as it can answer: the default is DLSS where it
 /// is ready, else FSR where it is, else the title's own; one asked that is
 /// not ready leaves the title's own ([`status`] says why).
-fn asked_upscaler() -> u32 {
-    match ASKED_UPSCALER.load(Relaxed) {
+fn asked_upscaler(requested: u32) -> u32 {
+    match requested {
         DEFAULT => [DLSS, FSR].into_iter().find(|&u| ready(u)).unwrap_or(OWN),
         u if ready(u) => u,
         _ => OWN,
@@ -162,15 +182,15 @@ fn asked_upscaler() -> u32 {
 }
 
 fn asked_for() -> u64 {
-    u64::from(ASKED_SCALE.load(Relaxed)) | u64::from(asked_upscaler()) << UPSCALER_SHIFT
+    let requested = ASKED_SETTINGS.load(Relaxed);
+    u64::from(requested as u32) | u64::from(asked_upscaler(upscaler_of(requested))) << UPSCALER_SHIFT
 }
 
 /// Asks for an upscaler: [`OWN`], [`DLSS`] or [`FSR`]; `None` (or any other
 /// number) for the default. From any thread, taken at the title's frame
 /// reset (module comment).
 pub fn ask_upscaler(which: Option<u32>) {
-    let which = which.filter(|w| matches!(*w, OWN | DLSS | FSR | DITTO)).unwrap_or(DEFAULT);
-    ASKED_UPSCALER.store(which, Relaxed);
+    ask_settings(Some(which), None);
 }
 
 /// `upscaler` ([`DLSS`] or [`FSR`]) cannot answer in this run: why, for
@@ -185,7 +205,22 @@ pub fn missing(upscaler: u32, why: &str) {
 /// grid: [`render_size`]); from any thread, taken at the title's frame
 /// reset.
 pub fn ask_scale(scale: f64) {
-    ASKED_SCALE.store((scale as f32).to_bits(), Relaxed);
+    ask_settings(None, Some(scale));
+}
+
+/// Publishes changes to the backend and scale as one request. An omitted
+/// field keeps its current request. A present backend of None means auto.
+pub fn ask_settings(upscaler: Option<Option<u32>>, scale: Option<f64>) {
+    update_request(&ASKED_SETTINGS, upscaler, scale);
+}
+
+fn update_request(request: &AtomicU64, upscaler: Option<Option<u32>>, scale: Option<f64>) {
+    let backend = upscaler.map(|which| which.filter(|w| matches!(*w, OWN | DLSS | FSR | DITTO)).unwrap_or(DEFAULT));
+    let scale = scale.map(|v| (v as f32).to_bits());
+    let _ = request.fetch_update(Relaxed, Relaxed, |previous| {
+        let backend = backend.unwrap_or_else(|| upscaler_of(previous));
+        Some(u64::from(backend) << UPSCALER_SHIFT | u64::from(scale.unwrap_or(previous as u32)))
+    });
 }
 
 /// The title's frame reset is hooked ([`resetting`] is called from it) and
@@ -218,7 +253,7 @@ pub fn status() -> String {
         return larp_core::i18n::format("status.not_there", &[why]);
     }
     let mut said = Vec::new();
-    let asked = ASKED_UPSCALER.load(Relaxed);
+    let asked = upscaler_of(ASKED_SETTINGS.load(Relaxed));
     if matches!(asked, DLSS | FSR | DITTO) && !ready(asked) {
         let why = MISSING[asked as usize - 1]
             .get()
