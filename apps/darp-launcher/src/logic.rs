@@ -53,9 +53,9 @@ impl CacheStatus {
 
     pub fn summary(&self) -> String {
         if self.pipeline_blobs == 0 && self.dstorage_mb == 0 {
-            "Empty (first launch compiles pipelines once)".to_owned()
+            "Empty · shaders compile on first launch".to_owned()
         } else {
-            format!("{} pipeline blobs  |  DStorage: {} MB", self.pipeline_blobs, self.dstorage_mb)
+            format!("{} pipeline blobs · {} MB I/O", self.pipeline_blobs, self.dstorage_mb)
         }
     }
 }
@@ -87,13 +87,13 @@ impl UpscalerStatus {
 
     pub fn summary(&self) -> String {
         if self.fsr_fg {
-            "FSR 4.0/3.1 Upscaler + Frame Gen Ready (bin\\fsr\\)".to_owned()
+            "FSR + frame generation ready".to_owned()
         } else if self.fsr_upscaler {
-            "FSR Upscaler Ready (drop framegeneration DLL in bin\\fsr\\ for 2x FG)".to_owned()
+            "FSR upscaling ready".to_owned()
         } else if self.dlss {
-            "NVIDIA DLSS Ready (bin\\dlss\\)".to_owned()
+            "DLSS ready".to_owned()
         } else {
-            "Not installed — click Install FSR 4 for 1-click AMD FSR 4.0/3.1 setup (or play now)".to_owned()
+            "Optional upscalers not installed".to_owned()
         }
     }
 }

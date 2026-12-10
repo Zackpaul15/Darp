@@ -1,5 +1,9 @@
 #![windows_subsystem = "windows"]
 
+mod combo;
+mod fonts;
+mod hardware;
+mod layout;
 mod logic;
 
 use std::ffi::OsStr;
@@ -20,8 +24,8 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CLEARTYPE_QUALITY, CreateFontW, CreatePen, CreateSolidBrush, DT_CENTER, DT_SINGLELINE, DT_VCENTER,
-    DeleteObject, DrawTextW, Ellipse, EndPaint, FW_BOLD, FW_SEMIBOLD, FillRect, GetStockObject, HBRUSH, HDC, HFONT,
-    HGDIOBJ, NULL_PEN, PAINTSTRUCT, PS_SOLID, RoundRect, SelectObject, SetBkColor, SetBkMode, SetTextColor,
+    DeleteObject, DrawTextW, EndPaint, FW_BOLD, FW_SEMIBOLD, FillRect, HBRUSH, HDC, HFONT,
+    HGDIOBJ, InvalidateRect, PAINTSTRUCT, PS_SOLID, RoundRect, SelectObject, SetBkColor, SetBkMode, SetTextColor,
     TRANSPARENT, FONT_CHARSET, FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FONT_QUALITY,
 };
 use windows::Win32::System::Com::{
@@ -34,12 +38,15 @@ use windows::Win32::UI::Shell::{
     FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BS_OWNERDRAW, CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CW_USEDEFAULT, CreateWindowExW,
-    DefWindowProcW, DispatchMessageW, GetMessageW, GetWindowTextW, IDC_ARROW, LoadCursorW, MSG, PostMessageW,
-    PostQuitMessage, RegisterClassW, SW_SHOW, SendMessageW, SetWindowTextW, ShowWindow, TranslateMessage, WM_ACTIVATE,
+    AdjustWindowRectEx, BS_OWNERDRAW, CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CW_USEDEFAULT,
+    CreateWindowExW,
+    DefWindowProcW, DispatchMessageW, GetClientRect, GetDlgCtrlID, GetDlgItem, GetMessageW, GetWindowTextW,
+    IDC_ARROW, LoadCursorW, MINMAXINFO, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SIZE_MINIMIZED,
+    SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage,
+    WINDOW_STYLE, WM_ACTIVATE,
     WM_APP, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM,
-    WM_PAINT, WM_SETFONT, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX, WS_SYSMENU, WS_TABSTOP,
-    WS_VISIBLE,
+    WM_GETMINMAXINFO, WM_PAINT, WM_SETFONT, WM_SIZE, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_MAXIMIZEBOX,
+    WS_MINIMIZEBOX, WS_SYSMENU, WS_TABSTOP, WS_THICKFRAME, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
@@ -57,21 +64,29 @@ const ID_CACHE_LBL: isize = 111;
 const ID_ZIP_BTN: isize = 112;
 const ID_UPDATE_BTN: isize = 113;
 const ID_TITLE_LBL: isize = 114;
-const ID_SUB_LBL: isize = 115;
+const ID_VERSION_LBL: isize = 115;
 const ID_GPU_LBL: isize = 116;
-const ID_CARD_LBL_BASE: isize = 120;
+const ID_CPU_LBL: isize = 117;
+const ID_CPU_VALUE: isize = 118;
+const ID_GPU_VALUE: isize = 119;
+const ID_GAME_LBL: isize = 120;
+const ID_PRESET_LBL: isize = 121;
+const ID_INPUT_LBL: isize = 122;
+const ID_RAM_LBL: isize = 123;
+const ID_RAM_VALUE: isize = 124;
 
 const WM_LAUNCH_DONE: u32 = WM_APP + 1;
 const WM_FSR_DONE: u32 = WM_APP + 2;
 const WM_UTIL_DONE: u32 = WM_APP + 3;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const WINDOW_FRAME: WINDOW_STYLE = WINDOW_STYLE(
+    WS_CAPTION.0 | WS_SYSMENU.0 | WS_THICKFRAME.0 | WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0,
+);
 
 // ── Unified Royal Purple Dark-Glass Palette (BGR COLORREF, matching F9 HUD) ─
 const BG_DARK: COLORREF = COLORREF(0x0018_090D); // #0D0918
 const CARD_BG: COLORREF = COLORREF(0x0028_0E15); // #150E28
-const CARD_HDR: COLORREF = COLORREF(0x0036_131D); // #1D1336
 const FIELD_DARK: COLORREF = COLORREF(0x0036_131D); // #1D1336
-const BORDER_PURPLE: COLORREF = COLORREF(0x00EA_3393); // #9333EA
 const BORDER_DIM: COLORREF = COLORREF(0x00D9_286D); // #6D28D9
 const PLAY_FILL: COLORREF = COLORREF(0x00ED_3A7C); // #7C3AED
 const PLAY_PRESSED: COLORREF = COLORREF(0x00EA_3393); // #9333EA
@@ -83,29 +98,17 @@ const TEXT_ACCENT: COLORREF = COLORREF(0x00FC_84C0); // #C084FC
 const TEXT_MUTED: COLORREF = COLORREF(0x00CE_9CAC); // #AC9CCE
 const STATUS_GREEN: COLORREF = COLORREF(0x0080_DE4A); // #4ADE80
 
-// Card rectangles (client coords)
-const CARD_X: i32 = 16;
-const CARD_W: i32 = 548;
-const CARD1_Y: i32 = 62;
-const CARD1_H: i32 = 104;
-const CARD2_Y: i32 = 176;
-const CARD2_H: i32 = 132;
-const CARD3_Y: i32 = 318;
-const CARD3_H: i32 = 142;
-
 struct AppState {
     root: PathBuf,
     layout: logic::Layout,
     gpu: Option<logic::GpuInfo>,
+    barlow: bool,
     game_dir: Option<PathBuf>,
     running: bool,
     installing_fsr: bool,
     fsr_ready: bool,
     last_status: String,
     hwnd_main: isize,
-    hwnd_title: isize,
-    hwnd_sub: isize,
-    hwnd_gpu_lbl: isize,
     hwnd_game: isize,
     hwnd_preset: isize,
     hwnd_input: isize,
@@ -115,12 +118,10 @@ struct AppState {
     hwnd_update_btn: isize,
     hwnd_status: isize,
     hwnd_fsr_lbl: isize,
-    hwnd_cache_lbl: isize,
     brush_bg: isize,
     brush_card: isize,
     brush_field: isize,
     font_brand: isize,
-    font_card: isize,
     font_play: isize,
     font_btn: isize,
     font_ui: isize,
@@ -220,66 +221,48 @@ fn combo_index(hwnd: HWND) -> isize {
     unsafe { SendMessageW(hwnd, CB_GETCURSEL, None, None).0 }
 }
 
-unsafe fn draw_card(hdc: HDC, x: i32, y: i32, w: i32, h: i32, title: &str, font_card: HFONT, dot: bool) {
+fn fsr_button_label(ready: bool) -> &'static str {
+    if ready { "FSR folder" } else { "Install FSR 4" }
+}
+
+fn rect(bounds: layout::Bounds) -> RECT {
+    RECT {
+        left: bounds.x,
+        top: bounds.y,
+        right: bounds.x + bounds.width,
+        bottom: bounds.y + bounds.height,
+    }
+}
+
+fn client_layout(hwnd: HWND) -> layout::Layout {
+    let mut client = RECT::default();
+    let _ = unsafe { GetClientRect(hwnd, &mut client) };
+    layout::Layout::for_client(client.right - client.left, client.bottom - client.top)
+}
+
+fn window_rect(width: i32, height: i32) -> RECT {
+    let mut bounds = rect(layout::Bounds::new(0, 0, width, height));
+    let _ = unsafe { AdjustWindowRectEx(&mut bounds, WINDOW_FRAME, false, Default::default()) };
+    bounds
+}
+
+fn native_control_height(id: isize, bounds: layout::Bounds) -> i32 {
+    if matches!(id, ID_PRESET_COMBO | ID_INPUT_COMBO) { 136 } else { bounds.height }
+}
+
+unsafe fn draw_layout(hdc: HDC, layout: &layout::Layout) {
     unsafe {
-        let hdr_h = 26;
-        // Card body + crisp Royal Purple border
-        let pen_border = CreatePen(PS_SOLID, 1, BORDER_PURPLE);
-        let br_card = CreateSolidBrush(CARD_BG);
-        let old_pen = SelectObject(hdc, HGDIOBJ(pen_border.0));
-        let old_br = SelectObject(hdc, HGDIOBJ(br_card.0));
-        let _ = RoundRect(hdc, x, y, x + w, y + h, 10, 10);
+        let footer = CreateSolidBrush(CARD_BG);
+        FillRect(hdc, &rect(layout.footer), footer);
+        let _ = DeleteObject(HGDIOBJ(footer.0));
 
-        // Header tint strip inside top of card
-        let br_hdr = CreateSolidBrush(CARD_HDR);
-        let hdr_rc = RECT {
-            left: x + 2,
-            top: y + 2,
-            right: x + w - 2,
-            bottom: y + hdr_h,
-        };
-        FillRect(hdc, &hdr_rc, br_hdr);
-
-        // Subtle divider line under header
-        let br_div = CreateSolidBrush(BORDER_DIM);
-        let div_rc = RECT {
-            left: x + 1,
-            top: y + hdr_h,
-            right: x + w - 1,
-            bottom: y + hdr_h + 1,
-        };
-        FillRect(hdc, &div_rc, br_div);
-
-        // Section title text
-        SetBkMode(hdc, TRANSPARENT);
-        SetTextColor(hdc, TEXT_ACCENT);
-        let old_font = SelectObject(hdc, HGDIOBJ(font_card.0));
-        let mut wt: Vec<u16> = title.encode_utf16().collect();
-        let mut trc = RECT {
-            left: x + 14,
-            top: y + 2,
-            right: x + w - 28,
-            bottom: y + hdr_h,
-        };
-        DrawTextW(hdc, &mut wt, &mut trc, DT_VCENTER | DT_SINGLELINE);
-
-        if dot {
-            let br_dot = CreateSolidBrush(STATUS_GREEN);
-            let _ = SelectObject(hdc, GetStockObject(NULL_PEN));
-            let _ = SelectObject(hdc, HGDIOBJ(br_dot.0));
-            let cx = x + w - 16;
-            let cy = y + hdr_h / 2 + 1;
-            let _ = Ellipse(hdc, cx - 4, cy - 4, cx + 5, cy + 5);
-            let _ = DeleteObject(HGDIOBJ(br_dot.0));
+        let divider = CreateSolidBrush(BTN_PRESSED);
+        for line in layout.separators {
+            FillRect(hdc, &rect(line), divider);
         }
-
-        let _ = SelectObject(hdc, old_font);
-        let _ = SelectObject(hdc, old_pen);
-        let _ = SelectObject(hdc, old_br);
-        let _ = DeleteObject(HGDIOBJ(pen_border.0));
-        let _ = DeleteObject(HGDIOBJ(br_card.0));
-        let _ = DeleteObject(HGDIOBJ(br_hdr.0));
-        let _ = DeleteObject(HGDIOBJ(br_div.0));
+        let top = layout::Bounds::new(0, layout.footer.y, layout.footer.width, 1);
+        FillRect(hdc, &rect(top), divider);
+        let _ = DeleteObject(HGDIOBJ(divider.0));
     }
 }
 
@@ -293,8 +276,8 @@ unsafe fn draw_button(dis: &DRAWITEMSTRUCT, font_play: HFONT, font_btn: HFONT) {
         let is_disabled = (dis.itemState.0 & ODS_DISABLED.0) != 0;
         let is_focused = (dis.itemState.0 & ODS_FOCUS.0) != 0;
 
-        // Clear corners to card background so rounded edges look clean
-        let bg_color = if is_play || id != ID_BROWSE_BTN { CARD_BG } else { CARD_BG };
+        let is_browse = id == ID_BROWSE_BTN;
+        let bg_color = if is_play { CARD_BG } else { BG_DARK };
         let br_clear = CreateSolidBrush(bg_color);
         FillRect(hdc, &rc, br_clear);
         let _ = DeleteObject(HGDIOBJ(br_clear.0));
@@ -308,13 +291,15 @@ unsafe fn draw_button(dis: &DRAWITEMSTRUCT, font_play: HFONT, font_btn: HFONT) {
                 (PLAY_FILL, TEXT_ACCENT, TEXT_WHITE)
             }
         } else if is_disabled {
-            (CARD_BG, BORDER_DIM, TEXT_MUTED)
+            (bg_color, BTN_PRESSED, TEXT_MUTED)
         } else if is_pressed {
             (BTN_PRESSED, TEXT_ACCENT, TEXT_WHITE)
         } else if is_focused {
             (BTN_FILL, TEXT_ACCENT, TEXT_WHITE)
+        } else if is_browse {
+            (BTN_FILL, BTN_PRESSED, TEXT_WHITE)
         } else {
-            (BTN_FILL, BORDER_PURPLE, TEXT_WHITE)
+            (BG_DARK, BTN_PRESSED, TEXT_MUTED)
         };
 
         let pen = CreatePen(PS_SOLID, if is_play { 2 } else { 1 }, border_col);
@@ -474,7 +459,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     match msg {
         WM_CREATE => {
             unsafe {
-                // Windows 11 Royal Purple dark titlebar + neon purple border
+                // Native title bar in the launcher palette.
                 let dark: i32 = 1;
                 let _ = DwmSetWindowAttribute(
                     hwnd,
@@ -491,7 +476,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let _ = DwmSetWindowAttribute(
                     hwnd,
                     DWMWA_BORDER_COLOR,
-                    &BORDER_PURPLE.0 as *const _ as *const _,
+                    &BORDER_DIM.0 as *const _ as *const _,
                     std::mem::size_of::<u32>() as u32,
                 );
                 let _ = DwmSetWindowAttribute(
@@ -501,7 +486,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     std::mem::size_of::<u32>() as u32,
                 );
 
-                // Modern condensed gaming typography (Bahnschrift + Segoe UI Semibold)
                 let make_font = |height: i32, weight: i32, face: PCWSTR| -> HFONT {
                     CreateFontW(
                         height,
@@ -520,23 +504,40 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         face,
                     )
                 };
-                let font_brand = make_font(-28, FW_BOLD.0 as i32, w!("Bahnschrift"));
-                let font_card = make_font(-13, FW_SEMIBOLD.0 as i32, w!("Bahnschrift"));
-                let font_play = make_font(-19, FW_BOLD.0 as i32, w!("Bahnschrift"));
-                let font_btn = make_font(-14, FW_SEMIBOLD.0 as i32, w!("Bahnschrift"));
-                let font_ui = make_font(-13, FW_SEMIBOLD.0 as i32, w!("Segoe UI Semibold"));
+                let barlow = STATE.get().unwrap().lock().unwrap().barlow;
+                let (display_face, button_face, text_face, button_weight) = if barlow {
+                    (
+                        w!("Barlow Condensed"),
+                        w!("Barlow Semi Condensed SemiBold"),
+                        w!("Barlow Semi Condensed Medium"),
+                        400,
+                    )
+                } else {
+                    (
+                        w!("Bahnschrift Condensed"),
+                        w!("Bahnschrift SemiCondensed"),
+                        w!("Segoe UI"),
+                        FW_SEMIBOLD.0 as i32,
+                    )
+                };
+                let font_brand = make_font(-53, FW_BOLD.0 as i32, display_face);
+                let font_play = make_font(-36, FW_BOLD.0 as i32, display_face);
+                let font_btn = make_font(-20, button_weight, button_face);
+                let font_ui = make_font(-20, 400, text_face);
 
                 let inst = GetModuleHandleW(None).unwrap_or_default();
                 let hinst = HINSTANCE(inst.0);
 
-                let make = |cls: PCWSTR, text: &str, style: u32, x: i32, y: i32, w: i32, h: i32, id: isize| -> HWND {
+                let current_layout = client_layout(hwnd);
+                let make = |cls: PCWSTR, text: &str, style: u32, id: isize| -> HWND {
                     let wt = to_wide(text);
+                    let bounds = current_layout.control(id);
                     let child = CreateWindowExW(
                         Default::default(),
                         cls,
                         PCWSTR(wt.as_ptr()),
                         windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(style),
-                        x, y, w, h,
+                        bounds.x, bounds.y, bounds.width, native_control_height(id, bounds),
                         Some(hwnd),
                         Some(windows::Win32::UI::WindowsAndMessaging::HMENU(id as _)),
                         Some(hinst),
@@ -547,178 +548,89 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     child
                 };
 
-                // Top header outside cards
-                let hwnd_title = make(
-                    w!("STATIC"),
-                    &format!("DARP  //  {}", logic::DARP_VERSION),
-                    (WS_CHILD | WS_VISIBLE).0,
-                    18, 10, 420, 28, ID_TITLE_LBL,
-                );
-                set_font(hwnd_title, font_brand);
-                let hwnd_sub = make(
-                    w!("STATIC"),
-                    "AMD-FOCUSED D3D12 COMPATIBILITY LAYER  •  ASYNC COMPUTE FSR FG + PRESENT QUEUE",
-                    (WS_CHILD | WS_VISIBLE).0,
-                    18, 40, 544, 18, ID_SUB_LBL,
-                );
-                set_font(hwnd_sub, font_card);
+                let label = (WS_CHILD | WS_VISIBLE).0 | 0x0080; // SS_NOPREFIX
+                let button = (WS_CHILD | WS_VISIBLE | WS_TABSTOP).0 | BS_OWNERDRAW as u32;
+                let combo = (WS_CHILD | WS_VISIBLE | WS_TABSTOP).0 | CBS_DROPDOWNLIST as u32;
 
-                let (gpu_line, fsr_line, fsr_ready, cache_line, game_text, auto_preset) = {
+                let hwnd_title = make(w!("STATIC"), "DARP", label, ID_TITLE_LBL);
+                set_font(hwnd_title, font_brand);
+                make(w!("STATIC"), logic::DARP_VERSION, label, ID_VERSION_LBL);
+
+                let (gpu_line, fsr_line, fsr_ready, cache_line, game_text, game_ready, auto_preset) = {
                     let s = STATE.get().unwrap().lock().unwrap();
                     let gpu_line = match &s.gpu {
-                        Some(g) => format!(
-                            "GPU:  {}  ({:.1} GiB VRAM)   |   Auto: {}",
-                            g.name,
-                            g.vram_mib as f64 / 1024.0,
-                            logic::recommended_preset(g.vram_mib)
-                        ),
-                        None => "GPU:  Not detected   |   Auto: series-s".to_owned(),
+                        Some(g) => hardware::gpu_label(&g.name, g.vram_mib),
+                        None => "Unavailable".to_owned(),
                     };
                     let up = logic::UpscalerStatus::detect(&s.layout.bin_dir);
-                    let fsr_line = format!("Upscaler:  {}", up.summary());
+                    let fsr_line = up.summary();
                     let cache_line = format!("Cache:  {}", logic::CacheStatus::detect(&s.layout.cache_dir).summary());
                     let game_text = s
                         .game_dir
                         .as_ref()
                         .map(|p| p.to_string_lossy().into_owned())
                         .unwrap_or_default();
+                    let game_ready = s.game_dir.as_deref().is_some_and(|dir| logic::game_exe_path(dir).is_file());
                     let auto_preset = s
                         .gpu
                         .as_ref()
                         .map_or("series-s", |g| logic::recommended_preset(g.vram_mib))
                         .to_owned();
-                    (gpu_line, fsr_line, up.fsr_fg, cache_line, game_text, auto_preset)
+                    (gpu_line, fsr_line, up.fsr_fg, cache_line, game_text, game_ready, auto_preset)
                 };
 
-                // ── Card 01 // DARP SYSTEM ──────────────────────────────────
-                let hwnd_gpu_lbl = make(
-                    w!("STATIC"),
-                    &gpu_line,
-                    (WS_CHILD | WS_VISIBLE).0,
-                    CARD_X + 14, CARD1_Y + 34, CARD_W - 28, 20, ID_GPU_LBL,
-                );
-                let hwnd_fsr_lbl = make(
-                    w!("STATIC"),
-                    &fsr_line,
-                    (WS_CHILD | WS_VISIBLE).0,
-                    CARD_X + 14, CARD1_Y + 56, CARD_W - 28, 20, ID_FSR_LBL,
-                );
-                let hwnd_cache_lbl = make(
-                    w!("STATIC"),
-                    &cache_line,
-                    (WS_CHILD | WS_VISIBLE).0,
-                    CARD_X + 14, CARD1_Y + 78, CARD_W - 28, 20, ID_CACHE_LBL,
-                );
+                let cpu_line = hardware::processor_name().unwrap_or_else(|| "Unavailable".to_owned());
+                let ram_line = hardware::memory_label();
+                for (caption, value, label_id, value_id) in [
+                    ("CPU", &cpu_line, ID_CPU_LBL, ID_CPU_VALUE),
+                    ("GPU", &gpu_line, ID_GPU_LBL, ID_GPU_VALUE),
+                    ("RAM", &ram_line, ID_RAM_LBL, ID_RAM_VALUE),
+                ] {
+                    make(w!("STATIC"), caption, label, label_id);
+                    set_font(make(w!("STATIC"), value, label, value_id), font_btn);
+                }
 
-                // ── Card 02 // LAUNCH CONFIG ────────────────────────────────
-                let _gd_lbl = make(
-                    w!("STATIC"),
-                    "Game Folder (contains game_scarlett_master.exe):",
-                    (WS_CHILD | WS_VISIBLE).0,
-                    CARD_X + 14, CARD2_Y + 33, 420, 18, ID_CARD_LBL_BASE,
-                );
+                make(w!("STATIC"), "Game folder", label, ID_GAME_LBL);
                 let hwnd_game = make(
                     w!("EDIT"),
                     &game_text,
-                    (WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP).0 | 0x0800, // ES_READONLY
-                    CARD_X + 14, CARD2_Y + 53, 424, 26, ID_GAME_EDIT,
+                    (WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP).0 | 0x0880, // ES_READONLY | ES_AUTOHSCROLL
+                    ID_GAME_EDIT,
                 );
-                let _browse = make(
-                    w!("BUTTON"),
-                    "BROWSE...",
-                    (WS_CHILD | WS_VISIBLE | WS_TABSTOP).0 | BS_OWNERDRAW as u32,
-                    CARD_X + 446, CARD2_Y + 52, 88, 28, ID_BROWSE_BTN,
-                );
+                make(w!("BUTTON"), "Browse…", button, ID_BROWSE_BTN);
 
-                let _p_lbl = make(
-                    w!("STATIC"),
-                    "Console Preset:",
-                    (WS_CHILD | WS_VISIBLE).0,
-                    CARD_X + 14, CARD2_Y + 86, 150, 18, ID_CARD_LBL_BASE + 1,
-                );
-                let hwnd_preset = make(
-                    w!("COMBOBOX"),
-                    "",
-                    (WS_CHILD | WS_VISIBLE | WS_TABSTOP).0 | CBS_DROPDOWNLIST as u32,
-                    CARD_X + 14, CARD2_Y + 104, 252, 120, ID_PRESET_COMBO,
-                );
+                make(w!("STATIC"), "Console preset", label, ID_PRESET_LBL);
+                let hwnd_preset = make(w!("COMBOBOX"), "", combo, ID_PRESET_COMBO);
+                combo::apply(hwnd_preset);
                 add_combo_item(hwnd_preset, &format!("Auto ({auto_preset})"));
                 add_combo_item(hwnd_preset, "Series X (16 GB+ VRAM)");
                 add_combo_item(hwnd_preset, "Series S (8-12 GB VRAM)");
                 SendMessageW(hwnd_preset, CB_SETCURSEL, Some(WPARAM(0)), None);
 
-                let _i_lbl = make(
-                    w!("STATIC"),
-                    "Controls:",
-                    (WS_CHILD | WS_VISIBLE).0,
-                    CARD_X + 282, CARD2_Y + 86, 150, 18, ID_CARD_LBL_BASE + 2,
-                );
-                let hwnd_input = make(
-                    w!("COMBOBOX"),
-                    "",
-                    (WS_CHILD | WS_VISIBLE | WS_TABSTOP).0 | CBS_DROPDOWNLIST as u32,
-                    CARD_X + 282, CARD2_Y + 104, 252, 120, ID_INPUT_COMBO,
-                );
+                make(w!("STATIC"), "Controls", label, ID_INPUT_LBL);
+                let hwnd_input = make(w!("COMBOBOX"), "", combo, ID_INPUT_COMBO);
+                combo::apply(hwnd_input);
                 add_combo_item(hwnd_input, "Auto (KBM + Gamepad)");
                 add_combo_item(hwnd_input, "Keyboard & Mouse");
                 add_combo_item(hwnd_input, "Gamepad Only");
                 SendMessageW(hwnd_input, CB_SETCURSEL, Some(WPARAM(0)), None);
 
-                // ── Card 03 // ACTIONS & TOOLS ──────────────────────────────
-                let hwnd_play = make(
-                    w!("BUTTON"),
-                    "PLAY DARP",
-                    (WS_CHILD | WS_VISIBLE | WS_TABSTOP).0 | BS_OWNERDRAW as u32,
-                    CARD_X + 14, CARD3_Y + 35, CARD_W - 28, 38, ID_PLAY_BTN,
-                );
+                let hwnd_play = make(w!("BUTTON"), "PLAY", button, ID_PLAY_BTN);
+                make(w!("BUTTON"), "Back up saves", button, ID_BACKUP_BTN);
+                make(w!("BUTTON"), "Open logs", button, ID_LOGS_BTN);
+                let hwnd_zip_btn = make(w!("BUTTON"), "Zip logs", button, ID_ZIP_BTN);
+                let hwnd_fsr_btn = make(w!("BUTTON"), fsr_button_label(fsr_ready), button, ID_FSR_BTN);
+                let hwnd_update_btn = make(w!("BUTTON"), "Check updates", button, ID_UPDATE_BTN);
 
-                let _bak = make(
-                    w!("BUTTON"),
-                    "BACKUP SAVES",
-                    (WS_CHILD | WS_VISIBLE | WS_TABSTOP).0 | BS_OWNERDRAW as u32,
-                    CARD_X + 14, CARD3_Y + 81, 168, 26, ID_BACKUP_BTN,
-                );
-                let _logs = make(
-                    w!("BUTTON"),
-                    "OPEN LOGS",
-                    (WS_CHILD | WS_VISIBLE | WS_TABSTOP).0 | BS_OWNERDRAW as u32,
-                    CARD_X + 190, CARD3_Y + 81, 168, 26, ID_LOGS_BTN,
-                );
-                let fsr_btn_text = if fsr_ready { "OPEN FSR FOLDER" } else { "INSTALL FSR 4" };
-                let hwnd_fsr_btn = make(
-                    w!("BUTTON"),
-                    fsr_btn_text,
-                    (WS_CHILD | WS_VISIBLE | WS_TABSTOP).0 | BS_OWNERDRAW as u32,
-                    CARD_X + 366, CARD3_Y + 81, 168, 26, ID_FSR_BTN,
-                );
-
-                let hwnd_zip_btn = make(
-                    w!("BUTTON"),
-                    "ZIP LOGS (BUG REPORT)",
-                    (WS_CHILD | WS_VISIBLE | WS_TABSTOP).0 | BS_OWNERDRAW as u32,
-                    CARD_X + 14, CARD3_Y + 111, 256, 24, ID_ZIP_BTN,
-                );
-                let hwnd_update_btn = make(
-                    w!("BUTTON"),
-                    &format!("CHECK UPDATES ({})", logic::DARP_VERSION),
-                    (WS_CHILD | WS_VISIBLE | WS_TABSTOP).0 | BS_OWNERDRAW as u32,
-                    CARD_X + 278, CARD3_Y + 111, 256, 24, ID_UPDATE_BTN,
-                );
-
-                // Bottom status strip
-                let hwnd_status = make(
-                    w!("STATIC"),
-                    "Ready. Saves are backed up automatically on clean exit.",
-                    (WS_CHILD | WS_VISIBLE).0,
-                    18, 468, 544, 20, ID_STATUS_LBL,
-                );
+                let status = if game_ready { "Ready to play" } else { "Choose the folder that contains the game executable." };
+                let hwnd_status = make(w!("STATIC"), status, label, ID_STATUS_LBL);
+                set_font(hwnd_status, font_btn);
+                let hwnd_fsr_lbl = make(w!("STATIC"), &fsr_line, label, ID_FSR_LBL);
+                make(w!("STATIC"), &cache_line, label, ID_CACHE_LBL);
 
                 let mut s = STATE.get().unwrap().lock().unwrap();
                 s.fsr_ready = fsr_ready;
                 s.hwnd_main = hwnd.0 as isize;
-                s.hwnd_title = hwnd_title.0 as isize;
-                s.hwnd_sub = hwnd_sub.0 as isize;
-                s.hwnd_gpu_lbl = hwnd_gpu_lbl.0 as isize;
                 s.hwnd_game = hwnd_game.0 as isize;
                 s.hwnd_preset = hwnd_preset.0 as isize;
                 s.hwnd_input = hwnd_input.0 as isize;
@@ -728,27 +640,45 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 s.hwnd_update_btn = hwnd_update_btn.0 as isize;
                 s.hwnd_status = hwnd_status.0 as isize;
                 s.hwnd_fsr_lbl = hwnd_fsr_lbl.0 as isize;
-                s.hwnd_cache_lbl = hwnd_cache_lbl.0 as isize;
                 s.font_brand = font_brand.0 as isize;
-                s.font_card = font_card.0 as isize;
                 s.font_play = font_play.0 as isize;
                 s.font_btn = font_btn.0 as isize;
                 s.font_ui = font_ui.0 as isize;
             }
             LRESULT(0)
         }
+        WM_GETMINMAXINFO => {
+            let bounds = window_rect(layout::MIN_WIDTH, layout::MIN_HEIGHT);
+            let info = unsafe { &mut *(lparam.0 as *mut MINMAXINFO) };
+            info.ptMinTrackSize.x = bounds.right - bounds.left;
+            info.ptMinTrackSize.y = bounds.bottom - bounds.top;
+            LRESULT(0)
+        }
+        WM_SIZE if wparam.0 as u32 != SIZE_MINIMIZED => {
+            let layout = client_layout(hwnd);
+            unsafe {
+                for &(id, bounds) in layout.controls() {
+                    if let Ok(child) = GetDlgItem(Some(hwnd), id as i32) {
+                        let _ = SetWindowPos(
+                            child,
+                            None,
+                            bounds.x,
+                            bounds.y,
+                            bounds.width,
+                            native_control_height(id, bounds),
+                            SWP_NOACTIVATE | SWP_NOZORDER,
+                        );
+                    }
+                }
+                let _ = InvalidateRect(Some(hwnd), None, true);
+            }
+            LRESULT(0)
+        }
         WM_PAINT => {
-            let font_card = STATE
-                .get()
-                .and_then(|c| c.lock().ok())
-                .map_or(0, |s| s.font_card);
             unsafe {
                 let mut ps = PAINTSTRUCT::default();
                 let hdc = BeginPaint(hwnd, &mut ps);
-                let fc = HFONT(font_card as _);
-                draw_card(hdc, CARD_X, CARD1_Y, CARD_W, CARD1_H, "01 // DARP SYSTEM", fc, true);
-                draw_card(hdc, CARD_X, CARD2_Y, CARD_W, CARD2_H, "02 // LAUNCH CONFIG", fc, false);
-                draw_card(hdc, CARD_X, CARD3_Y, CARD_W, CARD3_H, "03 // ACTIONS & TOOLS", fc, false);
+                draw_layout(hdc, &client_layout(hwnd));
                 let _ = EndPaint(hwnd, &ps);
             }
             LRESULT(0)
@@ -766,24 +696,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_CTLCOLORSTATIC => {
             let hdc = HDC(wparam.0 as _);
+            let ctrl = unsafe { GetDlgCtrlID(HWND(lparam.0 as _)) } as isize;
             let s = STATE.get().unwrap().lock().unwrap();
-            let ctrl = lparam.0;
-            let on_main_bg = ctrl == s.hwnd_title || ctrl == s.hwnd_sub || ctrl == s.hwnd_status;
-            let text_col = if ctrl == s.hwnd_title {
-                TEXT_WHITE
-            } else if ctrl == s.hwnd_sub {
-                TEXT_ACCENT
-            } else if ctrl == s.hwnd_fsr_lbl && s.fsr_ready {
-                STATUS_GREEN
-            } else if ctrl == s.hwnd_gpu_lbl {
-                TEXT_WHITE
-            } else {
-                TEXT_MUTED
+            let text_col = match ctrl {
+                ID_TITLE_LBL | ID_CPU_VALUE | ID_GPU_VALUE | ID_RAM_VALUE | ID_STATUS_LBL | ID_GAME_EDIT => TEXT_WHITE,
+                ID_FSR_LBL if s.fsr_ready => STATUS_GREEN,
+                _ => TEXT_MUTED,
             };
-            let (bg_col, brush) = if on_main_bg {
-                (BG_DARK, s.brush_bg)
-            } else {
-                (CARD_BG, s.brush_card)
+            let (bg_col, brush) = match ctrl {
+                ID_GAME_EDIT => (FIELD_DARK, s.brush_field),
+                ID_STATUS_LBL | ID_FSR_LBL | ID_CACHE_LBL => (CARD_BG, s.brush_card),
+                _ => (BG_DARK, s.brush_bg),
             };
             unsafe {
                 SetBkMode(hdc, TRANSPARENT);
@@ -1015,12 +938,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     {
                         s.fsr_ready = status.fsr_fg;
                     }
-                    let summary = format!("Upscaler:  {}", status.summary());
-                    set_text(hwnd_fsr_lbl, &summary);
+                    set_text(hwnd_fsr_lbl, &status.summary());
                     if hwnd_fsr_btn != 0 {
                         set_text(
                             HWND(hwnd_fsr_btn as _),
-                            if status.fsr_fg { "OPEN FSR FOLDER" } else { "INSTALL FSR 4" },
+                            fsr_button_label(status.fsr_fg),
                         );
                     }
                 }
@@ -1045,8 +967,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             unsafe {
                 let _ = EnableWindow(hwnd_fsr_btn, true);
             }
-            set_text(hwnd_fsr_btn, if status.fsr_fg { "OPEN FSR FOLDER" } else { "INSTALL FSR 4" });
-            set_text(hwnd_fsr_lbl, &format!("Upscaler:  {}", status.summary()));
+            set_text(hwnd_fsr_btn, fsr_button_label(status.fsr_fg));
+            set_text(hwnd_fsr_lbl, &status.summary());
             set_text(hwnd_status, &text);
             LRESULT(0)
         }
@@ -1088,6 +1010,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 
 fn main() {
     let root = darp_root();
+    let local_fonts = fonts::LocalFonts::load(&root);
     let layout = logic::Layout::detect(&root);
     let gpu = probe_gpu();
     let game_dir = logic::read_game_dir(&root).or_else(|| layout.default_game_dir.clone());
@@ -1099,15 +1022,13 @@ fn main() {
         root,
         layout,
         gpu,
+        barlow: local_fonts.has_barlow(),
         game_dir,
         running: false,
         installing_fsr: false,
         fsr_ready: false,
         last_status: String::new(),
         hwnd_main: 0,
-        hwnd_title: 0,
-        hwnd_sub: 0,
-        hwnd_gpu_lbl: 0,
         hwnd_game: 0,
         hwnd_preset: 0,
         hwnd_input: 0,
@@ -1117,12 +1038,10 @@ fn main() {
         hwnd_update_btn: 0,
         hwnd_status: 0,
         hwnd_fsr_lbl: 0,
-        hwnd_cache_lbl: 0,
         brush_bg: brush_bg.0 as isize,
         brush_card: brush_card.0 as isize,
         brush_field: brush_field.0 as isize,
         font_brand: 0,
-        font_card: 0,
         font_play: 0,
         font_btn: 0,
         font_ui: 0,
@@ -1142,15 +1061,16 @@ fn main() {
         };
         RegisterClassW(&wc);
 
+        let window_rect = window_rect(layout::CLIENT_WIDTH, layout::CLIENT_HEIGHT);
         let hwnd = CreateWindowExW(
             Default::default(),
             cls,
             w!("Darp Launcher"),
-            WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_VISIBLE,
+            WINDOW_FRAME | WS_VISIBLE,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            596,
-            536,
+            window_rect.right - window_rect.left,
+            window_rect.bottom - window_rect.top,
             None,
             None,
             Some(hinst),
