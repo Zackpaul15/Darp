@@ -160,8 +160,8 @@ fn mark(now: u64) {
         mark = n,
         frame,
         camera = %camera,
-        upscaler = %crate::dlss::status(),
-        generation = %crate::dlssfg::status(),
+        upscaler = %named(crate::dlss::status(), "off (the title's own)"),
+        generation = %named(crate::dlssfg::status(), "off"),
         picture = %picture.as_ref().map_or_else(|| "none".to_owned(), |p| p.display().to_string()),
         "MARK: the player marked this moment (F11)"
     );
@@ -201,9 +201,22 @@ pub(crate) fn save(n: u64, buffer: &ID3D12Resource, footprint: &D3D12_PLACED_SUB
     }
 }
 
+/// A status as the mark line gives it: the layer's own says nothing when
+/// its upscaler or frame generation is off, and a mark must name that.
+fn named(status: String, off: &str) -> String {
+    if status.trim().is_empty() { off.to_owned() } else { status }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_status_that_says_nothing_is_named_as_off() {
+        assert_eq!(named(String::new(), "off"), "off");
+        assert_eq!(named("  ".to_owned(), "off"), "off");
+        assert_eq!(named("FSR 4.1.2 answers.".to_owned(), "off"), "FSR 4.1.2 answers.");
+    }
 
     #[test]
     fn a_camera_matrix_gives_its_position_and_its_forward_axis() {
