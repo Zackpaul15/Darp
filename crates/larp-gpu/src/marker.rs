@@ -9,9 +9,10 @@
 //! layer's own panels are drawn over it. A small panel at the top says the
 //! mark was taken.
 //!
-//! The pictures go to `LARP_MARKS=<folder>`; without it to `logs\marks`
-//! two folders above the executable (beside the play logs of a build under
-//! `runtime\builds\<name>`). They hold the title's picture: never in Git.
+//! The pictures go to `logs\marks` two folders above the executable
+//! (beside the play logs of a build under `runtime\builds\<name>`); the
+//! mark's line names its file. No switch moves them (the fork adds no
+//! environment switches). They hold the title's picture: never in Git.
 //!
 //! The camera is the last one read where the title's upscaler dispatch was
 //! answered ([`camera_seen`], from `crate::dlssfg`): a thread of the
@@ -89,18 +90,14 @@ fn camera_text(seen: Option<([[f32; 4]; 4], u64)>, now: u64) -> String {
     }
 }
 
-/// The folder the pictures go to: `asked` (`LARP_MARKS`) if set, else
-/// `logs\marks` two folders above `exe`.
-fn folder_of(asked: Option<std::ffi::OsString>, exe: Option<&Path>) -> Option<PathBuf> {
-    if let Some(asked) = asked.filter(|a| !a.is_empty()) {
-        return Some(PathBuf::from(asked));
-    }
+/// The folder the pictures go to: `logs\marks` two folders above `exe`.
+fn folder_of(exe: Option<&Path>) -> Option<PathBuf> {
     Some(exe?.parent()?.parent()?.parent()?.join("logs").join("marks"))
 }
 
 fn folder() -> Option<&'static PathBuf> {
     static FOLDER: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
-    FOLDER.get_or_init(|| folder_of(std::env::var_os("LARP_MARKS"), std::env::current_exe().ok().as_deref())).as_ref()
+    FOLDER.get_or_init(|| folder_of(std::env::current_exe().ok().as_deref())).as_ref()
 }
 
 /// A picture's file name: the time in seconds since 1970 and the mark's
@@ -226,14 +223,11 @@ mod tests {
     }
 
     #[test]
-    fn the_folder_is_the_one_asked_for_or_logs_marks_two_above_the_executable() {
+    fn the_folder_is_logs_marks_two_above_the_executable() {
         let exe = Path::new(r"F:\port\runtime\builds\v1\larp.exe");
-        assert_eq!(folder_of(Some("D:\\marks".into()), Some(exe)), Some(PathBuf::from("D:\\marks")));
-        assert_eq!(folder_of(None, Some(exe)), Some(PathBuf::from(r"F:\port\runtime\logs\marks")));
-        // An empty value is no value.
-        assert_eq!(folder_of(Some("".into()), Some(exe)), Some(PathBuf::from(r"F:\port\runtime\logs\marks")));
-        assert_eq!(folder_of(None, None), None);
-        assert_eq!(folder_of(None, Some(Path::new("larp.exe"))), None);
+        assert_eq!(folder_of(Some(exe)), Some(PathBuf::from(r"F:\port\runtime\logs\marks")));
+        assert_eq!(folder_of(None), None);
+        assert_eq!(folder_of(Some(Path::new("larp.exe"))), None);
     }
 
     #[test]
