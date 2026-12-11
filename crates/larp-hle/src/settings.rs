@@ -982,11 +982,6 @@ pub unsafe fn applying(block: *mut u8) {
             continue;
         };
         let effective = o.written();
-        if o.def.key == "frame_rate" {
-            // The cap the block takes: the frame clock follows it (120 and
-            // 240 need a faster clock than the 60 Hz the title asks for).
-            larp_gpu::frame::setting_rate(effective.unwrap_or(was) as u32);
-        }
         match effective {
             None => o.title = Some(was),
             Some(v) => {
@@ -1009,6 +1004,13 @@ pub unsafe fn applying(block: *mut u8) {
                     );
                 }
             }
+        }
+    }
+    // The cap now in the block, ours or the title's: the frame clock's.
+    for o in s.opts.iter().filter(|o| o.def.key == "frame_rate") {
+        // SAFETY: the caller's block.
+        if let Some(cap) = unsafe { get(block, o.def.target) } {
+            larp_gpu::frame::set_cap(cap as u32);
         }
     }
     if first {
