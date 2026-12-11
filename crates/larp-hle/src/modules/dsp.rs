@@ -21,8 +21,8 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::c_void;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering, fence};
+use std::sync::{Mutex, OnceLock};
 
 mod convolution;
 mod convolve;
@@ -56,6 +56,36 @@ const MAX_IR_TAPS: usize = (MAX_IR_SECONDS * DSP_RATE_HZ) as usize;
 /// First N stream activations logged at info level; subsequent ones at debug.
 static ACTIVATIONS: AtomicU32 = AtomicU32::new(0);
 const LOGGED_ACTIVATIONS: u32 = 48;
+
+/// Whether the CPU convolution reverb is enabled. Read once so the audio
+/// command path does not query the process environment for every block.
+fn reverb_enabled_value(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        )
+    })
+}
+
+fn reverb_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let enabled = reverb_enabled_value(std::env::var("LARP_DSP_REVERB").ok().as_deref());
+        if !enabled {
+            tracing::info!("audio DSP: CPU convolution reverb disabled; passing dry input through");
+        }
+        enabled
+    })
+}
+
+/// Dry bypass for a convolution stream, preserving the DSP command's gain ramp.
+fn dry_passthrough(input: &[f32], output: &mut [f32], gains: [f32; 2]) {
+    let gain_step = (gains[1] - gains[0]) / (BLOCK_SIZE as f32);
+    for i in 0..BLOCK_SIZE {
+        output[i] = input[i] * (gains[0] + gain_step * i as f32);
+    }
+}
 
 pub struct Dsp {
     max_streams: u32,
@@ -369,13 +399,18 @@ pub extern "system" fn XDspSubmitCommand(
             end: command.gains[1],
         };
         match (&mut stream.work, has_input) {
-            (Work::Mono1024(conv), true) => {
+            (Work::Mono1024(conv), true) if reverb_enabled() => {
                 conv.process(&stream.in_scratch, &mut stream.out_scratch, command.gains);
             }
-            (Work::Convolve(conv), true) => {
+            (Work::Convolve(conv), true) if reverb_enabled() => {
                 conv.process(&stream.in_scratch, &mut stream.out_scratch, ramp);
             }
-            (Work::Dry, true) => {
+            // The reverb bypass (upstream #2023): the mono 1024-frame stream passes dry as
+            // upstream's does; every other stream takes the dry path below.
+            (Work::Mono1024(_), true) => {
+                dry_passthrough(&stream.in_scratch, &mut stream.out_scratch, command.gains);
+            }
+            (Work::Dry | Work::Convolve(_), true) => {
                 for ch in 0..channels {
                     let base = ch * frames;
                     let inp = &stream.in_scratch[base..base + frames];
@@ -452,6 +487,25 @@ pub(super) fn test_desc(kind: u32, frames: u32, channels: u32, ir: &[f32]) -> St
 mod tests {
     use super::fft::{FFT_SIZE, IFFT_SCALE};
     use super::*;
+
+    #[test]
+    fn reverb_switch_defaults_on_and_accepts_off_values() {
+        assert!(reverb_enabled_value(None));
+        assert!(reverb_enabled_value(Some("1")));
+        assert!(reverb_enabled_value(Some("true")));
+        assert!(!reverb_enabled_value(Some("0")));
+        assert!(!reverb_enabled_value(Some("off")));
+        assert!(!reverb_enabled_value(Some(" false ")));
+    }
+
+    #[test]
+    fn dry_bypass_preserves_input_and_gain_ramp() {
+        let input = vec![1.0f32; BLOCK_SIZE];
+        let mut output = vec![0.0f32; BLOCK_SIZE];
+        dry_passthrough(&input, &mut output, [0.25, 0.75]);
+        assert!((output[0] - 0.25).abs() < 1e-6);
+        assert!((output[BLOCK_SIZE - 1] - (0.25 + 0.5 * 1023.0 / 1024.0)).abs() < 1e-6);
+    }
 
     #[test]
     fn unsupported_modes_output_silence_and_publish_completion() {

@@ -2,9 +2,7 @@
 
 Ready-to-use, pure-ASCII `.bat` launchers for the root of a **Darp** (`Darp\`) runtime folder (next to `Darp.exe`, `bin\`, `controls.ini`, `cache\`, and `data\`).
 
-> **Recommended:** Most users should simply double-click **`Darp.exe`** (the native GUI launcher) or **`Darp-Play.bat`** (auto VRAM preset + rotating save backups). Use the templates below only if you want a dedicated per-profile `.bat` shortcut.
-
-Each launcher pairs the right input mode (`LARP_CONTROLS`) with matching on-screen button prompts (`LARP_PROMPTS`) and writes timestamped logs under `logs\`. Internal `LARP_*` environment variable names remain unchanged for upstream compatibility.
+Each launcher pairs the right input mode (`LARP_CONTROLS`) with matching on-screen button prompts (`LARP_PROMPTS`) and writes timestamped logs under `logs\`. When the game ends with a code other than `0`, the play launchers run `bin\larp.exe zip-logs` and print the path of the zip to attach to a report. The console window of each play launcher is titled `LarpCity - Series S/X (...)`; folder, file and `LARP_*` variable names are unchanged.
 
 ## Quick Usage
 
