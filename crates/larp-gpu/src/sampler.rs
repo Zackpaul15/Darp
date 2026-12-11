@@ -97,12 +97,35 @@ fn level_bias(first: f32, second: f32) -> f32 {
     sum.clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX)
 }
 
+/// Says in the log what the title puts in its two bias words: the first
+/// description of the run, then each new value of the secondary bias (eight
+/// at most). Whether the title sends its upscaler's bias there, and what it
+/// is, is then read in the log and not taken on trust.
+fn note_bias(first: f32, second: f32) {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static FIRST: AtomicBool = AtomicBool::new(false);
+    static SEEN: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+    if !FIRST.swap(true, Ordering::Relaxed) {
+        tracing::info!(first, second, host = level_bias(first, second), "sampler: the first console sampler's LOD biases");
+    }
+    if second.to_bits() << 1 == 0 {
+        return;
+    }
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.len() < 8 && !seen.contains(&second.to_bits()) {
+        seen.push(second.to_bits());
+        tracing::info!(first, second, host = level_bias(first, second), "sampler: a secondary LOD bias from the title");
+    }
+}
+
 /// The console's sampler description (27 words): flags, magnification,
 /// minification, mip and depth filters, filter mode, three address modes,
 /// minimum and maximum LOD, LOD bias, secondary bias, anisotropy, its bias
 /// and threshold, comparison, border color, then tuning words.
 pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
     let f = |i: usize| f32::from_bits(words[i]);
+    note_bias(f(11), f(12));
     Fields {
         mag: words[1],
         min: words[2],
