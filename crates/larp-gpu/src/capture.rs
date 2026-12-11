@@ -256,25 +256,28 @@ pub(crate) fn wanted(n: u64) -> bool {
     folder().is_some() && (n.is_power_of_two() || listed(n) || before_world || in_world)
 }
 
-/// Saves 8-bit RGBA or BGRA rows (`pitch` bytes apart) as frame `n`.
-pub(crate) fn save(n: u64, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
-    save_as(&format!("frame-{n}"), width, height, pitch, bgra, rows);
-}
-
 /// Saves 8-bit RGBA or BGRA rows as `<name>.png`, at half size. The rows
 /// are taken here; the picture is compressed and written by a thread of
 /// its own (on the submitting thread that was 18% of its time with every
 /// 8th frame saved: a run's profile).
+#[cfg(feature = "diagnostics")]
 fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
     let Some(folder) = folder() else { return };
-    let (w, h) = ((width / 2).max(1), (height / 2).max(1));
-    // Filter byte 0 per row, then RGB of every other pixel of every other row.
+    write_png(folder.join(format!("{name}.png")), 2, width, height, pitch, bgra, rows);
+}
+
+/// The PNG's own rows of 8-bit RGBA or BGRA rows, every `step`th pixel of
+/// every `step`th row: a filter byte of 0, then RGB. With the picture's
+/// width and height.
+fn png_rows(step: usize, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) -> (Vec<u8>, u32, u32) {
+    let step = step.max(1);
+    let (w, h) = ((width / step as u32).max(1), (height / step as u32).max(1));
     let mut raw = Vec::with_capacity((w as usize * 3 + 1) * h as usize);
     for y in 0..h as usize {
         raw.push(0);
-        let row = &rows[(2 * y).min(height as usize - 1) * pitch..];
+        let row = &rows[(step * y).min(height as usize - 1) * pitch..];
         for x in 0..w as usize {
-            let p = &row[(2 * x).min(width as usize - 1) * 4..][..3];
+            let p = &row[(step * x).min(width as usize - 1) * 4..][..3];
             if bgra {
                 raw.extend([p[2], p[1], p[0]]);
             } else {
@@ -282,7 +285,14 @@ fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: 
             }
         }
     }
-    let path = folder.join(format!("{name}.png"));
+    (raw, w, h)
+}
+
+/// Saves 8-bit RGBA or BGRA rows as the PNG `path`, every `step`th pixel
+/// of every `step`th row (1: at full size). The rows are taken here; the
+/// picture is compressed and written by a thread of its own.
+fn write_png(path: PathBuf, step: usize, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
+    let (raw, w, h) = png_rows(step, width, height, pitch, bgra, rows);
     let write = move || {
         let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
         let mut header = Vec::new();
@@ -416,13 +426,26 @@ pub(crate) fn save_read_back(
     buffer: &ID3D12Resource,
     footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
 ) {
+    let Some(folder) = folder() else { return };
+    save_read_back_as(folder.join(format!("frame-{frame}.png")), 2, buffer, footprint);
+}
+
+/// Saves a frame read back by [`read_back`] (8-bit color only) as the PNG
+/// `path`, every `step`th pixel of every `step`th row. False if it is not
+/// 8-bit colour or could not be mapped.
+pub(crate) fn save_read_back_as(
+    path: PathBuf,
+    step: usize,
+    buffer: &ID3D12Resource,
+    footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+) -> bool {
     let f = footprint.Footprint;
     let bgra = match f.Format {
         DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => false,
         DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => true,
         other => {
             tracing::warn!(format = other.0, "capture: picture not saved; not 8-bit colour");
-            return;
+            return false;
         }
     };
     let mut data = std::ptr::null_mut();
@@ -430,13 +453,14 @@ pub(crate) fn save_read_back(
     // mapping spans the footprint's rows.
     unsafe {
         if buffer.Map(0, None, Some(&mut data)).is_err() {
-            return;
+            return false;
         }
         let len = f.RowPitch as usize * f.Height as usize;
         let rows = std::slice::from_raw_parts(data.cast::<u8>(), len);
-        save(frame, f.Width, f.Height, f.RowPitch as usize, bgra, rows);
+        write_png(path, step, f.Width, f.Height, f.RowPitch as usize, bgra, rows);
         buffer.Unmap(0, None);
     }
+    true
 }
 
 #[cfg(feature = "diagnostics")]
@@ -1652,5 +1676,31 @@ mod packed_bgr_tests {
                 "format {format}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod png_rows_tests {
+    use super::png_rows;
+
+    #[test]
+    fn full_size_keeps_every_pixel_and_half_size_every_other() {
+        // 4 x 2 BGRA, pitch 20 (padded rows): pixel (x, y) is [b, g, r, a] = [x, y, 9, 255].
+        let mut rows = vec![0u8; 40];
+        for y in 0..2 {
+            for x in 0..4 {
+                rows[y * 20 + x * 4..][..4].copy_from_slice(&[x as u8, y as u8, 9, 255]);
+            }
+        }
+        let (raw, w, h) = png_rows(1, 4, 2, 20, true, &rows);
+        assert_eq!((w, h), (4, 2));
+        // A filter byte, then RGB of each pixel, per row.
+        assert_eq!(raw, [0, 9, 0, 0, 9, 0, 1, 9, 0, 2, 9, 0, 3, 0, 9, 1, 0, 9, 1, 1, 9, 1, 2, 9, 1, 3]);
+        let (raw, w, h) = png_rows(2, 4, 2, 20, true, &rows);
+        assert_eq!((w, h), (2, 1));
+        assert_eq!(raw, [0, 9, 0, 0, 9, 0, 2]);
+        // RGBA rows are taken as they are.
+        let (raw, ..) = png_rows(2, 4, 2, 20, false, &rows);
+        assert_eq!(raw, [0, 0, 0, 9, 2, 0, 9]);
     }
 }
