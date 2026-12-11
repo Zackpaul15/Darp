@@ -849,6 +849,37 @@ impl Late {
 /// other reader (a drain then waits for it) or of no use any more.
 /// `by_drain`: a drain reads what the texture thread has not reached; the
 /// texture thread leaves an upload over the upload bound to the drain.
+/// Uploads that ended with no copy since the start, in every build
+/// ([`no_copy`]).
+static NO_COPY: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the `n`th upload that ended with no copy (from 1) is said: the
+/// first eight, then each that doubles the count.
+fn no_copy_said(n: u64) -> bool {
+    n <= 8 || n.is_power_of_two()
+}
+
+/// An upload of the registry's ended with no copy (`why`), and its texture
+/// is drained all the same (`Host::texture_send` marks every texture of a
+/// drain sent): one never filled shows what its piece of the heap held
+/// before (`crate::texheap`), one filled before keeps its last contents.
+/// Counted and said in every build, so a play log shows it happen; the
+/// diagnostics counters say how often per frame.
+fn no_copy(late: &Late, why: &'static str) {
+    let n = NO_COPY.fetch_add(1, Relaxed) + 1;
+    if no_copy_said(n) {
+        tracing::warn!(
+            address = format_args!("{:#x}", late.address),
+            texture = ?late.shape.layout.desc,
+            filled_before = late.hosted.ready(),
+            count = n,
+            "texture events: an upload ended with no copy ({why}); its texture shows {} (the first 8 said, then each \
+             that doubles the count)",
+            if late.hosted.ready() { "its last contents" } else { "whatever its memory held before" },
+        );
+    }
+}
+
 fn read_late(late: &Late, by_drain: bool) {
     {
         let mut state = late.state();
@@ -908,7 +939,11 @@ fn read_late(late: &Late, by_drain: bool) {
     });
     let (Some(f), Some((buffer, offset, at))) = (footprints, memory) else {
         // No upload memory: the drain's turn, which goes without the copy.
-        settle(if by_drain { Bytes::Read(None, 0) } else { Bytes::Waiting });
+        if by_drain && settle(Bytes::Read(None, 0)) {
+            no_copy(late, "no upload memory at the drain");
+        } else if !by_drain {
+            settle(Bytes::Waiting);
+        }
         return;
     };
     let mut hash = None;
@@ -929,6 +964,7 @@ fn read_late(late: &Late, by_drain: bool) {
     add(if by_drain { DRAIN_READ_US } else { LATE_US }, began.elapsed().as_micros() as u64);
     if !detiled {
         add(NOT_DETILED, 1);
+        no_copy(late, "its bytes could not be detiled");
         return;
     }
     add(if by_drain { BYTES_AT_DRAIN } else { BYTES_AT_EVENT }, f.total);
@@ -4906,5 +4942,16 @@ pub mod mips {
                  levels; last events (+n load to n levels, -n drop, =n no change, ?n asked, @frame) {history}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod no_copy_tests {
+    use super::no_copy_said;
+
+    #[test]
+    fn the_first_eight_are_said_then_each_doubling() {
+        let said: Vec<u64> = (1..=70).filter(|&n| no_copy_said(n)).collect();
+        assert_eq!(said, [1, 2, 3, 4, 5, 6, 7, 8, 16, 32, 64]);
     }
 }
