@@ -180,6 +180,9 @@ static SHOWN: AtomicBool = AtomicBool::new(false);
 /// place hiding does not clear [`SHOWN`] while the other is being shown.
 static CHANGING: Mutex<()> = Mutex::new(());
 static NUMBER: AtomicU64 = AtomicU64::new(0);
+/// How often each place was hidden ([`take_away`]): a picture drawn before
+/// the last hiding is not shown again while a newer one is being painted.
+static HIDES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 fn put(place: Place, panel: Panel) {
     put_content(place, Content::Panel(panel));
@@ -197,6 +200,11 @@ fn put_content(place: Place, panel: Content) {
 fn take_away(place: Place) {
     let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
     SLOTS[place as usize].shown.store(false, Ordering::Release);
+    HIDES[place as usize].fetch_add(1, Ordering::AcqRel);
+    if place == Place::Middle {
+        // A picture painted for what showed before the hiding is not taken.
+        AHEAD.lock().unwrap_or_else(|e| e.into_inner()).floor = NUMBER.load(Ordering::Relaxed);
+    }
     SHOWN.store(SLOTS.iter().any(|s| s.shown.load(Ordering::Acquire)), Ordering::Release);
 }
 
@@ -604,10 +612,118 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
     }
 }
 
+/// A painted picture made ahead of the present that shows it: its content's
+/// number and the output and squeeze it was painted for.
+struct PaintedAhead {
+    number: u64,
+    output: (u32, u32),
+    squeeze: (u32, u32),
+    picture: Picture,
+}
+
+/// The middle's painted pictures (the settings menu's), painted by a thread
+/// of their own. The menu's picture is the whole output's size and painted
+/// on the CPU: 29 ms at 2560x1440 and 64 ms at 3840x2160, measured; painted
+/// inside the present it held one frame back by that much at every key
+/// press. The present goes on showing the picture before until the new one
+/// is here.
+#[derive(Default)]
+struct Ahead {
+    /// A painting is under way.
+    flying: bool,
+    /// The last painting finished and not yet taken.
+    done: Option<PaintedAhead>,
+    /// What could not be painted (it does not fit): not tried again.
+    failed: Option<(u64, (u32, u32), (u32, u32))>,
+    /// The newest content's number when the middle was last hidden: a
+    /// picture of that content or one before it is of a menu since closed.
+    floor: u64,
+}
+
+static AHEAD: Mutex<Ahead> = Mutex::new(Ahead { flying: false, done: None, failed: None, floor: 0 });
+
+/// What a present does about the middle's painted picture.
+enum Step {
+    /// Show this one, finished since the last present.
+    Take(PaintedAhead),
+    /// Start painting the newest content.
+    Start,
+    /// Nothing new yet.
+    Wait,
+}
+
+impl Ahead {
+    /// For a present that shows the content numbered `latest` on `output`
+    /// squeezed by `squeeze`, having drawn the one numbered `drawn`. A
+    /// finished picture is taken if it is for this output and is not the
+    /// one drawn, the newest or not (a held key changes the content faster
+    /// than it is painted; each picture shown is then the newest that was
+    /// finished). One painting is under way at a time.
+    fn step(&mut self, latest: u64, drawn: u64, output: (u32, u32), squeeze: (u32, u32)) -> Step {
+        if let Some(done) = self.done.take()
+            && done.output == output
+            && done.squeeze == squeeze
+            && done.number != drawn
+            && done.number > self.floor
+        {
+            return Step::Take(done);
+        }
+        if self.flying || self.failed == Some((latest, output, squeeze)) {
+            return Step::Wait;
+        }
+        self.flying = true;
+        Step::Start
+    }
+
+    /// A painting ended: with its picture, or without (`failed`).
+    fn landed(&mut self, number: u64, output: (u32, u32), squeeze: (u32, u32), picture: Option<Picture>) {
+        self.flying = false;
+        match picture {
+            Some(picture) => self.done = Some(PaintedAhead { number, output, squeeze, picture }),
+            None => self.failed = Some((number, output, squeeze)),
+        }
+    }
+}
+
+/// What `paint` gives for `output`, squeezed: none if it does not fit or
+/// its size and pixels do not agree.
+fn painted(paint: &Painter, output: (u32, u32), squeeze_by: (f32, f32)) -> Option<Picture> {
+    let (width, height, pixels) = paint(output.0, output.1)?;
+    if width == 0 || height == 0 || pixels.len() != (width * height) as usize {
+        return None;
+    }
+    let rgb = pixels.iter().map(|&[r, g, b, _]| [r, g, b]).collect();
+    let picture = Picture { width, height, pixels: rgb, rgba: Some(pixels) };
+    Some(squeeze(picture, squeeze_by.0, squeeze_by.1))
+}
+
+/// The middle's painted picture for this present, painted ahead ([`Ahead`]).
+fn painted_ahead(number: u64, drawn: u64, paint: Painter, output: (u32, u32), squeeze_by: (f32, f32)) -> Option<(u64, Picture, u32)> {
+    let key = ((squeeze_by.0 * 4096.0).round() as u32, (squeeze_by.1 * 4096.0).round() as u32);
+    let step = AHEAD.lock().unwrap_or_else(|e| e.into_inner()).step(number, drawn, output, key);
+    match step {
+        Step::Take(done) => Some((done.number, done.picture, 0)),
+        Step::Wait => None,
+        Step::Start => {
+            let work = move || {
+                let picture = painted(&paint, output, squeeze_by);
+                AHEAD.lock().unwrap_or_else(|e| e.into_inner()).landed(number, output, key, picture);
+            };
+            if let Err(e) = std::thread::Builder::new().name("menu paint".into()).spawn(work) {
+                tracing::warn!(error = %e, "overlay: no thread to paint the menu on; it is not redrawn");
+                AHEAD.lock().unwrap_or_else(|e| e.into_inner()).landed(number, output, key, None);
+            }
+            None
+        }
+    }
+}
+
 /// The panel to draw at `place`: its number, its picture and the look it
 /// was drawn with (`look_of` gives it, or none if the panel does not fit),
 /// unless it is the one numbered `drawn`. Drawn outside the place's lock,
-/// which [`show`] takes.
+/// which [`show`] takes. The middle's painted picture is painted by a
+/// thread of its own and comes a present or more later ([`Ahead`]); its
+/// number is then the one it was painted for, which may not be the newest.
 fn picture(
     place: Place,
     drawn: u64,
@@ -628,15 +744,8 @@ fn picture(
             let (picture, inset) = draw(&panel)?;
             Some((number, picture, inset))
         }
-        Content::Painted(paint) => {
-            let (width, height, pixels) = paint(output.0, output.1)?;
-            if width == 0 || height == 0 || pixels.len() != (width * height) as usize {
-                return None;
-            }
-            let rgb = pixels.iter().map(|&[r, g, b, _]| [r, g, b]).collect();
-            let picture = Picture { width, height, pixels: rgb, rgba: Some(pixels) };
-            Some((number, squeeze(picture, squeeze_by.0, squeeze_by.1), 0))
-        }
+        Content::Painted(paint) if place == Place::Middle => painted_ahead(number, drawn, paint, output, squeeze_by),
+        Content::Painted(paint) => Some((number, painted(&paint, output, squeeze_by)?, 0)),
     }
 }
 
@@ -928,6 +1037,9 @@ mod copy {
         inset: u32,
         /// The buffer holds RGBA blended over the frame, not a texture copied.
         blend: bool,
+        /// The place's count of hidings when the buffer was drawn
+        /// (`super::HIDES`).
+        hides: u64,
     }
 
     /// Between the corner's panel and the output's edges, before scaling.
@@ -998,7 +1110,13 @@ mod copy {
         if drawn.as_ref().is_some_and(|d| d.output != output) {
             *drawn = None;
         }
-        let d = drawn.get_or_insert_with(|| Drawn { output, buffer: None, number: 0, inset: 0, blend: false });
+        let hides = super::HIDES[place as usize].load(std::sync::atomic::Ordering::Acquire);
+        let d = drawn.get_or_insert_with(|| Drawn { output, buffer: None, number: 0, inset: 0, blend: false, hides });
+        if d.hides != hides {
+            // Hidden since it was drawn: what it holds is not shown again
+            // while the picture for now is still being painted.
+            *d = Drawn { output, buffer: None, number: 0, inset: 0, blend: false, hides };
+        }
         let (fx, fy) = (sq.0 as f32 / 4096.0, sq.1 as f32 / 4096.0);
         let draw = |panel: &Panel| {
             let (picture, inset) = match place {
@@ -1116,6 +1234,66 @@ mod copy {
             .then(|| buffer.clone())
     }
 
+}
+
+#[cfg(test)]
+mod ahead_tests {
+    use super::{Ahead, Picture, Step};
+
+    const OUT: (u32, u32) = (2560, 1440);
+    const SQ: (u32, u32) = (4096, 4096);
+
+    fn pic() -> Picture {
+        Picture { width: 1, height: 1, pixels: vec![[0; 3]], rgba: Some(vec![[0; 4]]) }
+    }
+
+    #[test]
+    fn a_changed_menu_is_painted_once_and_shown_when_it_lands() {
+        let mut a = Ahead::default();
+        assert!(matches!(a.step(5, 0, OUT, SQ), Step::Start));
+        // The presents in between start nothing more.
+        assert!(matches!(a.step(5, 0, OUT, SQ), Step::Wait));
+        a.landed(5, OUT, SQ, Some(pic()));
+        assert!(matches!(a.step(5, 0, OUT, SQ), Step::Take(d) if d.number == 5));
+    }
+
+    #[test]
+    fn with_a_key_held_the_newest_finished_picture_shows_and_the_newest_content_is_painted_next() {
+        let mut a = Ahead::default();
+        assert!(matches!(a.step(5, 0, OUT, SQ), Step::Start));
+        a.landed(5, OUT, SQ, Some(pic()));
+        // The content went on to 8 meanwhile: 5 is shown, then 8 is started.
+        assert!(matches!(a.step(8, 0, OUT, SQ), Step::Take(d) if d.number == 5));
+        assert!(matches!(a.step(8, 5, OUT, SQ), Step::Start));
+    }
+
+    #[test]
+    fn a_picture_for_another_output_is_dropped_and_painted_again() {
+        let mut a = Ahead::default();
+        assert!(matches!(a.step(5, 0, OUT, SQ), Step::Start));
+        a.landed(5, OUT, SQ, Some(pic()));
+        assert!(matches!(a.step(5, 0, (3840, 2160), SQ), Step::Start));
+    }
+
+    #[test]
+    fn a_picture_of_a_menu_closed_since_is_not_shown() {
+        let mut a = Ahead::default();
+        assert!(matches!(a.step(5, 0, OUT, SQ), Step::Start));
+        // Closed while 5 was being painted; reopened as 6.
+        a.floor = 5;
+        a.landed(5, OUT, SQ, Some(pic()));
+        assert!(matches!(a.step(6, 0, OUT, SQ), Step::Start));
+    }
+
+    #[test]
+    fn what_does_not_fit_is_not_painted_at_every_present() {
+        let mut a = Ahead::default();
+        assert!(matches!(a.step(5, 0, OUT, SQ), Step::Start));
+        a.landed(5, OUT, SQ, None);
+        assert!(matches!(a.step(5, 0, OUT, SQ), Step::Wait));
+        // New content is tried.
+        assert!(matches!(a.step(6, 0, OUT, SQ), Step::Start));
+    }
 }
 
 #[cfg(test)]
