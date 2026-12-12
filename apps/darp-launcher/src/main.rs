@@ -4,6 +4,10 @@ mod combo;
 mod fonts;
 mod hardware;
 mod hash;
+#[allow(
+    dead_code,
+    reason = "lays out the hidden GDI controls until Task 11 deletes it"
+)]
 mod layout;
 mod logic;
 #[allow(dead_code, reason = "read by the settings file and pages of later tasks")]
@@ -18,7 +22,9 @@ mod procs;
 mod cache_clear;
 #[allow(dead_code, reason = "run_and_back_up and the Last session card of later tasks use it")]
 mod session;
+mod ui;
 
+use std::cell::RefCell;
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::os::windows::ffi::OsStrExt;
@@ -41,6 +47,10 @@ use windows::Win32::Graphics::Gdi::{
     HGDIOBJ, InvalidateRect, PAINTSTRUCT, PS_SOLID, RoundRect, SelectObject, SetBkColor, SetBkMode, SetTextColor,
     TRANSPARENT, FONT_CHARSET, FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FONT_QUALITY,
 };
+use windows::Win32::UI::HiDpi::{
+    AdjustWindowRectExForDpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem,
+    GetDpiForWindow, GetSystemMetricsForDpi, SetProcessDpiAwarenessContext,
+};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
 };
@@ -51,15 +61,17 @@ use windows::Win32::UI::Shell::{
     FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AdjustWindowRectEx, BS_OWNERDRAW, CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CW_USEDEFAULT,
-    CreateWindowExW,
-    DefWindowProcW, DispatchMessageW, GetClientRect, GetDlgCtrlID, GetDlgItem, GetMessageW, GetWindowTextW,
-    IDC_ARROW, LoadCursorW, MINMAXINFO, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SIZE_MINIMIZED,
-    SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage,
-    WINDOW_STYLE, WM_ACTIVATE,
-    WM_APP, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM,
-    WM_GETMINMAXINFO, WM_PAINT, WM_SETFONT, WM_SIZE, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_MAXIMIZEBOX,
-    WS_MINIMIZEBOX, WS_SYSMENU, WS_TABSTOP, WS_THICKFRAME, WS_VISIBLE,
+    BS_OWNERDRAW, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CBS_DROPDOWNLIST, CW_USEDEFAULT,
+    CreateWindowExW, DefWindowProcW, DestroyIcon, DispatchMessageW, GetClientRect, GetDlgCtrlID,
+    GetDlgItem, GetMessageW, GetWindowTextW, HICON, ICON_BIG, ICON_SMALL, IDC_ARROW, IMAGE_ICON,
+    LR_DEFAULTCOLOR, LoadCursorW, LoadImageW, MINMAXINFO, MSG, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SIZE_MINIMIZED, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SW_SHOW,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SYSTEM_METRICS_INDEX, SendMessageW, SetWindowPos,
+    SetWindowTextW, ShowWindow, TranslateMessage, WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_COMMAND,
+    WM_CREATE, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED,
+    WM_DRAWITEM, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_PAINT, WM_SETFONT, WM_SETICON, WM_SIZE,
+    WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU,
+    WS_TABSTOP, WS_THICKFRAME,
 };
 use windows::core::{PCWSTR, w};
 
@@ -141,6 +153,83 @@ struct AppState {
 }
 
 static STATE: OnceLock<Mutex<AppState>> = OnceLock::new();
+
+/// The Direct2D side of the window, on the window's thread. Never kept
+/// borrowed across a call that can send the window a message.
+struct Ui {
+    /// `None` when Direct2D could not start: the window is then plain.
+    renderer: Option<ui::d2d::Renderer>,
+    model: ui::Model,
+    /// The DPI the window is drawn for: its monitor's, or `forced_dpi`.
+    dpi: u32,
+    /// A debug build's `--scale` as a DPI; the monitor's DPI is then ignored.
+    forced_dpi: Option<u32>,
+    /// The icons last sent with `WM_SETICON` (big, small), destroyed when
+    /// replaced.
+    icons: [Option<HICON>; 2],
+}
+
+thread_local! {
+    static UI: RefCell<Option<Ui>> = const { RefCell::new(None) };
+}
+
+/// Runs `f` on the window's `Ui` unless it is missing or already borrowed.
+fn with_ui<R>(f: impl FnOnce(&mut Ui) -> R) -> Option<R> {
+    UI.with(|cell| cell.try_borrow_mut().ok()?.as_mut().map(f))
+}
+
+/// The Darp icon (resource 1, `assets/darp.rc`) at the size `metrics` give at `dpi`.
+fn load_icon(dpi: u32, metrics: (SYSTEM_METRICS_INDEX, SYSTEM_METRICS_INDEX)) -> Option<HICON> {
+    unsafe {
+        let inst = GetModuleHandleW(None).ok()?;
+        let (cx, cy) = (
+            GetSystemMetricsForDpi(metrics.0, dpi),
+            GetSystemMetricsForDpi(metrics.1, dpi),
+        );
+        // MAKEINTRESOURCEW(1).
+        let handle = LoadImageW(
+            Some(HINSTANCE(inst.0)),
+            PCWSTR(1 as _),
+            IMAGE_ICON,
+            cx,
+            cy,
+            LR_DEFAULTCOLOR,
+        )
+        .ok()?;
+        Some(HICON(handle.0))
+    }
+}
+
+/// Gives the window the Darp icon at its DPI's sizes, for the title bar, the
+/// taskbar and Alt-Tab, and destroys the icons it replaces.
+fn set_window_icons(hwnd: HWND, dpi: u32) {
+    let big = load_icon(dpi, (SM_CXICON, SM_CYICON));
+    let small = load_icon(dpi, (SM_CXSMICON, SM_CYSMICON));
+    for (kind, icon) in [(ICON_BIG, big), (ICON_SMALL, small)] {
+        if let Some(icon) = icon {
+            unsafe {
+                SendMessageW(
+                    hwnd,
+                    WM_SETICON,
+                    Some(WPARAM(kind as usize)),
+                    Some(LPARAM(icon.0 as isize)),
+                );
+            }
+        }
+    }
+    let old = with_ui(|ui| std::mem::replace(&mut ui.icons, [big, small])).unwrap_or_default();
+    for (old, new) in old.into_iter().zip([big, small]) {
+        // A size that failed to load keeps the old icon on the window.
+        if let (Some(old), Some(_)) = (old, new) {
+            let _ = unsafe { DestroyIcon(old) };
+        }
+    }
+}
+
+/// The DPI the window draws for (see `Ui::dpi`).
+fn draw_dpi(hwnd: HWND) -> u32 {
+    with_ui(|ui| ui.dpi).unwrap_or_else(|| unsafe { GetDpiForWindow(hwnd) }.max(96))
+}
 
 fn to_wide(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
@@ -238,45 +327,36 @@ fn fsr_button_label(ready: bool) -> &'static str {
     if ready { "FSR folder" } else { "Install FSR 4" }
 }
 
-fn rect(bounds: layout::Bounds) -> RECT {
-    RECT {
-        left: bounds.x,
-        top: bounds.y,
-        right: bounds.x + bounds.width,
-        bottom: bounds.y + bounds.height,
-    }
-}
-
 fn client_layout(hwnd: HWND) -> layout::Layout {
     let mut client = RECT::default();
     let _ = unsafe { GetClientRect(hwnd, &mut client) };
     layout::Layout::for_client(client.right - client.left, client.bottom - client.top)
 }
 
-fn window_rect(width: i32, height: i32) -> RECT {
-    let mut bounds = rect(layout::Bounds::new(0, 0, width, height));
-    let _ = unsafe { AdjustWindowRectEx(&mut bounds, WINDOW_FRAME, false, Default::default()) };
+/// The window size for a client area of `width`×`height` DIPs drawn at
+/// `draw_dpi`, with the frame of a window on a `frame_dpi` monitor.
+fn window_rect(width: i32, height: i32, draw_dpi: u32, frame_dpi: u32) -> RECT {
+    let scale = |v: i32| (v as i64 * draw_dpi as i64 / 96) as i32;
+    let mut bounds = RECT {
+        left: 0,
+        top: 0,
+        right: scale(width),
+        bottom: scale(height),
+    };
+    let _ = unsafe {
+        AdjustWindowRectExForDpi(
+            &mut bounds,
+            WINDOW_FRAME,
+            false,
+            Default::default(),
+            frame_dpi,
+        )
+    };
     bounds
 }
 
 fn native_control_height(id: isize, bounds: layout::Bounds) -> i32 {
     if matches!(id, ID_PRESET_COMBO | ID_INPUT_COMBO) { 136 } else { bounds.height }
-}
-
-unsafe fn draw_layout(hdc: HDC, layout: &layout::Layout) {
-    unsafe {
-        let footer = CreateSolidBrush(CARD_BG);
-        FillRect(hdc, &rect(layout.footer), footer);
-        let _ = DeleteObject(HGDIOBJ(footer.0));
-
-        let divider = CreateSolidBrush(BTN_PRESSED);
-        for line in layout.separators {
-            FillRect(hdc, &rect(line), divider);
-        }
-        let top = layout::Bounds::new(0, layout.footer.y, layout.footer.width, 1);
-        FillRect(hdc, &rect(top), divider);
-        let _ = DeleteObject(HGDIOBJ(divider.0));
-    }
 }
 
 unsafe fn draw_button(dis: &DRAWITEMSTRUCT, font_play: HFONT, font_btn: HFONT) {
@@ -414,6 +494,10 @@ fn run_and_back_up(
     }
 }
 
+#[allow(
+    dead_code,
+    reason = "Task 13 wires it to the Direct2D Play button; Play is inert until then"
+)]
 fn launch_game(hwnd: HWND) {
     let setup = {
         let mut s = STATE.get().unwrap().lock().unwrap();
@@ -508,7 +592,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let _ = DwmSetWindowAttribute(
                     hwnd,
                     DWMWA_CAPTION_COLOR,
-                    &CARD_BG.0 as *const _ as *const _,
+                    &ui::theme::CAPTION_COLORREF as *const _ as *const _,
                     std::mem::size_of::<u32>() as u32,
                 );
                 let _ = DwmSetWindowAttribute(
@@ -586,15 +670,28 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     child
                 };
 
-                let label = (WS_CHILD | WS_VISIBLE).0 | 0x0080; // SS_NOPREFIX
-                let button = (WS_CHILD | WS_VISIBLE | WS_TABSTOP).0 | BS_OWNERDRAW as u32;
-                let combo = (WS_CHILD | WS_VISIBLE | WS_TABSTOP).0 | CBS_DROPDOWNLIST as u32;
+                // The GDI controls are created hidden: Direct2D draws the window.
+                // Their jobs move to the new pages in Tasks 11-13.
+                let label = WS_CHILD.0 | 0x0080; // SS_NOPREFIX
+                let button = (WS_CHILD | WS_TABSTOP).0 | BS_OWNERDRAW as u32;
+                let combo = (WS_CHILD | WS_TABSTOP).0 | CBS_DROPDOWNLIST as u32;
 
                 let hwnd_title = make(w!("STATIC"), "DARP", label, ID_TITLE_LBL);
                 set_font(hwnd_title, font_brand);
                 make(w!("STATIC"), logic::DARP_VERSION, label, ID_VERSION_LBL);
 
-                let (gpu_line, fsr_line, fsr_ready, cache_line, game_text, game_ready, auto_preset) = {
+                let (
+                    gpu,
+                    up,
+                    cache,
+                    gpu_line,
+                    fsr_line,
+                    fsr_ready,
+                    cache_line,
+                    game_text,
+                    game_ready,
+                    auto_preset,
+                ) = {
                     let s = STATE.get().unwrap().lock().unwrap();
                     let gpu_line = match &s.gpu {
                         Some(g) => hardware::gpu_label(&g.name, g.vram_mib),
@@ -602,7 +699,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     };
                     let up = logic::UpscalerStatus::detect(&s.layout.bin_dir);
                     let fsr_line = up.summary();
-                    let cache_line = format!("Cache:  {}", logic::CacheStatus::detect(&s.layout.cache_dir).summary());
+                    let cache = logic::CacheStatus::detect(&s.layout.cache_dir);
+                    let cache_line = format!("Cache:  {}", cache.summary());
                     let game_text = s
                         .game_dir
                         .as_ref()
@@ -614,11 +712,24 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         .as_ref()
                         .map_or("series-s", |g| logic::recommended_preset(g.vram_mib))
                         .to_owned();
-                    (gpu_line, fsr_line, up.fsr_fg, cache_line, game_text, game_ready, auto_preset)
+                    (
+                        s.gpu.clone(),
+                        up,
+                        cache,
+                        gpu_line,
+                        fsr_line,
+                        up.fsr_fg,
+                        cache_line,
+                        game_text,
+                        game_ready,
+                        auto_preset,
+                    )
                 };
 
-                let cpu_line = hardware::processor_name().unwrap_or_else(|| "Unavailable".to_owned());
+                let cpu = hardware::processor_name();
+                let cpu_line = cpu.clone().unwrap_or_else(|| "Unavailable".to_owned());
                 let ram_line = hardware::memory_label();
+                let system = ui::system_rows(cpu, gpu.as_ref(), ram_line.clone(), up, cache);
                 for (caption, value, label_id, value_id) in [
                     ("CPU", &cpu_line, ID_CPU_LBL, ID_CPU_VALUE),
                     ("GPU", &gpu_line, ID_GPU_LBL, ID_GPU_VALUE),
@@ -632,7 +743,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let hwnd_game = make(
                     w!("EDIT"),
                     &game_text,
-                    (WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP).0 | 0x0880, // ES_READONLY | ES_AUTOHSCROLL
+                    (WS_CHILD | WS_BORDER | WS_TABSTOP).0 | 0x0880, // ES_READONLY | ES_AUTOHSCROLL
                     ID_GAME_EDIT,
                 );
                 make(w!("BUTTON"), "Browse…", button, ID_BROWSE_BTN);
@@ -661,6 +772,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let hwnd_update_btn = make(w!("BUTTON"), "Check updates", button, ID_UPDATE_BTN);
 
                 let status = if game_ready { "Ready to play" } else { "Choose the folder that contains the game executable." };
+                with_ui(|ui| {
+                    ui.model.system = system;
+                    ui.model.status = status.to_owned();
+                });
                 let hwnd_status = make(w!("STATIC"), status, label, ID_STATUS_LBL);
                 set_font(hwnd_status, font_btn);
                 let hwnd_fsr_lbl = make(w!("STATIC"), &fsr_line, label, ID_FSR_LBL);
@@ -686,13 +801,59 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_GETMINMAXINFO => {
-            let bounds = window_rect(layout::MIN_WIDTH, layout::MIN_HEIGHT);
+            let frame_dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+            let bounds = window_rect(
+                ui::theme::MIN_WIDTH,
+                ui::theme::MIN_HEIGHT,
+                draw_dpi(hwnd),
+                frame_dpi,
+            );
             let info = unsafe { &mut *(lparam.0 as *mut MINMAXINFO) };
             info.ptMinTrackSize.x = bounds.right - bounds.left;
             info.ptMinTrackSize.y = bounds.bottom - bounds.top;
             LRESULT(0)
         }
+        WM_DPICHANGED => {
+            let dpi = (wparam.0 & 0xFFFF) as u32;
+            let follow = with_ui(|ui| {
+                if ui.forced_dpi.is_none() {
+                    ui.dpi = dpi;
+                }
+                ui.forced_dpi.is_none()
+            })
+            .unwrap_or(true);
+            if follow {
+                // Windows' suggested rectangle keeps the window's place and its size in DIPs.
+                let r = unsafe { &*(lparam.0 as *const RECT) };
+                unsafe {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        r.left,
+                        r.top,
+                        r.right - r.left,
+                        r.bottom - r.top,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            }
+            set_window_icons(hwnd, dpi);
+            unsafe {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            LRESULT(0)
+        }
+        WM_ERASEBKGND => LRESULT(1),
         WM_SIZE if wparam.0 as u32 != SIZE_MINIMIZED => {
+            let (width, height) = (
+                (lparam.0 & 0xFFFF) as u32,
+                ((lparam.0 >> 16) & 0xFFFF) as u32,
+            );
+            with_ui(|ui| {
+                if let Some(renderer) = ui.renderer.as_mut() {
+                    renderer.resize(width, height);
+                }
+            });
             let layout = client_layout(hwnd);
             unsafe {
                 for &(id, bounds) in layout.controls() {
@@ -708,16 +869,38 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         );
                     }
                 }
-                let _ = InvalidateRect(Some(hwnd), None, true);
+                let _ = InvalidateRect(Some(hwnd), None, false);
             }
             LRESULT(0)
         }
         WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
+            let painted = with_ui(|ui| {
+                let dpi = ui.dpi as f32;
+                ui.renderer.as_mut().map(|r| r.paint(hwnd, &ui.model, dpi))
+            })
+            .flatten();
+            if painted.is_none() {
+                // No Direct2D: at least the background colour, not garbage.
+                let brush = STATE
+                    .get()
+                    .and_then(|c| c.lock().ok())
+                    .map_or(0, |s| s.brush_bg);
+                let mut client = RECT::default();
+                unsafe {
+                    let _ = GetClientRect(hwnd, &mut client);
+                    FillRect(hdc, &client, HBRUSH(brush as _));
+                }
+            }
             unsafe {
-                let mut ps = PAINTSTRUCT::default();
-                let hdc = BeginPaint(hwnd, &mut ps);
-                draw_layout(hdc, &client_layout(hwnd));
                 let _ = EndPaint(hwnd, &ps);
+            }
+            if painted == Some(ui::d2d::Painted::Again) {
+                // The device was lost; the target is made again on the next paint.
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
             }
             LRESULT(0)
         }
@@ -783,7 +966,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         set_text(hwnd_status, status_msg);
                     }
                 }
-                ID_PLAY_BTN => launch_game(hwnd),
+                // Play is inert until Task 13 wires the Direct2D button.
+                ID_PLAY_BTN => {}
                 ID_BACKUP_BTN => {
                     let (layout, hwnd_status) = {
                         let s = STATE.get().unwrap().lock().unwrap();
@@ -1048,6 +1232,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 }
 
 fn main() {
+    // Sharp at any scaling: every size is worked out for the monitor's DPI.
+    let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     let root = darp_root();
     let local_fonts = fonts::LocalFonts::load();
     let layout = logic::Layout::detect(&root);
@@ -1086,36 +1272,113 @@ fn main() {
         font_ui: 0,
     }));
 
+    // Debug builds only: `--scale <percent>` and `--demo-session clean|bad`.
+    #[cfg(debug_assertions)]
+    let (forced_dpi, demo_session) = {
+        let args = ui::parse_debug_args(
+            std::env::args_os()
+                .skip(1)
+                .map(|a| a.to_string_lossy().into_owned()),
+        );
+        (
+            args.scale_percent.map(|p| p * 96 / 100),
+            args.demo_session.map(ui::demo_summary),
+        )
+    };
+    #[cfg(not(debug_assertions))]
+    let (forced_dpi, demo_session): (Option<u32>, Option<session::Summary>) = (None, None);
+
+    // The user's own LARP_* variables, read without `env::vars` (it panics on
+    // a variable that is not Unicode).
+    let switches = env_rules::test_switches(std::env::vars_os().map(|(k, v)| {
+        (
+            k.to_string_lossy().into_owned(),
+            v.to_string_lossy().into_owned(),
+        )
+    }));
+    let model = ui::Model {
+        version: logic::DARP_VERSION.to_owned(),
+        system: Vec::new(),
+        notice: ui::notice_text(&switches),
+        status: String::new(),
+        last_session: demo_session,
+        quick: Vec::new(),
+        tools: Vec::new(),
+        setup: Vec::new(),
+        running: false,
+        page: ui::PageId::Play,
+        focus: None,
+    };
+    let system_dpi = unsafe { GetDpiForSystem() }.max(96);
+    UI.with(|cell| {
+        *cell.borrow_mut() = Some(Ui {
+            renderer: ui::d2d::Renderer::new().ok(),
+            model,
+            dpi: forced_dpi.unwrap_or(system_dpi),
+            forced_dpi,
+            icons: [None, None],
+        });
+    });
+
     unsafe {
         let inst = GetModuleHandleW(None).unwrap_or_default();
         let hinst = HINSTANCE(inst.0);
         let cls = w!("DarpLauncherWindow");
-        let wc = WNDCLASSW {
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(wndproc),
             hInstance: hinst,
             lpszClassName: cls,
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            hbrBackground: HBRUSH(brush_bg.0),
+            // No background brush: Direct2D paints every pixel (WM_ERASEBKGND).
+            hIcon: load_icon(system_dpi, (SM_CXICON, SM_CYICON)).unwrap_or_default(),
+            hIconSm: load_icon(system_dpi, (SM_CXSMICON, SM_CYSMICON)).unwrap_or_default(),
             ..Default::default()
         };
-        RegisterClassW(&wc);
+        RegisterClassExW(&wc);
 
-        let window_rect = window_rect(layout::CLIENT_WIDTH, layout::CLIENT_HEIGHT);
+        // Created hidden, then sized for its own monitor's DPI and shown.
+        let first = window_rect(
+            ui::theme::CLIENT_WIDTH,
+            ui::theme::CLIENT_HEIGHT,
+            system_dpi,
+            system_dpi,
+        );
         let hwnd = CreateWindowExW(
             Default::default(),
             cls,
             w!("Darp Launcher"),
-            WINDOW_FRAME | WS_VISIBLE,
+            WINDOW_FRAME,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            window_rect.right - window_rect.left,
-            window_rect.bottom - window_rect.top,
+            first.right - first.left,
+            first.bottom - first.top,
             None,
             None,
             Some(hinst),
             None,
         )
         .expect("create launcher window");
+
+        let window_dpi = GetDpiForWindow(hwnd).max(96);
+        let dpi = forced_dpi.unwrap_or(window_dpi);
+        with_ui(|ui| ui.dpi = dpi);
+        let size = window_rect(
+            ui::theme::CLIENT_WIDTH,
+            ui::theme::CLIENT_HEIGHT,
+            dpi,
+            window_dpi,
+        );
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            size.right - size.left,
+            size.bottom - size.top,
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        set_window_icons(hwnd, window_dpi);
 
         let _ = ShowWindow(hwnd, SW_SHOW);
         let mut msg = MSG::default();

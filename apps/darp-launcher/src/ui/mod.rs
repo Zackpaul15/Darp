@@ -1,0 +1,553 @@
+//! The launcher window drawn with Direct2D and DirectWrite.
+//!
+//! [`Model`] is everything the pages show. [`pages::layout_page`] turns it into
+//! positioned [`widgets::Widget`]s for the window's size and DPI (pure, tested);
+//! [`d2d`] draws them, over the background of [`background`].
+
+pub mod background;
+pub mod d2d;
+pub mod pages;
+pub mod theme;
+pub mod widgets;
+
+use std::time::Duration;
+
+use crate::logic::{CacheStatus, GpuInfo, UpscalerStatus};
+use crate::session::{self, Exit, Summary};
+
+/// A rectangle in device pixels.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RectF {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl RectF {
+    pub const fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
+        Self { x, y, w, h }
+    }
+
+    pub fn right(&self) -> f32 {
+        self.x + self.w
+    }
+
+    pub fn bottom(&self) -> f32 {
+        self.y + self.h
+    }
+
+    /// Whether `other` lies inside this rectangle (a hundredth of a pixel of
+    /// rounding allowed).
+    #[cfg(test)]
+    pub fn contains(&self, other: &RectF) -> bool {
+        const E: f32 = 0.01;
+        other.x >= self.x - E
+            && other.y >= self.y - E
+            && other.right() <= self.right() + E
+            && other.bottom() <= self.bottom() + E
+    }
+
+    /// Whether the two share any area (touching edges do not count).
+    #[cfg(test)]
+    pub fn overlaps(&self, other: &RectF) -> bool {
+        const E: f32 = 0.01;
+        self.x < other.right() - E
+            && other.x < self.right() - E
+            && self.y < other.bottom() - E
+            && other.y < self.bottom() - E
+    }
+
+    /// This rectangle with each side moved in by `by` (out when negative).
+    pub fn inset(&self, by: f32) -> RectF {
+        RectF::new(
+            self.x + by,
+            self.y + by,
+            (self.w - 2.0 * by).max(0.0),
+            (self.h - 2.0 * by).max(0.0),
+        )
+    }
+}
+
+/// The four pages of the left column, in their order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PageId {
+    Play,
+    GameSettings,
+    Tools,
+    Setup,
+}
+
+impl PageId {
+    pub const ALL: [PageId; 4] = [
+        PageId::Play,
+        PageId::GameSettings,
+        PageId::Tools,
+        PageId::Setup,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            PageId::Play => "Play",
+            PageId::GameSettings => "Game settings",
+            PageId::Tools => "Tools",
+            PageId::Setup => "Setup",
+        }
+    }
+}
+
+/// The colour a piece of text is drawn in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tone {
+    Body,
+    Muted,
+    Good,
+    Warn,
+    Bad,
+}
+
+/// One line of a list: a label on the left, its value on the right.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Row {
+    pub label: String,
+    pub value: String,
+    pub tone: Tone,
+}
+
+impl Row {
+    pub fn new(label: &str, value: impl Into<String>, tone: Tone) -> Self {
+        Self {
+            label: label.to_owned(),
+            value: value.into(),
+            tone,
+        }
+    }
+}
+
+/// Everything the pages show.
+#[derive(Clone, Debug)]
+pub struct Model {
+    /// `logic::DARP_VERSION`.
+    pub version: String,
+    /// The System card: CPU, GPU, VRAM, RAM, upscaler, shader cache.
+    pub system: Vec<Row>,
+    /// The test-switch notice; `None` hides it.
+    pub notice: Option<String>,
+    /// The line under Play.
+    pub status: String,
+    /// How the last game started from this launcher went; `None` before any.
+    pub last_session: Option<Summary>,
+    /// Game settings page rows (wired in a later task).
+    pub quick: Vec<Row>,
+    /// Tools page rows (wired in a later task).
+    pub tools: Vec<Row>,
+    /// Setup page rows (wired in a later task).
+    pub setup: Vec<Row>,
+    /// A game started from this launcher is running.
+    pub running: bool,
+    /// The page shown.
+    pub page: PageId,
+    /// The focused widget (keyboard and controller, a later task).
+    pub focus: Option<widgets::WidgetId>,
+}
+
+/// The variables the launcher sets on the game itself (`run_and_back_up`). The
+/// notice leaves them out: a value of the user's for one of them never reaches
+/// the game, so it is not a test switch the game runs with.
+pub const SET_BY_LAUNCHER: [&str; 12] = [
+    "LARP_CACHE_DIR",
+    "LARP_DATA_DIR",
+    "LARP_DLSS_PATH",
+    "LARP_FSR_PATH",
+    "LARP_SHADER_REPLACE",
+    "LARP_CONTROLS",
+    "LARP_NO_MODS",
+    "LARP_DISPLAY_MODE",
+    "LARP_PIPELINE_WAIT_MS",
+    "LARP_LOG",
+    "LARP_CONTROLS_INI",
+    "LARP_MFG_UNLOCKER",
+];
+
+/// The notice for `switches` (`env_rules::test_switches`, `NAME=value`):
+/// `Test switch on: A=1, B=2` without the [`SET_BY_LAUNCHER`] names (any
+/// case); `None` when nothing is left.
+pub fn notice_text(switches: &[String]) -> Option<String> {
+    let shown: Vec<&str> = switches
+        .iter()
+        .map(String::as_str)
+        .filter(|s| {
+            let name = s.split_once('=').map_or(*s, |(name, _)| name);
+            !SET_BY_LAUNCHER
+                .iter()
+                .any(|own| own.eq_ignore_ascii_case(name))
+        })
+        .collect();
+    (!shown.is_empty()).then(|| format!("Test switch on: {}", shown.join(", ")))
+}
+
+/// `93978` as `93,978`.
+fn thousands(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Dedicated video memory as the System card shows it.
+pub fn vram_text(mib: u64) -> String {
+    match mib {
+        0 => "Unavailable".to_owned(),
+        1..=1023 => format!("{mib} MB"),
+        _ => format!("{:.0} GB", mib as f64 / 1024.0),
+    }
+}
+
+/// The System card's six rows.
+pub fn system_rows(
+    cpu: Option<String>,
+    gpu: Option<&GpuInfo>,
+    ram: String,
+    upscaler: UpscalerStatus,
+    cache: CacheStatus,
+) -> Vec<Row> {
+    let known = |text: Option<String>| match text {
+        Some(t) => (t, Tone::Body),
+        None => ("Unavailable".to_owned(), Tone::Muted),
+    };
+    let (cpu, cpu_tone) = known(cpu);
+    let (gpu_name, gpu_tone) = known(gpu.map(|g| g.name.clone()));
+    let vram = gpu.map_or(0, |g| g.vram_mib);
+    let vram_tone = if vram == 0 { Tone::Muted } else { Tone::Body };
+    let ram_tone = if ram == "Unavailable" {
+        Tone::Muted
+    } else {
+        Tone::Body
+    };
+    let (up, up_tone) = if upscaler.fsr_fg {
+        ("FSR + frame generation", Tone::Good)
+    } else if upscaler.fsr_upscaler {
+        ("FSR", Tone::Good)
+    } else if upscaler.dlss {
+        ("DLSS", Tone::Good)
+    } else {
+        ("Not installed", Tone::Muted)
+    };
+    let (shaders, shader_tone) = if cache.pipeline_blobs == 0 {
+        ("Empty · builds on first start".to_owned(), Tone::Muted)
+    } else {
+        (
+            format!("{} blobs", thousands(cache.pipeline_blobs)),
+            Tone::Body,
+        )
+    };
+    vec![
+        Row::new("CPU", cpu, cpu_tone),
+        Row::new("GPU", gpu_name, gpu_tone),
+        Row::new("VRAM", vram_text(vram), vram_tone),
+        Row::new("RAM", ram, ram_tone),
+        Row::new("Upscaler", up, up_tone),
+        Row::new("Shader cache", shaders, shader_tone),
+    ]
+}
+
+/// What a card shows: its title, text lines, and small buttons under them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CardContent {
+    pub title: String,
+    pub title_tone: Tone,
+    pub lines: Vec<(String, Tone)>,
+    pub buttons: Vec<String>,
+}
+
+/// Play time as the card shows it: `2 h 14 min`, `7 min`, `under a minute`.
+pub fn played_text(played: Duration) -> String {
+    let secs = played.as_secs();
+    let (h, m) = (secs / 3600, secs % 3600 / 60);
+    match (h, m) {
+        (0, 0) => "under a minute".to_owned(),
+        (0, m) => format!("{m} min"),
+        (h, m) => format!("{h} h {m} min"),
+    }
+}
+
+/// The Last session card. Before any game this run: a muted "No game played
+/// yet this time".
+pub fn session_card(summary: Option<&Summary>) -> CardContent {
+    let Some(s) = summary else {
+        return CardContent {
+            title: "Last session".to_owned(),
+            title_tone: Tone::Muted,
+            lines: vec![("No game played yet this time".to_owned(), Tone::Muted)],
+            buttons: Vec::new(),
+        };
+    };
+    let (tone, headline) = session::headline(s);
+    let (title, title_tone) = match tone {
+        session::Tone::Good => ("Last session", Tone::Muted),
+        session::Tone::Warn => ("Last session", Tone::Warn),
+        session::Tone::Bad => ("Last session ended badly", Tone::Bad),
+    };
+    let first = if let Exit::FailedToStart(_) = s.exit {
+        headline
+    } else {
+        let mut chars = headline.chars();
+        let headline: String = chars
+            .next()
+            .map(|c| c.to_lowercase().chain(chars).collect())
+            .unwrap_or_default();
+        let errors = match s.errors {
+            Some(1) => "1 error".to_owned(),
+            Some(n) => format!("{n} errors"),
+            None => "log unavailable".to_owned(),
+        };
+        format!("{} · {headline} · {errors}", played_text(s.played))
+    };
+    let mut lines = vec![(first, Tone::Body)];
+    if let Some(dump) = s.crash.as_ref().and_then(|p| p.file_name()) {
+        lines.push((
+            format!("Dump saved: {}", dump.to_string_lossy()),
+            Tone::Muted,
+        ));
+    }
+    if let Some(backup) = &s.backup {
+        let backup_tone = if backup.starts_with("Saves backed up") {
+            Tone::Good
+        } else if backup.starts_with("Backup FAILED") {
+            Tone::Bad
+        } else {
+            Tone::Muted
+        };
+        lines.push((backup.clone(), backup_tone));
+    }
+    let buttons = if tone == session::Tone::Bad {
+        vec!["Open log".to_owned(), "Zip logs".to_owned()]
+    } else {
+        Vec::new()
+    };
+    CardContent {
+        title: title.to_owned(),
+        title_tone,
+        lines,
+        buttons,
+    }
+}
+
+/// Debug-build command-line choices (ignored in release builds): `--scale
+/// <percent>` draws as if Windows were at that scaling, and `--demo-session
+/// clean|bad` fills the Last session card with a made-up summary.
+#[cfg(debug_assertions)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DebugArgs {
+    pub scale_percent: Option<u32>,
+    pub demo_session: Option<DemoSession>,
+}
+
+#[cfg(debug_assertions)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DemoSession {
+    Clean,
+    Bad,
+}
+
+/// Reads [`DebugArgs`] from the arguments after the program name; anything
+/// else is ignored. A scale outside 50..=400 is ignored.
+#[cfg(debug_assertions)]
+pub fn parse_debug_args(args: impl IntoIterator<Item = String>) -> DebugArgs {
+    let mut out = DebugArgs::default();
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--scale" => {
+                out.scale_percent = args
+                    .next()
+                    .and_then(|v| v.trim_end_matches('%').parse().ok())
+                    .filter(|p| (50..=400).contains(p));
+            }
+            "--demo-session" => {
+                out.demo_session = match args.next().as_deref() {
+                    Some("clean") => Some(DemoSession::Clean),
+                    Some("bad") => Some(DemoSession::Bad),
+                    _ => None,
+                };
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// A made-up summary for `--demo-session` (debug builds only).
+#[cfg(debug_assertions)]
+pub fn demo_summary(kind: DemoSession) -> Summary {
+    use std::path::PathBuf;
+    match kind {
+        DemoSession::Clean => Summary {
+            played: Duration::from_secs(2 * 3600 + 14 * 60),
+            exit: Exit::Clean,
+            errors: Some(0),
+            stalls: 0,
+            recovered: 0,
+            crash: None,
+            log: Some(PathBuf::from(r"logs\play-demo.log")),
+            backup: Some(r"Saves backed up to backups\saves\play-demo".to_owned()),
+        },
+        DemoSession::Bad => Summary {
+            played: Duration::from_secs(7 * 60 + 12),
+            exit: Exit::Code(1),
+            errors: Some(281),
+            stalls: 0,
+            recovered: 0,
+            crash: Some(PathBuf::from(r"logs\larp-1765500000-4242-77-0-crash.dmp")),
+            log: Some(PathBuf::from(r"logs\play-demo.log")),
+            backup: None,
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn notice_leaves_out_what_the_launcher_sets_and_joins_the_rest() {
+        assert_eq!(notice_text(&[]), None);
+        let only_own = ["LARP_LOG=debug".to_owned(), "larp_no_mods=0".to_owned()];
+        assert_eq!(notice_text(&only_own), None);
+        let mixed = [
+            "LARP_CACHE_DIR=x".to_owned(),
+            "LARP_D3D12_DRED=1".to_owned(),
+            "LARP_EXPOSURE=0.5".to_owned(),
+        ];
+        assert_eq!(
+            notice_text(&mixed).as_deref(),
+            Some("Test switch on: LARP_D3D12_DRED=1, LARP_EXPOSURE=0.5")
+        );
+    }
+
+    #[test]
+    fn system_rows_follow_the_reference_order_and_wording() {
+        let gpu = GpuInfo {
+            name: "AMD Radeon RX 9070 XT".to_owned(),
+            vendor_id: 0x1002,
+            vram_mib: 16_304,
+        };
+        let up = UpscalerStatus {
+            fsr_upscaler: true,
+            fsr_fg: true,
+            dlss: false,
+        };
+        let cache = CacheStatus {
+            pipeline_blobs: 93_978,
+            dstorage_mb: 10,
+        };
+        let rows = system_rows(
+            Some("AMD Ryzen 7 7800X3D".to_owned()),
+            Some(&gpu),
+            "48 GB DDR5".to_owned(),
+            up,
+            cache,
+        );
+        let text: Vec<(&str, &str)> = rows
+            .iter()
+            .map(|r| (r.label.as_str(), r.value.as_str()))
+            .collect();
+        assert_eq!(
+            text,
+            [
+                ("CPU", "AMD Ryzen 7 7800X3D"),
+                ("GPU", "AMD Radeon RX 9070 XT"),
+                ("VRAM", "16 GB"),
+                ("RAM", "48 GB DDR5"),
+                ("Upscaler", "FSR + frame generation"),
+                ("Shader cache", "93,978 blobs"),
+            ]
+        );
+        assert_eq!(rows[4].tone, Tone::Good);
+
+        let none = system_rows(
+            None,
+            None,
+            "Unavailable".to_owned(),
+            UpscalerStatus {
+                fsr_upscaler: false,
+                fsr_fg: false,
+                dlss: false,
+            },
+            CacheStatus {
+                pipeline_blobs: 0,
+                dstorage_mb: 0,
+            },
+        );
+        assert!(none.iter().all(|r| r.tone == Tone::Muted), "{none:?}");
+        assert_eq!(none[2].value, "Unavailable");
+        assert_eq!(thousands(7), "7");
+        assert_eq!(thousands(1_000), "1,000");
+        assert_eq!(thousands(1_234_567), "1,234,567");
+        assert_eq!(vram_text(512), "512 MB");
+    }
+
+    #[test]
+    fn session_card_before_any_game_and_after_clean_and_bad_ones() {
+        let empty = session_card(None);
+        assert_eq!(
+            empty.lines,
+            [("No game played yet this time".to_owned(), Tone::Muted)]
+        );
+        assert!(empty.buttons.is_empty());
+
+        let clean = Summary {
+            played: Duration::from_secs(2 * 3600 + 14 * 60 + 5),
+            exit: Exit::Clean,
+            errors: Some(0),
+            stalls: 0,
+            recovered: 0,
+            crash: None,
+            log: None,
+            backup: Some(r"Saves backed up to F:\b\play-1".to_owned()),
+        };
+        let card = session_card(Some(&clean));
+        assert_eq!(card.title, "Last session");
+        assert_eq!(card.lines[0].0, "2 h 14 min · closed normally · 0 errors");
+        assert_eq!(card.lines[1].1, Tone::Good);
+        assert!(card.buttons.is_empty());
+
+        let bad = Summary {
+            played: Duration::from_secs(7 * 60),
+            exit: Exit::Code(3),
+            errors: None,
+            crash: Some(PathBuf::from(r"logs\larp-1-2-3-0-crash.dmp")),
+            backup: None,
+            ..clean
+        };
+        let card = session_card(Some(&bad));
+        assert_eq!(card.title, "Last session ended badly");
+        assert_eq!(card.title_tone, Tone::Bad);
+        assert_eq!(card.lines[0].0, "7 min · crashed · log unavailable");
+        assert_eq!(card.lines[1].0, "Dump saved: larp-1-2-3-0-crash.dmp");
+        assert_eq!(card.buttons, ["Open log", "Zip logs"]);
+        assert_eq!(played_text(Duration::from_secs(59)), "under a minute");
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn debug_args_read_scale_and_demo_session_only() {
+        let args = |list: &[&str]| parse_debug_args(list.iter().map(|s| s.to_string()));
+        assert_eq!(args(&[]), DebugArgs::default());
+        assert_eq!(args(&["--scale", "150"]).scale_percent, Some(150));
+        assert_eq!(args(&["--scale", "150%"]).scale_percent, Some(150));
+        assert_eq!(args(&["--scale", "9000"]).scale_percent, None);
+        assert_eq!(args(&["--scale"]).scale_percent, None);
+        assert_eq!(
+            args(&["x", "--demo-session", "bad"]).demo_session,
+            Some(DemoSession::Bad)
+        );
+        assert_eq!(args(&["--demo-session", "maybe"]).demo_session, None);
+    }
+}

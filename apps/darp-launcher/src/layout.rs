@@ -12,10 +12,7 @@ impl Bounds {
     }
 }
 
-pub const CLIENT_WIDTH: i32 = 1080;
-pub const CLIENT_HEIGHT: i32 = 604;
-pub const MIN_WIDTH: i32 = 800;
-pub const MIN_HEIGHT: i32 = 520;
+use crate::ui::theme::{MIN_HEIGHT, MIN_WIDTH};
 
 pub struct Layout {
     controls: [(isize, Bounds); 24],
@@ -110,6 +107,7 @@ impl Layout {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::theme::{CLIENT_HEIGHT, CLIENT_WIDTH};
 
     #[test]
     fn hardware_and_footer_labels_fit_full_windows_text_lines() {
