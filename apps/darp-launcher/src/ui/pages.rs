@@ -6,7 +6,7 @@ use super::theme::{self as t, CLIENT_HEIGHT, CLIENT_WIDTH, MIN_HEIGHT, MIN_WIDTH
 use super::widgets::{
     ButtonId, InfoList, SetupChoice, SetupPath, TextStyle, Widget, WidgetId, WidgetKind,
 };
-use super::{CardContent, Model, PageId, RectF, Row, Tone, session_card};
+use super::{CardContent, Model, PageId, RectF, Row, Tone, refusal_card, session_card};
 
 /// Device pixels per reference unit (`theme`) for a client area of `client`
 /// device pixels at `dpi`.
@@ -153,8 +153,9 @@ fn settings_page(content: RectF, u: f32, model: &Model, out: &mut Vec<Widget>) {
 /// their place; then the page's message.
 fn tools_page(content: RectF, u: f32, model: &Model, out: &mut Vec<Widget>) {
     let above = if let Some(card) = &model.confirm {
-        let h = card_height(card, u).min(content.h).max(0.0);
-        let rect = RectF::new(content.x, content.y, content.w.min(t::LIST_MAX_W * u), h);
+        let w = content.w.min(t::LIST_MAX_W * u);
+        let h = card_height(card, w, u).min(content.h).max(0.0);
+        let rect = RectF::new(content.x, content.y, w, h);
         let buttons = card_buttons(card, rect, u);
         out.push(Widget::new(
             WidgetId::Confirm,
@@ -467,9 +468,13 @@ fn play(content: RectF, u: f32, model: &Model, out: &mut Vec<Widget>) {
             style: TextStyle::Status,
         },
     ));
-    let card = session_card(model.last_session.as_ref());
+    // A refused Play takes the card's place (`refusal_card`).
+    let card = match &model.refusal {
+        Some(text) => refusal_card(text),
+        None => session_card(model.last_session.as_ref()),
+    };
     let card_y = status.bottom() + t::GAP * u;
-    let card_h = card_height(&card, u)
+    let card_h = card_height(&card, left_w, u)
         .min(content.bottom() - card_y)
         .max(0.0);
     let card_rect = RectF::new(content.x, card_y, left_w, card_h);
@@ -496,7 +501,7 @@ fn card_buttons(card: &CardContent, rect: RectF, u: f32) -> Vec<Widget> {
         + u * (t::CARD_PAD_Y
             + t::CARD_TITLE_H
             + t::CARD_TITLE_GAP
-            + card.lines.len() as f32 * t::CARD_LINE_H
+            + card_rows(card, rect.w, u) * t::CARD_LINE_H
             + t::CHIP_GAP);
     let h = t::CHIP_H * u;
     let mut x = rect.x + t::CARD_PAD_X * u;
@@ -518,8 +523,31 @@ fn card_buttons(card: &CardContent, rect: RectF, u: f32) -> Vec<Widget> {
     out
 }
 
-/// The height a card needs for its title, lines and buttons.
-pub fn card_height(card: &CardContent, u: f32) -> f32 {
+/// A character's width at most, in ems of the card text, for counting the
+/// rows a wrapping card needs: wider than Barlow's average, so the count is
+/// never short (a row too many only leaves space).
+const WRAP_CHAR_EM: f32 = 0.62;
+
+/// The rows a card `w` wide gives its lines: one each, or for a wrapping
+/// card as many as each line's characters need at [`WRAP_CHAR_EM`].
+pub fn card_rows(card: &CardContent, w: f32, u: f32) -> f32 {
+    if !card.wrap {
+        return card.lines.len() as f32;
+    }
+    let inner = (w - 2.0 * t::CARD_PAD_X * u).max(1.0);
+    let per_char = t::CARD_TEXT_SIZE * WRAP_CHAR_EM * u;
+    card.lines
+        .iter()
+        .map(|(line, _)| {
+            (line.chars().count() as f32 * per_char / inner)
+                .ceil()
+                .max(1.0)
+        })
+        .sum()
+}
+
+/// The height a card `w` wide needs for its title, lines and buttons.
+pub fn card_height(card: &CardContent, w: f32, u: f32) -> f32 {
     let buttons = if card.buttons.is_empty() {
         0.0
     } else {
@@ -528,7 +556,7 @@ pub fn card_height(card: &CardContent, u: f32) -> f32 {
     u * (2.0 * t::CARD_PAD_Y
         + t::CARD_TITLE_H
         + t::CARD_TITLE_GAP
-        + card.lines.len() as f32 * t::CARD_LINE_H
+        + card_rows(card, w, u) * t::CARD_LINE_H
         + buttons)
 }
 
@@ -791,6 +819,38 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_refusal_takes_the_session_card_and_wraps_to_fit() {
+        let text = format!(
+            "Launch blocked: runtime is f51fab80… but runtime-sha256.txt pins 00000000…. \
+             The build folder changed without a promotion. {}",
+            r"F:\A very long folder name\that goes on and on\bin\larp.exe"
+        );
+        for (w, h, dpi) in [
+            (800.0, 520.0, 96.0),
+            (1080.0, 604.0, 96.0),
+            (1200.0, 780.0, 144.0),
+        ] {
+            let mut m = model(PageId::Play);
+            m.refusal = Some(text.clone());
+            let client = RectF::new(0.0, 0.0, w, h);
+            let widgets = layout_page(PageId::Play, client, dpi, &m);
+            let card = find(&widgets, WidgetId::LastSession);
+            let WidgetKind::Card(content) = &card.kind else {
+                panic!("{card:?}");
+            };
+            // The refusal, not the last session's summary or its buttons.
+            assert_eq!(content.title, "Play was blocked");
+            assert_eq!(content.lines[0].0, text);
+            assert!(!widgets.iter().any(|w| matches!(w.id, WidgetId::Button(_))));
+            // Tall enough for every row the message takes.
+            let u = unit(client, dpi);
+            let rows = card_rows(content, card.rect.w, u);
+            assert!(rows >= 2.0, "{w}x{h}: {rows}");
+            assert!((card.rect.h - card_height(content, card.rect.w, u)).abs() < 0.01);
         }
     }
 

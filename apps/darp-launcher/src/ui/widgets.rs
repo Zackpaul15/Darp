@@ -763,15 +763,28 @@ fn draw_card(p: &Painter, r: RectF, card: &CardContent) {
     p.clip(r);
     let inner = glass_title(p, r, &card.title, card.title_tone);
     let mut y = inner.y + (t::CARD_TITLE_H + t::CARD_TITLE_GAP) * u;
+    let style = Style::new(Font::Body, t::CARD_TEXT_SIZE * u);
     for (line, tone) in &card.lines {
         let h = t::CARD_LINE_H * u;
-        p.text(
-            line,
-            RectF::new(inner.x, y, inner.w, h),
-            Style::new(Font::Body, t::CARD_TEXT_SIZE * u),
-            tone_color(*tone),
-        );
-        y += h;
+        if card.wrap {
+            // As many rows as it takes; the layout made the card tall
+            // enough (`pages::card_rows`).
+            let used = p.paragraph(
+                line,
+                RectF::new(inner.x, y, inner.w, (inner.bottom() - y).max(h)),
+                style,
+                tone_color(*tone),
+            );
+            y += used.max(h);
+        } else {
+            p.text(
+                line,
+                RectF::new(inner.x, y, inner.w, h),
+                style,
+                tone_color(*tone),
+            );
+            y += h;
+        }
     }
     p.unclip();
 }

@@ -293,6 +293,7 @@ pub fn clear_confirm(plan: &ClearPlan) -> CardContent {
         title_tone: Tone::Warn,
         lines,
         buttons: vec![ButtonId::ClearConfirm, ButtonId::ClearCancel],
+        wrap: false,
     }
 }
 

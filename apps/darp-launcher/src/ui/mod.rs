@@ -180,6 +180,10 @@ pub struct Model {
     pub status: String,
     /// How the last game started from this launcher went; `None` before any.
     pub last_session: Option<Summary>,
+    /// Why the last press of Play started nothing (the pin check above all):
+    /// shown whole on the Last session card in its place until Play is
+    /// pressed again.
+    pub refusal: Option<String>,
     /// The Game settings page's seven ◀ ▶ rows (`content::quick_rows`).
     pub quick: Vec<content::QuickRow>,
     /// There is no `settings.ini` yet: the page says how one is made.
@@ -217,6 +221,7 @@ impl Model {
             notice: None,
             status: String::new(),
             last_session: None,
+            refusal: None,
             quick: Vec::new(),
             settings_missing: false,
             tools: Vec::new(),
@@ -389,6 +394,9 @@ pub struct CardContent {
     pub title_tone: Tone,
     pub lines: Vec<(String, Tone)>,
     pub buttons: Vec<ButtonId>,
+    /// Each line wraps onto as many rows as it needs; otherwise it takes one
+    /// row and is cut with an ellipsis.
+    pub wrap: bool,
 }
 
 /// Play time as the card shows it: `2 h 14 min`, `7 min`, `under a minute`.
@@ -412,6 +420,7 @@ pub fn session_card(summary: Option<&Summary>) -> CardContent {
             title_tone: Tone::Muted,
             lines: vec![("No game played yet this time".to_owned(), Tone::Muted)],
             buttons: Vec::new(),
+            wrap: false,
         };
     };
     let (tone, headline) = session::headline(s);
@@ -474,6 +483,19 @@ pub fn session_card(summary: Option<&Summary>) -> CardContent {
         title_tone,
         lines,
         buttons,
+        wrap: false,
+    }
+}
+
+/// The Last session card while Play is refused (`Model::refusal`): an error
+/// title and the whole message, wrapped, so a hash or a path is never cut.
+pub fn refusal_card(text: &str) -> CardContent {
+    CardContent {
+        title: "Play was blocked".to_owned(),
+        title_tone: Tone::Bad,
+        lines: vec![(text.to_owned(), Tone::Body)],
+        buttons: Vec::new(),
+        wrap: true,
     }
 }
 
@@ -734,6 +756,20 @@ mod tests {
             ["Zip logs", "Open dump folder"]
         );
         assert_eq!(played_text(Duration::from_secs(59)), "under a minute");
+    }
+
+    #[test]
+    fn a_refusal_card_carries_the_whole_message_as_an_error() {
+        let text = r"Launch blocked: cannot hash D:\Some very long folder\that goes on\bin\larp.exe: \
+                    Access is denied. (os error 5)";
+        let card = refusal_card(text);
+        assert_eq!(card.title, "Play was blocked");
+        assert_eq!(card.title_tone, Tone::Bad);
+        assert_eq!(card.lines, [(text.to_owned(), Tone::Body)]);
+        assert!(card.wrap, "the whole message is shown");
+        assert!(card.buttons.is_empty());
+        // The session cards and the confirmation keep one row a line.
+        assert!(!session_card(None).wrap);
     }
 
     #[test]

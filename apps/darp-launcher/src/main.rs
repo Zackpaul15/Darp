@@ -98,6 +98,8 @@ const CHECKING: &str = "Checking build…";
 const PLAYING: &str = "Playing — Darp will come back when the game closes";
 /// The line under Play while the saves are backed up after the game.
 const BACKING_UP: &str = "Backing up saves…";
+/// The line under Play when Play was refused; the card shows why.
+const BLOCKED: &str = "Play was blocked — see below";
 /// Play refused while the saves are backed up.
 const WAIT_BACKUP: &str = "Wait for the backup to finish";
 /// Play refused while Clear cache works.
@@ -1171,6 +1173,13 @@ fn game_exited(hwnd: HWND) {
     come_back(hwnd);
 }
 
+/// Play started nothing: the whole reason on the card, a short line under
+/// Play.
+fn refuse(ui: &mut Ui, text: String) {
+    ui.model.refusal = Some(text);
+    ui.model.status = BLOCKED.to_owned();
+}
+
 /// The launch thread is done: the Last session card, or why nothing was
 /// started; the cache as the game left it.
 fn launch_done(hwnd: HWND) {
@@ -1185,7 +1194,7 @@ fn launch_done(hwnd: HWND) {
     let refused = matches!(finished, Some(Finished::Refused(_)));
     with_ui(|ui| {
         match finished {
-            Some(Finished::Refused(text)) => ui.model.status = text,
+            Some(Finished::Refused(text)) => refuse(ui, text),
             Some(Finished::Played(summary)) => {
                 ui.model.last_session = Some(summary);
                 ui.model.status = play_status(game_dir.as_deref()).to_owned();
@@ -1570,6 +1579,8 @@ fn finish_session(
     events: &dyn Fn(GameEvent),
 ) -> session::Summary {
     let clean = exit == session::Exit::Clean;
+    // Nothing ran: the log is empty, and "0 errors" or Open log would mislead.
+    let log = log.filter(|_| !matches!(exit, session::Exit::FailedToStart(_)));
     let mut summary =
         session::summarize(&layout.logs_dir, log, pid.unwrap_or(0), exit, played, None);
     events(GameEvent::Exited { clean });
@@ -1595,27 +1606,32 @@ fn launch_game(hwnd: HWND) {
         with_ui(|ui| ui.model.status = text.to_owned());
         repaint(hwnd);
     };
+    let blocked = |text: &str| {
+        with_ui(|ui| refuse(ui, text.to_owned()));
+        repaint(hwnd);
+    };
     let setup = {
         let mut s = STATE.get().unwrap().lock().unwrap();
         if let Some(refusal) = play_refusal(s.phase, s.busy) {
             drop(s);
+            // A wait, not an error: the line under Play says it.
             status(refusal);
             return;
         }
         let Some(gd) = s.game_dir.clone() else {
             drop(s);
-            status("Please select your unpacked game folder first.");
+            blocked("Please select your unpacked game folder first.");
             return;
         };
         let game_exe = logic::game_exe_path(&gd);
         if !game_exe.is_file() {
             drop(s);
-            status("game_scarlett_master.exe not found in selected folder.");
+            blocked("game_scarlett_master.exe not found in selected folder.");
             return;
         }
         let Some(runtime_exe) = logic::runtime_exe_path(&s.layout.bin_dir) else {
             drop(s);
-            status("Darp runtime (darp-core.exe / larp.exe) is missing from this folder.");
+            blocked("Darp runtime (darp-core.exe / larp.exe) is missing from this folder.");
             return;
         };
         let auto_preset = s
@@ -1634,8 +1650,13 @@ fn launch_game(hwnd: HWND) {
     let (root, layout, runtime_exe, game_dir, auto_preset) = setup;
     let preset = preset.arg(auto_preset).to_owned();
     let input_mode = controls.arg().to_owned();
-    // Play after a close that waited for work: the user stays.
-    with_ui(|ui| ui.close_pending = false);
+    // Play after a close that waited for work: the user stays. An earlier
+    // refusal gives the card back to the last session.
+    with_ui(|ui| {
+        ui.close_pending = false;
+        ui.model.refusal = None;
+        show_focus(hwnd, ui);
+    });
     status(CHECKING);
     refresh_tools(hwnd);
 
@@ -2309,6 +2330,11 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_launch_says_so_briefly_under_play() {
+        assert_eq!(BLOCKED, "Play was blocked — see below");
+    }
+
+    #[test]
     fn window_messages_are_distinct() {
         let ids = [
             WM_LAUNCH_DONE,
@@ -2450,8 +2476,13 @@ mod tests {
                 Duration::from_secs(1),
                 &tell,
             );
+            let failed = matches!(exit, Exit::FailedToStart(_));
             assert_eq!((s.exit, s.backup), (exit, None));
             assert_eq!(*events.borrow(), [GameEvent::Exited { clean: false }]);
+            // Nothing ran: its empty log is not read, so no "0 errors".
+            if failed {
+                assert_eq!((s.log, s.errors), (None, None));
+            }
         }
         // No other backup was made.
         assert_eq!(logic::completed_snapshots(&layout.backups_dir).len(), 1);
@@ -2508,6 +2539,7 @@ mod tests {
             &tell,
         );
         assert!(matches!(s.exit, Exit::FailedToStart(_)), "{:?}", s.exit);
+        assert_eq!((s.log, s.errors), (None, None));
         assert_eq!(*events.borrow(), [GameEvent::Exited { clean: false }]);
         fs::remove_dir_all(&root).unwrap();
     }
