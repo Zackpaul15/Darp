@@ -16,6 +16,8 @@ mod env_rules;
 mod procs;
 #[allow(dead_code, reason = "called by the Clear cache button of a later task")]
 mod cache_clear;
+#[allow(dead_code, reason = "run_and_back_up and the Last session card of later tasks use it")]
+mod session;
 
 use std::ffi::OsStr;
 use std::fs::{self, File};
