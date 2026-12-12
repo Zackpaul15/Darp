@@ -7,6 +7,7 @@
 //! and PLAY are drawn letters ([`logo`]). The keyboard, the mouse and the
 //! controller ([`gamepad`]) share one focus model ([`focus`]).
 
+pub mod backdrop;
 pub mod background;
 pub mod d2d;
 pub mod focus;
@@ -14,6 +15,7 @@ pub mod gamepad;
 pub mod logo;
 pub mod pages;
 pub mod picture;
+pub mod text;
 pub mod theme;
 pub mod widgets;
 

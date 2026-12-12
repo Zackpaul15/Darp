@@ -4,7 +4,8 @@
 //! `pages::layout_page` makes them and tests them. The `draw` functions at the
 //! bottom paint them through [`Painter`].
 
-use super::d2d::{Align, Font, Painter, Style};
+use super::d2d::Painter;
+use super::text::{Align, Font, Style};
 use super::theme::{self as t, Rgba};
 use super::{CardContent, PageId, RectF, Row, Tone};
 
