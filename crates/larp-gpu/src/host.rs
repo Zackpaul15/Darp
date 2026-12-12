@@ -15118,6 +15118,7 @@ impl Meter {
         self.line_frames += 1;
         self.plots.frame();
         crate::overlay::perf::frame();
+        crate::marker::frame();
         crate::cardzones::frame();
         let elapsed = now.saturating_duration_since(self.since);
         if elapsed < std::time::Duration::from_secs(1) {
@@ -17566,7 +17567,7 @@ impl Host {
         }
         // Frame generation shows the frame itself, behind the frames it
         // generates before it, unless the frame is read back at once.
-        let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
+        let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame) || crate::marker::wanted(frame);
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
         // Streamline's frame generation (`crate::slfg`): the swap chain is
         // its own and generates at our present; larp's own stays out.
@@ -17643,7 +17644,10 @@ impl Host {
                     crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);
                 }
             }
-            let capture = crate::capture::wanted(frame)
+            // A capture's frame or a mark's (`crate::marker`): read back before
+            // the layer's panels are drawn over it.
+            let for_capture = crate::capture::wanted(frame);
+            let capture = (for_capture || crate::marker::wanted(frame))
                 .then(|| {
                     if drawn {
                         to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -17706,7 +17710,10 @@ impl Host {
                 retire(panel);
             }
             if let Some((buffer, footprint)) = capture {
-                crate::capture::save_read_back(frame, &buffer, &footprint);
+                if for_capture {
+                    crate::capture::save_read_back(frame, &buffer, &footprint);
+                }
+                crate::marker::save(frame, &buffer, &footprint);
             }
             {
                 let _zone = larp_tracy::zone!("swap chain Present");

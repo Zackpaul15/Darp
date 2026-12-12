@@ -62,6 +62,7 @@ pub mod fsr;
 mod fsrfg;
 mod mvfg;
 pub mod capture;
+mod marker;
 pub mod console;
 pub mod antilag;
 pub mod copyback;
