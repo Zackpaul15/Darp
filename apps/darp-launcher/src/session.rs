@@ -2,14 +2,20 @@
 //!
 //! Only the process this launcher started is looked at. Its id comes from the spawn
 //! ([`run_child`]), and a minidump belongs to it only when its name carries that id: other
-//! builds and sessions write dumps into the same logs folder, so a time window could attach
-//! another run's dump. The runtime's hang watchdog can write a `hang` dump and keep running,
-//! so a hang dump followed by a clean exit is a stall it recovered from, not a crash.
+//! builds and sessions write dumps into the same logs folder, so a time window alone could
+//! attach another run's dump. Windows reuses process ids, so the dump must also have been
+//! written during this session.
+//!
+//! The runtime keeps running after two kinds of dump: its hang watchdog writes a `hang` dump
+//! for a stall, and its panic hook writes a `panic` dump for every panic, caught ones
+//! included. Followed by a clean exit, those are a stall and an error it recovered from, not
+//! a crash. Only a `crash` dump (or any reason it does not know), or a non-zero exit code, is
+//! a bad end.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// How the started process ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,8 +32,19 @@ pub enum Exit {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Dump {
     pub path: PathBuf,
+    /// The unix time (seconds) in its name: when it was written.
+    pub unix: u64,
     /// Written by the hang watchdog (reason `hang`): a stall, not a crash.
     pub hang: bool,
+    /// Written by the panic hook (reason `panic`), also for a panic that was caught.
+    pub panic: bool,
+}
+
+impl Dump {
+    /// Neither `hang` nor `panic`: reason `crash`, or one Darp does not know.
+    pub fn is_crash(&self) -> bool {
+        !self.hang && !self.panic
+    }
 }
 
 /// What the Last session card shows.
@@ -37,9 +54,12 @@ pub struct Summary {
     pub exit: Exit,
     /// Lines with ` ERROR ` in the play log; `None` = "Log unavailable".
     pub errors: Option<usize>,
-    /// Hang dumps the started process wrote.
+    /// Hang dumps the started process wrote during the session.
     pub stalls: usize,
-    /// Its newest dump that is not a hang dump.
+    /// Panic dumps it wrote during the session.
+    pub recovered: usize,
+    /// The dump that shows the crash: its newest crash dump; with a non-zero exit and no
+    /// crash dump, its newest panic dump. `None` with no such dump.
     pub crash: Option<PathBuf>,
     /// The play log, when it could be read.
     pub log: Option<PathBuf>,
@@ -59,7 +79,8 @@ pub enum Tone {
 /// sequence number, in the name).
 ///
 /// A dump is a file named `larp-{unix}-{pid}-{tid}-{seq}-{reason}.dmp`, as the runtime's
-/// `larp-loader` names it; reason `hang` is a stall, any other reason a crash. A name that
+/// `larp-loader` names it; reason `hang` is a stall, `panic` a panic (perhaps caught), any
+/// other reason a crash. A name that
 /// does not parse, a folder, or a folder that cannot be read is skipped.
 pub fn dumps_for_pid(logs_dir: &Path, pid: u32) -> Vec<Dump> {
     let Ok(entries) = fs::read_dir(logs_dir) else {
@@ -74,7 +95,9 @@ pub fn dumps_for_pid(logs_dir: &Path, pid: u32) -> Vec<Dump> {
             (name.pid == pid).then(|| {
                 let dump = Dump {
                     path: e.path(),
+                    unix: name.unix,
                     hang: name.reason == "hang",
+                    panic: name.reason == "panic",
                 };
                 ((name.unix, name.seq), dump)
             })
@@ -156,9 +179,12 @@ fn strip_csi(log_text: &str) -> String {
 /// The summary of one run of process `pid`.
 ///
 /// The error count comes from `log` when it is given and can be read (`None` otherwise, and
-/// then `log` is not kept either). Stalls and the crash come from `pid`'s own dumps; none
-/// are looked for when the process never started, or `pid` is 0 (no process has id 0 but
-/// the idle process, so 0 stands for "not known").
+/// then `log` is not kept either). Stalls, recovered errors and the crash come from `pid`'s
+/// own dumps written during the session: a dump counts only when the unix time in its name
+/// is at least now - `played` - 5 s (whole seconds, rounded down), so an old dump of an
+/// earlier process that had the same id is not attached. No dumps are looked for when the
+/// process never started, or `pid` is 0 (no process has id 0 but the idle process, so 0
+/// stands for "not known").
 pub fn summarize(
     logs_dir: &Path,
     log: Option<&Path>,
@@ -167,6 +193,27 @@ pub fn summarize(
     played: Duration,
     backup: Option<String>,
 ) -> Summary {
+    // A clock before 1970 cuts nothing off.
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    summarize_at(logs_dir, log, pid, exit, played, backup, now)
+}
+
+/// How long before the start of the session a dump still counts: the spawn and the clock
+/// reads are not at the same instant, and a name's time is rounded down to the second.
+const START_SLACK: Duration = Duration::from_secs(5);
+
+/// [`summarize`] at `now` (time since the unix epoch).
+fn summarize_at(
+    logs_dir: &Path,
+    log: Option<&Path>,
+    pid: u32,
+    exit: Exit,
+    played: Duration,
+    backup: Option<String>,
+    now: Duration,
+) -> Summary {
     let read = log.and_then(|path| fs::read(path).ok().map(|bytes| (path, bytes)));
     let errors = read
         .as_ref()
@@ -174,19 +221,36 @@ pub fn summarize(
     let log = read.map(|(path, _)| path.to_path_buf());
 
     let started = pid != 0 && !matches!(exit, Exit::FailedToStart(_));
-    let dumps = if started {
+    let since = now
+        .saturating_sub(played)
+        .saturating_sub(START_SLACK)
+        .as_secs();
+    let dumps: Vec<Dump> = if started {
         dumps_for_pid(logs_dir, pid)
+            .into_iter()
+            .filter(|d| d.unix >= since)
+            .collect()
     } else {
         Vec::new()
     };
     let stalls = dumps.iter().filter(|d| d.hang).count();
-    let crash = dumps.into_iter().rev().find(|d| !d.hang).map(|d| d.path);
+    let recovered = dumps.iter().filter(|d| d.panic).count();
+    // Oldest first, so the last match is the newest.
+    let newest = |keep: fn(&Dump) -> bool| dumps.iter().rev().find(|d| keep(d));
+    let crash = newest(Dump::is_crash)
+        .or_else(|| {
+            matches!(exit, Exit::Code(_))
+                .then(|| newest(|d| d.panic))
+                .flatten()
+        })
+        .map(|d| d.path.clone());
 
     Summary {
         played,
         exit,
         errors,
         stalls,
+        recovered,
         crash,
         log,
         backup,
@@ -194,17 +258,27 @@ pub fn summarize(
 }
 
 /// The card's headline and its colour. A crash dump means "Crashed" whatever the exit
-/// code was.
+/// code was; after a clean exit, stalls and recovered errors make it a warning.
 pub fn headline(s: &Summary) -> (Tone, String) {
     match &s.exit {
         Exit::FailedToStart(e) => (Tone::Bad, format!("Could not start: {e}")),
         _ if s.crash.is_some() => (Tone::Bad, "Crashed".to_string()),
         Exit::Code(n) => (Tone::Bad, format!("Closed with code {n}")),
-        Exit::Clean if s.stalls == 0 => (Tone::Good, "Closed normally".to_string()),
-        Exit::Clean => (
-            Tone::Warn,
-            format!("Stalled and recovered ({}), then closed normally", s.stalls),
-        ),
+        Exit::Clean => match (s.stalls, s.recovered) {
+            (0, 0) => (Tone::Good, "Closed normally".to_string()),
+            (h, 0) => (
+                Tone::Warn,
+                format!("Stalled and recovered ({h}), then closed normally"),
+            ),
+            (0, p) => (
+                Tone::Warn,
+                format!("Recovered from an error ({p}), then closed normally"),
+            ),
+            (h, p) => (
+                Tone::Warn,
+                format!("Stalled ({h}) and recovered from an error ({p}), then closed normally"),
+            ),
+        },
     }
 }
 
@@ -249,12 +323,31 @@ mod tests {
         path
     }
 
-    fn summary(exit: Exit, stalls: usize, crash: Option<PathBuf>) -> Summary {
+    fn now_unix() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    }
+
+    /// A dump of `pid` written `ago` seconds before now.
+    fn dump(dir: &Path, ago: u64, pid: u32, seq: u32, reason: &str) -> PathBuf {
+        let unix = now_unix() - ago;
+        touch(dir, &format!("larp-{unix}-{pid}-100-{seq}-{reason}.dmp"))
+    }
+
+    /// [`summarize`] with no log or backup, after a 10-minute session.
+    fn after(dir: &Path, pid: u32, exit: Exit) -> Summary {
+        summarize(dir, None, pid, exit, Duration::from_secs(600), None)
+    }
+
+    fn summary(exit: Exit, stalls: usize, recovered: usize, crash: Option<PathBuf>) -> Summary {
         Summary {
             played: Duration::from_secs(60),
             exit,
             errors: Some(0),
             stalls,
+            recovered,
             crash,
             log: None,
             backup: None,
@@ -283,8 +376,9 @@ mod tests {
     fn dumps_match_only_this_pid() {
         let dir = scratch("pid");
         let hang = touch(&dir, "larp-1765500000-9428-100-0-hang.dmp");
-        let crash = touch(&dir, "larp-1765500100-9428-101-1-crash.dmp");
-        let test = touch(&dir, "larp-1765500200-9428-102-2-crash-test.dmp");
+        let panic = touch(&dir, "larp-1765500050-9428-100-1-panic.dmp");
+        let crash = touch(&dir, "larp-1765500100-9428-101-2-crash.dmp");
+        let test = touch(&dir, "larp-1765500200-9428-102-3-crash-test.dmp");
         touch(&dir, "larp-1765500000-1234-100-0-crash.dmp");
         touch(&dir, "larp-1765500000-94280-100-0-crash.dmp");
         touch(&dir, "larp-1765500000-19428-100-0-crash.dmp");
@@ -305,22 +399,19 @@ mod tests {
         // A folder named like a dump is not a dump.
         fs::create_dir(dir.join("larp-1765500300-9428-103-3-crash.dmp")).unwrap();
 
-        let got = dumps_for_pid(&dir, 9428);
+        let d = |path: PathBuf, unix: u64, hang: bool, panic: bool| Dump {
+            path,
+            unix,
+            hang,
+            panic,
+        };
         assert_eq!(
-            got,
+            dumps_for_pid(&dir, 9428),
             vec![
-                Dump {
-                    path: hang,
-                    hang: true
-                },
-                Dump {
-                    path: crash,
-                    hang: false
-                },
-                Dump {
-                    path: test,
-                    hang: false
-                },
+                d(hang, 1765500000, true, false),
+                d(panic, 1765500050, false, true),
+                d(crash, 1765500100, false, false),
+                d(test, 1765500200, false, false),
             ]
         );
         assert_eq!(dumps_for_pid(&dir, 1234).len(), 1);
@@ -343,18 +434,10 @@ mod tests {
     #[test]
     fn hang_then_clean_is_stalled_and_recovered() {
         let dir = scratch("hang");
-        touch(&dir, "larp-1765500000-9428-100-0-hang.dmp");
-        touch(&dir, "larp-1765500050-1234-100-0-crash.dmp");
-        let s = summarize(
-            &dir,
-            None,
-            9428,
-            Exit::Clean,
-            Duration::from_secs(600),
-            None,
-        );
-        assert_eq!(s.stalls, 1);
-        assert_eq!(s.crash, None);
+        dump(&dir, 300, 9428, 0, "hang");
+        dump(&dir, 250, 1234, 0, "crash");
+        let s = after(&dir, 9428, Exit::Clean);
+        assert_eq!((s.stalls, s.recovered, s.crash.clone()), (1, 0, None));
         assert_eq!(
             headline(&s),
             (
@@ -363,15 +446,8 @@ mod tests {
             )
         );
 
-        touch(&dir, "larp-1765500100-9428-100-1-hang.dmp");
-        let s = summarize(
-            &dir,
-            None,
-            9428,
-            Exit::Clean,
-            Duration::from_secs(600),
-            None,
-        );
+        dump(&dir, 200, 9428, 1, "hang");
+        let s = after(&dir, 9428, Exit::Clean);
         assert_eq!(s.stalls, 2);
         assert_eq!(
             headline(&s).1,
@@ -379,41 +455,157 @@ mod tests {
         );
 
         // Nothing of this process: closed normally.
-        let s = summarize(
-            &dir,
-            None,
-            5555,
-            Exit::Clean,
-            Duration::from_secs(600),
-            None,
-        );
-        assert_eq!((s.stalls, s.crash.clone()), (0, None));
+        let s = after(&dir, 5555, Exit::Clean);
+        assert_eq!((s.stalls, s.recovered, s.crash.clone()), (0, 0, None));
         assert_eq!(headline(&s), (Tone::Good, "Closed normally".to_string()));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn caught_panic_then_clean_is_recovered() {
+        let dir = scratch("panic");
+        dump(&dir, 300, 9428, 0, "panic");
+        let s = after(&dir, 9428, Exit::Clean);
+        assert_eq!((s.stalls, s.recovered, s.crash.clone()), (0, 1, None));
+        assert_eq!(
+            headline(&s),
+            (
+                Tone::Warn,
+                "Recovered from an error (1), then closed normally".to_string()
+            )
+        );
+
+        dump(&dir, 200, 9428, 1, "panic");
+        dump(&dir, 100, 9428, 2, "hang");
+        let s = after(&dir, 9428, Exit::Clean);
+        assert_eq!((s.stalls, s.recovered, s.crash.clone()), (1, 2, None));
+        assert_eq!(
+            headline(&s),
+            (
+                Tone::Warn,
+                "Stalled (1) and recovered from an error (2), then closed normally".to_string()
+            )
+        );
         fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn crash_dump_is_bad() {
         let dir = scratch("crash");
-        touch(&dir, "larp-1765500000-9428-100-0-hang.dmp");
-        touch(&dir, "larp-1765500100-9428-100-1-panic.dmp");
-        let newest = touch(&dir, "larp-1765500100-9428-100-2-crash.dmp");
+        dump(&dir, 300, 9428, 0, "hang");
+        let crash = dump(&dir, 200, 9428, 1, "crash");
+        // A panic dump newer than the crash dump does not replace it.
+        dump(&dir, 100, 9428, 2, "panic");
         // Exit code 0 and a crash dump: still a crash.
-        let s = summarize(&dir, None, 9428, Exit::Clean, Duration::from_secs(5), None);
-        assert_eq!(s.stalls, 1);
-        assert_eq!(s.crash, Some(newest.clone()));
+        let s = after(&dir, 9428, Exit::Clean);
+        assert_eq!((s.stalls, s.recovered), (1, 1));
+        assert_eq!(s.crash, Some(crash.clone()));
         assert_eq!(headline(&s), (Tone::Bad, "Crashed".to_string()));
         // A crash dump wins over the code.
-        let s = summarize(
+        let s = after(&dir, 9428, Exit::Code(-1073741819));
+        assert_eq!(s.crash, Some(crash.clone()));
+        assert_eq!(headline(&s), (Tone::Bad, "Crashed".to_string()));
+        // Of two crash dumps, the newest.
+        let newest = dump(&dir, 50, 9428, 3, "crash");
+        assert_eq!(after(&dir, 9428, Exit::Clean).crash, Some(newest));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_unknown_reason_is_a_crash() {
+        let dir = scratch("unknown");
+        let busy = dump(&dir, 100, 9428, 0, "busy");
+        let s = after(&dir, 9428, Exit::Clean);
+        assert_eq!((s.stalls, s.recovered), (0, 0));
+        assert_eq!(s.crash, Some(busy));
+        assert_eq!(headline(&s), (Tone::Bad, "Crashed".to_string()));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_bad_exit_points_at_its_crash_dump_then_its_panic_dump() {
+        let dir = scratch("badexit");
+        // No dump, or hang dumps only: the code.
+        let s = after(&dir, 9428, Exit::Code(3));
+        assert_eq!(s.crash, None);
+        assert_eq!(headline(&s), (Tone::Bad, "Closed with code 3".to_string()));
+        dump(&dir, 400, 9428, 0, "hang");
+        let s = after(&dir, 9428, Exit::Code(3));
+        assert_eq!((s.stalls, s.crash.clone()), (1, None));
+        assert_eq!(headline(&s), (Tone::Bad, "Closed with code 3".to_string()));
+        // Panic dumps only: the newest one, and "Crashed".
+        dump(&dir, 300, 9428, 1, "panic");
+        let panic = dump(&dir, 250, 9428, 2, "panic");
+        let s = after(&dir, 9428, Exit::Code(3));
+        assert_eq!((s.recovered, s.crash.clone()), (2, Some(panic.clone())));
+        assert_eq!(headline(&s), (Tone::Bad, "Crashed".to_string()));
+        // The same dumps with a clean exit: recovered, no crash.
+        let s = after(&dir, 9428, Exit::Clean);
+        assert_eq!(s.crash, None);
+        assert_eq!(headline(&s).0, Tone::Warn);
+        // A crash dump wins over a newer panic dump.
+        let crash = dump(&dir, 280, 9428, 3, "crash");
+        let s = after(&dir, 9428, Exit::Code(3));
+        assert_eq!(s.crash, Some(crash));
+        assert_eq!(headline(&s), (Tone::Bad, "Crashed".to_string()));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_old_dump_with_a_reused_pid_is_ignored() {
+        let dir = scratch("reused");
+        // Same pid, written long before this 10-minute session began.
+        dump(&dir, 10_000, 9428, 0, "crash");
+        dump(&dir, 9_000, 9428, 1, "hang");
+        dump(&dir, 8_000, 9428, 2, "panic");
+        let s = after(&dir, 9428, Exit::Clean);
+        assert_eq!((s.stalls, s.recovered, s.crash.clone()), (0, 0, None));
+        assert_eq!(headline(&s), (Tone::Good, "Closed normally".to_string()));
+        assert_eq!(
+            headline(&after(&dir, 9428, Exit::Code(3))).1,
+            "Closed with code 3"
+        );
+        // Same pid, within the session: used.
+        let crash = dump(&dir, 300, 9428, 0, "crash");
+        let s = after(&dir, 9428, Exit::Clean);
+        assert_eq!(
+            (s.stalls, s.recovered, s.crash.clone()),
+            (0, 0, Some(crash))
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_session_starts_five_seconds_before_now_minus_played() {
+        let dir = scratch("edge");
+        // Now 10_000 s, played 100 s: dumps from 9_895 on count.
+        touch(&dir, "larp-9894-9428-100-0-crash.dmp");
+        let at = |exit| {
+            summarize_at(
+                &dir,
+                None,
+                9428,
+                exit,
+                Duration::from_secs(100),
+                None,
+                Duration::from_millis(10_000_900),
+            )
+        };
+        assert_eq!(at(Exit::Clean).crash, None);
+        touch(&dir, "larp-9895-9428-100-1-hang.dmp");
+        let s = at(Exit::Clean);
+        assert_eq!((s.stalls, s.crash), (1, None));
+        // A clock before 1970, or a session longer than the clock: nothing is cut off.
+        let s = summarize_at(
             &dir,
             None,
             9428,
-            Exit::Code(-1073741819),
-            Duration::from_secs(5),
+            Exit::Clean,
+            Duration::from_secs(20_000),
             None,
+            Duration::from_secs(10_000),
         );
-        assert_eq!(s.crash, Some(newest));
-        assert_eq!(headline(&s), (Tone::Bad, "Crashed".to_string()));
+        assert_eq!((s.stalls, s.crash.is_some()), (1, true));
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -458,13 +650,14 @@ mod tests {
     #[test]
     fn no_process_means_no_dumps() {
         let dir = scratch("nopid");
-        touch(&dir, "larp-1765500000-0-100-0-crash.dmp");
-        let s = summarize(&dir, None, 0, Exit::Clean, Duration::ZERO, None);
+        dump(&dir, 10, 0, 0, "crash");
+        let s = after(&dir, 0, Exit::Clean);
         assert_eq!(s.crash, None);
         let failed = Exit::FailedToStart("not found".into());
-        touch(&dir, "larp-1765500000-77-100-0-crash.dmp");
-        let s = summarize(&dir, None, 77, failed.clone(), Duration::ZERO, None);
-        assert_eq!((s.stalls, s.crash.clone()), (0, None));
+        dump(&dir, 10, 77, 0, "crash");
+        dump(&dir, 10, 77, 1, "panic");
+        let s = after(&dir, 77, failed);
+        assert_eq!((s.stalls, s.recovered, s.crash.clone()), (0, 0, None));
         assert_eq!(
             headline(&s),
             (Tone::Bad, "Could not start: not found".to_string())
@@ -474,33 +667,56 @@ mod tests {
 
     #[test]
     fn headlines() {
-        assert_eq!(
-            headline(&summary(Exit::Clean, 0, None)),
-            (Tone::Good, "Closed normally".into())
-        );
-        assert_eq!(
-            headline(&summary(Exit::Clean, 3, None)),
+        let cases = [
             (
+                summary(Exit::Clean, 0, 0, None),
+                Tone::Good,
+                "Closed normally",
+            ),
+            (
+                summary(Exit::Clean, 3, 0, None),
                 Tone::Warn,
-                "Stalled and recovered (3), then closed normally".into()
-            )
-        );
-        assert_eq!(
-            headline(&summary(Exit::Code(3), 0, None)),
-            (Tone::Bad, "Closed with code 3".into())
-        );
-        assert_eq!(
-            headline(&summary(Exit::Code(3), 2, None)),
-            (Tone::Bad, "Closed with code 3".into())
-        );
-        assert_eq!(
-            headline(&summary(Exit::Clean, 0, Some(PathBuf::from("x.dmp")))),
-            (Tone::Bad, "Crashed".into())
-        );
-        assert_eq!(
-            headline(&summary(Exit::FailedToStart("e".into()), 0, None)),
-            (Tone::Bad, "Could not start: e".into())
-        );
+                "Stalled and recovered (3), then closed normally",
+            ),
+            (
+                summary(Exit::Clean, 0, 2, None),
+                Tone::Warn,
+                "Recovered from an error (2), then closed normally",
+            ),
+            (
+                summary(Exit::Clean, 3, 2, None),
+                Tone::Warn,
+                "Stalled (3) and recovered from an error (2), then closed normally",
+            ),
+            (
+                summary(Exit::Code(3), 0, 0, None),
+                Tone::Bad,
+                "Closed with code 3",
+            ),
+            (
+                summary(Exit::Code(3), 2, 1, None),
+                Tone::Bad,
+                "Closed with code 3",
+            ),
+            (
+                summary(Exit::Clean, 0, 0, Some(PathBuf::from("x.dmp"))),
+                Tone::Bad,
+                "Crashed",
+            ),
+            (
+                summary(Exit::Code(3), 1, 1, Some(PathBuf::from("x.dmp"))),
+                Tone::Bad,
+                "Crashed",
+            ),
+            (
+                summary(Exit::FailedToStart("e".into()), 0, 0, None),
+                Tone::Bad,
+                "Could not start: e",
+            ),
+        ];
+        for (s, tone, text) in cases {
+            assert_eq!(headline(&s), (tone, text.to_string()), "{s:?}");
+        }
     }
 
     #[test]
