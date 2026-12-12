@@ -680,6 +680,9 @@ impl Painter<'_> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Painted {
     Done,
+    /// No render target could be made: nothing was drawn, so the caller
+    /// paints the window some other way (it has no background brush).
+    NotDrawn,
     /// The device was lost and the target dropped: paint again.
     Again,
 }
@@ -736,7 +739,7 @@ impl Renderer {
         if self.target.is_none() {
             match self.create_target(hwnd, w, h) {
                 Ok(target) => self.target = Some(target),
-                Err(_) => return Painted::Done,
+                Err(_) => return Painted::NotDrawn,
             }
         }
         let Some(target) = self.target.as_mut() else {

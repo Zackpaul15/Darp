@@ -151,10 +151,11 @@ pub struct Model {
     pub focus: Option<widgets::WidgetId>,
 }
 
-/// The variables the launcher sets on the game itself (`run_and_back_up`). The
-/// notice leaves them out: a value of the user's for one of them never reaches
-/// the game, so it is not a test switch the game runs with.
-pub const SET_BY_LAUNCHER: [&str; 12] = [
+/// The variables the launcher always sets on the game itself
+/// (`run_and_back_up`). The notice leaves them out: a value of the user's for
+/// one of them never reaches the game, so it is not a test switch the game
+/// runs with.
+pub const SET_BY_LAUNCHER: [&str; 10] = [
     "LARP_CACHE_DIR",
     "LARP_DATA_DIR",
     "LARP_DLSS_PATH",
@@ -165,19 +166,35 @@ pub const SET_BY_LAUNCHER: [&str; 12] = [
     "LARP_DISPLAY_MODE",
     "LARP_PIPELINE_WAIT_MS",
     "LARP_LOG",
-    "LARP_CONTROLS_INI",
-    "LARP_MFG_UNLOCKER",
 ];
 
+/// Set by the launcher only when the user has not set it non-empty
+/// (`logic::mfg_unlocker_env`): a value of the user's reaches the game.
+const MFG_UNLOCKER: &str = "LARP_MFG_UNLOCKER";
+
+/// Set by the launcher only when `<root>\controls.ini` is a file: otherwise a
+/// value of the user's reaches the game.
+const CONTROLS_INI: &str = "LARP_CONTROLS_INI";
+
 /// The notice for `switches` (`env_rules::test_switches`, `NAME=value`):
-/// `Test switch on: A=1, B=2` without the [`SET_BY_LAUNCHER`] names (any
-/// case); `None` when nothing is left.
-pub fn notice_text(switches: &[String]) -> Option<String> {
+/// `Test switch on: A=1, B=2` with only the switches the game would run with
+/// (names in any case), or `None` when there are none. Left out are the
+/// [`SET_BY_LAUNCHER`] names, `LARP_MFG_UNLOCKER` when it is blank (the
+/// launcher then sets it), and `LARP_CONTROLS_INI` when `controls_ini_exists`
+/// (`<root>\controls.ini` is a file, so the launcher sets it; read once at
+/// start).
+pub fn notice_text(switches: &[String], controls_ini_exists: bool) -> Option<String> {
     let shown: Vec<&str> = switches
         .iter()
         .map(String::as_str)
         .filter(|s| {
-            let name = s.split_once('=').map_or(*s, |(name, _)| name);
+            let (name, value) = s.split_once('=').unwrap_or((s, ""));
+            if name.eq_ignore_ascii_case(MFG_UNLOCKER) {
+                return !value.trim().is_empty();
+            }
+            if name.eq_ignore_ascii_case(CONTROLS_INI) {
+                return !controls_ini_exists;
+            }
             !SET_BY_LAUNCHER
                 .iter()
                 .any(|own| own.eq_ignore_ascii_case(name))
@@ -417,17 +434,61 @@ mod tests {
 
     #[test]
     fn notice_leaves_out_what_the_launcher_sets_and_joins_the_rest() {
-        assert_eq!(notice_text(&[]), None);
+        assert_eq!(notice_text(&[], false), None);
         let only_own = ["LARP_LOG=debug".to_owned(), "larp_no_mods=0".to_owned()];
-        assert_eq!(notice_text(&only_own), None);
+        assert_eq!(notice_text(&only_own, false), None);
+        assert_eq!(notice_text(&only_own, true), None);
         let mixed = [
             "LARP_CACHE_DIR=x".to_owned(),
             "LARP_D3D12_DRED=1".to_owned(),
             "LARP_EXPOSURE=0.5".to_owned(),
         ];
         assert_eq!(
-            notice_text(&mixed).as_deref(),
+            notice_text(&mixed, false).as_deref(),
             Some("Test switch on: LARP_D3D12_DRED=1, LARP_EXPOSURE=0.5")
+        );
+    }
+
+    #[test]
+    fn notice_shows_mfg_unlocker_when_the_user_set_it() {
+        // The launcher leaves a non-empty value alone (`mfg_unlocker_env`).
+        for set in ["LARP_MFG_UNLOCKER=1", "larp_mfg_unlocker= 0 "] {
+            assert_eq!(
+                notice_text(&[set.to_owned()], true).as_deref(),
+                Some(format!("Test switch on: {set}").as_str())
+            );
+        }
+        // Blank: the launcher sets its own value, so the user's never reaches the game.
+        for blank in ["LARP_MFG_UNLOCKER=", "LARP_MFG_UNLOCKER=   "] {
+            assert_eq!(notice_text(&[blank.to_owned()], false), None);
+        }
+    }
+
+    #[test]
+    fn notice_shows_controls_ini_only_without_a_controls_ini_file() {
+        let set = ["LARP_CONTROLS_INI=pads\\mine.ini".to_owned()];
+        assert_eq!(
+            notice_text(&set, false).as_deref(),
+            Some("Test switch on: LARP_CONTROLS_INI=pads\\mine.ini")
+        );
+        // `<root>\controls.ini` is a file: the launcher points the game at it.
+        assert_eq!(notice_text(&set, true), None);
+    }
+
+    #[test]
+    fn notice_still_hides_the_ten_the_launcher_always_sets() {
+        for name in SET_BY_LAUNCHER {
+            for exists in [false, true] {
+                assert_eq!(notice_text(&[format!("{name}=x")], exists), None, "{name}");
+            }
+        }
+        let with_other = [
+            "LARP_PIPELINE_WAIT_MS=0".to_owned(),
+            "LARP_D3D12_DRED=1".to_owned(),
+        ];
+        assert_eq!(
+            notice_text(&with_other, false).as_deref(),
+            Some("Test switch on: LARP_D3D12_DRED=1")
         );
     }
 

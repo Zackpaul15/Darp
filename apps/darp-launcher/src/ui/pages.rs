@@ -283,10 +283,13 @@ mod tests {
             .unwrap_or_else(|| panic!("no {id:?} in {widgets:#?}"))
     }
 
-    const SIZES: [(f32, f32, f32); 4] = [
+    const SIZES: [(f32, f32, f32); 5] = [
         (1080.0, 604.0, 96.0),
         (800.0, 520.0, 96.0),
         (1620.0, 906.0, 144.0),
+        // The real minimum at 150 %: 800×520 DIPs.
+        (1200.0, 780.0, 144.0),
+        // Smaller than Windows allows at 150 %: the worst case.
         (800.0, 520.0, 144.0),
     ];
 
@@ -333,43 +336,47 @@ mod tests {
 
     #[test]
     fn pages_fit_at_min_size_150_percent() {
-        let client = RectF::new(0.0, 0.0, 800.0, 520.0);
-        let content = content_rect(client);
-        let column = column_rect(client);
-        assert!(column.right() <= content.x);
-        for page in PageId::ALL {
-            let widgets = layout_page(page, client, 144.0, &model(page));
-            assert!(widgets.len() > 6, "{page:?} has a page");
-            for w in &widgets {
-                let area = if w.in_column() { column } else { content };
-                assert!(area.contains(&w.rect), "{page:?}: {w:#?} outside {area:?}");
-                assert!(w.rect.w > 0.0 && w.rect.h > 0.0, "{page:?}: {w:?} is empty");
-            }
-            let interactive: Vec<&Widget> = widgets.iter().filter(|w| w.interactive()).collect();
-            for (i, a) in interactive.iter().enumerate() {
-                for b in &interactive[i + 1..] {
-                    assert!(!a.rect.overlaps(&b.rect), "{page:?}: {a:?} overlaps {b:?}");
+        // The real 150 % minimum (1200×780) and the smaller worst case.
+        for (width, height, dpi) in [(1200.0, 780.0, 144.0), (800.0, 520.0, 144.0)] {
+            let client = RectF::new(0.0, 0.0, width, height);
+            let content = content_rect(client);
+            let column = column_rect(client);
+            assert!(column.right() <= content.x);
+            for page in PageId::ALL {
+                let widgets = layout_page(page, client, dpi, &model(page));
+                assert!(widgets.len() > 6, "{page:?} has a page");
+                for w in &widgets {
+                    let area = if w.in_column() { column } else { content };
+                    assert!(area.contains(&w.rect), "{page:?}: {w:#?} outside {area:?}");
+                    assert!(w.rect.w > 0.0 && w.rect.h > 0.0, "{page:?}: {w:?} is empty");
+                }
+                let interactive: Vec<&Widget> =
+                    widgets.iter().filter(|w| w.interactive()).collect();
+                for (i, a) in interactive.iter().enumerate() {
+                    for b in &interactive[i + 1..] {
+                        assert!(!a.rect.overlaps(&b.rect), "{page:?}: {a:?} overlaps {b:?}");
+                    }
+                }
+                for w in &widgets {
+                    if let WidgetKind::InfoList(list) = &w.kind {
+                        assert!(list.visible <= list.rows.len());
+                        assert_eq!(list.scroll_needed, list.visible < list.rows.len());
+                    }
                 }
             }
-            for w in &widgets {
-                if let WidgetKind::InfoList(list) = &w.kind {
-                    assert!(list.visible <= list.rows.len());
-                    assert_eq!(list.scroll_needed, list.visible < list.rows.len());
-                }
-            }
+            let settings = layout_page(
+                PageId::GameSettings,
+                client,
+                dpi,
+                &model(PageId::GameSettings),
+            );
+            assert!(
+                settings
+                    .iter()
+                    .any(|w| w.id == WidgetId::List(PageId::GameSettings)),
+                "the Game settings page has its settings list"
+            );
         }
-        let settings = layout_page(
-            PageId::GameSettings,
-            client,
-            144.0,
-            &model(PageId::GameSettings),
-        );
-        assert!(
-            settings
-                .iter()
-                .any(|w| w.id == WidgetId::List(PageId::GameSettings)),
-            "the Game settings page has its settings list"
-        );
     }
 
     #[test]

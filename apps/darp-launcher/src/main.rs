@@ -881,7 +881,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 ui.renderer.as_mut().map(|r| r.paint(hwnd, &ui.model, dpi))
             })
             .flatten();
-            if painted.is_none() {
+            if matches!(painted, None | Some(ui::d2d::Painted::NotDrawn)) {
                 // No Direct2D: at least the background colour, not garbage.
                 let brush = STATE
                     .get()
@@ -1235,6 +1235,8 @@ fn main() {
     // Sharp at any scaling: every size is worked out for the monitor's DPI.
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     let root = darp_root();
+    // The launcher sets LARP_CONTROLS_INI on the game only when this file exists.
+    let controls_ini_exists = root.join("controls.ini").is_file();
     let local_fonts = fonts::LocalFonts::load();
     let layout = logic::Layout::detect(&root);
     let gpu = probe_gpu();
@@ -1299,7 +1301,7 @@ fn main() {
     let model = ui::Model {
         version: logic::DARP_VERSION.to_owned(),
         system: Vec::new(),
-        notice: ui::notice_text(&switches),
+        notice: ui::notice_text(&switches, controls_ini_exists),
         status: String::new(),
         last_session: demo_session,
         quick: Vec::new(),
