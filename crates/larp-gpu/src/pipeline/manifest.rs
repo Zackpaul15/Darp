@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, and this switch
 /// itself.
-const RUNTIME_ONLY: [&str; 19] = [
+const RUNTIME_ONLY: [&str; 20] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -71,6 +71,11 @@ const RUNTIME_ONLY: [&str; 19] = [
     "LARP_STACKS",
     "LARP_STACKS_AT_KILL",
     "LARP_TITLE_WATCHDOG",
+    // The recording threads' priority (`larp-gpu` `list`): raising them
+    // changes when lists are recorded, never what a pipeline's description
+    // is, so an `=ab` A/B run keeps the manifest (and its A/B segments
+    // really do alternate instead of invalidating it).
+    "LARP_OPT_RECORD_PRIORITY",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
@@ -709,7 +714,13 @@ mod tests {
     fn changing_tracy_settings_reuses_the_warm_manifest() {
         let base = parts();
         let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
-        for (key, value) in [("LARP_TRACY_FINE", "1"), ("LARP_TRACY_WAIT", "10")] {
+        for (key, value) in [
+            ("LARP_TRACY_FINE", "1"),
+            ("LARP_TRACY_WAIT", "10"),
+            ("LARP_OPT_RECORD_PRIORITY", "1"),
+            ("LARP_OPT_RECORD_PRIORITY", "ab"),
+            ("LARP_OPT_RECORD_PRIORITY", "0"),
+        ] {
             let mut recording = base.clone();
             recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
             let entries = decode(&bytes, &recording.identity())
