@@ -9,9 +9,10 @@
 //! layer's own panels are drawn over it. A small panel at the top says the
 //! mark was taken.
 //!
-//! The pictures go to `logs\marks` two folders above the executable
-//! (beside the play logs of a build under `runtime\builds\<name>`); the
-//! mark's line names its file. No switch moves them (the fork adds no
+//! The pictures go to `logs\marks` beside the play logs: the `logs` folder
+//! beside the executable's own folder (a release package, `bin\darp-core.exe`
+//! and `logs`), else the one a folder further up (a build under
+//! `runtime\builds\<name>`, `runtime\logs`); the mark's line names its file. No switch moves them (the fork adds no
 //! environment switches). They hold the title's picture: never in Git.
 //!
 //! The camera is the last one read where the title's upscaler dispatch was
@@ -90,14 +91,21 @@ fn camera_text(seen: Option<([[f32; 4]; 4], u64)>, now: u64) -> String {
     }
 }
 
-/// The folder the pictures go to: `logs\marks` two folders above `exe`.
-fn folder_of(exe: Option<&Path>) -> Option<PathBuf> {
-    Some(exe?.parent()?.parent()?.parent()?.join("logs").join("marks"))
+/// The folder the pictures go to: `marks` in the play logs' folder. That is the
+/// `logs` beside `exe`'s own folder when it is there (`is_dir`; a release package
+/// holds `bin\darp-core.exe` and `logs` side by side), else the `logs` a folder
+/// further up when that one is there (a build under `runtime\builds\<name>`),
+/// else the first: never a folder above the package's own.
+fn folder_of(exe: Option<&Path>, is_dir: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+    let root = exe?.parent()?.parent()?;
+    let near = root.join("logs");
+    let far = root.parent().map(|up| up.join("logs")).filter(|far| !is_dir(&near) && is_dir(far));
+    Some(far.unwrap_or(near).join("marks"))
 }
 
 fn folder() -> Option<&'static PathBuf> {
     static FOLDER: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
-    FOLDER.get_or_init(|| folder_of(std::env::current_exe().ok().as_deref())).as_ref()
+    FOLDER.get_or_init(|| folder_of(std::env::current_exe().ok().as_deref(), Path::is_dir)).as_ref()
 }
 
 /// A picture's file name: the time in seconds since 1970 and the mark's
@@ -236,11 +244,30 @@ mod tests {
     }
 
     #[test]
-    fn the_folder_is_logs_marks_two_above_the_executable() {
+    fn the_folder_is_marks_in_the_play_logs_folder() {
+        let there = |dirs: &'static [&'static str]| move |p: &Path| dirs.iter().any(|d| Path::new(d) == p);
+
+        // A build under `runtime\builds\<name>`: the logs are a folder further up.
         let exe = Path::new(r"F:\port\runtime\builds\v1\larp.exe");
-        assert_eq!(folder_of(Some(exe)), Some(PathBuf::from(r"F:\port\runtime\logs\marks")));
-        assert_eq!(folder_of(None), None);
-        assert_eq!(folder_of(Some(Path::new("larp.exe"))), None);
+        assert_eq!(
+            folder_of(Some(exe), there(&[r"F:\port\runtime\logs"])),
+            Some(PathBuf::from(r"F:\port\runtime\logs\marks"))
+        );
+
+        // A release package: `logs` is beside `bin`, and nothing above the package is used,
+        // also when a `logs` folder happens to be there.
+        let exe = Path::new(r"C:\Darp\bin\darp-core.exe");
+        assert_eq!(folder_of(Some(exe), there(&[r"C:\Darp\logs"])), Some(PathBuf::from(r"C:\Darp\logs\marks")));
+        assert_eq!(
+            folder_of(Some(exe), there(&[r"C:\Darp\logs", r"C:\logs"])),
+            Some(PathBuf::from(r"C:\Darp\logs\marks"))
+        );
+
+        // Neither folder there yet: the package's own.
+        assert_eq!(folder_of(Some(exe), there(&[])), Some(PathBuf::from(r"C:\Darp\logs\marks")));
+
+        assert_eq!(folder_of(None, there(&[])), None);
+        assert_eq!(folder_of(Some(Path::new("larp.exe")), there(&[])), None);
     }
 
     #[test]
