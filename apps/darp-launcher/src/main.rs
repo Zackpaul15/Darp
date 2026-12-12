@@ -12,6 +12,8 @@ mod settings_table;
 mod settings_file;
 #[allow(dead_code, reason = "read by the settings pages and the main page of later tasks")]
 mod env_rules;
+#[allow(dead_code, reason = "called before saving settings, clearing the cache and backing up")]
+mod procs;
 
 use std::ffi::OsStr;
 use std::fs::{self, File};
