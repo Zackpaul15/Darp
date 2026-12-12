@@ -59,6 +59,12 @@ set "LARP_FSR_PATH=%LARP_ROOT%\bin\fsr"
 set "LARP_SHADER_REPLACE=%LARP_ROOT%\bin\shader-replace"
 set "LARP_CONTROLS_INI=%LARP_ROOT%\controls.ini"
 set "LARP_NO_MODS=1"
+rem An MFG Unlocker DLL in Darp's folder is not loaded unasked. Set LARP_MFG_UNLOCKER
+rem yourself, or turn "MFG Unlocker" on in the F10 menu, and that choice is used.
+if not defined LARP_MFG_UNLOCKER (
+    set "LARP_MFG_UNLOCKER=0"
+    findstr /s /r /i /c:"^ *mfg_unlocker *= *1" "%LARP_DATA_DIR%\menu_style.ini" >nul 2>&1 && set "LARP_MFG_UNLOCKER="
+)
 set "LARP_DISPLAY_MODE=borderless"
 set "LARP_PIPELINE_WAIT_MS=8"
 set "LARP_LOG=info"

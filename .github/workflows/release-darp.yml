@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release version label (e.g. v1.2.4-darp.3)'
+        description: 'Release version label (e.g. v1.3.1-darp.1)'
         required: true
-        default: 'v1.2.4-darp.3'
+        default: 'v1.3.1-darp.1'
 
 permissions:
   contents: write
@@ -45,7 +45,7 @@ jobs:
           $stage = Join-Path $env:RUNNER_TEMP "Darp-$tag-windows-x64"
           $binDir = Join-Path $stage 'bin'
           $toolsDir = Join-Path $stage 'tools'
-          foreach ($d in @($stage, $binDir, $toolsDir, "$binDir\fsr", "$binDir\dlss", "$stage\cache", "$stage\data", "$stage\logs", "$stage\mods")) {
+          foreach ($d in @($stage, $binDir, $toolsDir, "$binDir\fsr", "$binDir\dlss", "$binDir\xess", "$stage\cache", "$stage\data", "$stage\logs", "$stage\mods")) {
               New-Item -ItemType Directory -Force -Path $d | Out-Null
           }
           Copy-Item -Force 'target\release\Darp.exe' "$stage\Darp.exe"
@@ -76,6 +76,12 @@ jobs:
               ''
               'NVIDIA users: run tools\2-Fix-NVIDIA-ShaderHeap-RunAsAdmin.bat once as Administrator.'
           ) | Set-Content -Path "$binDir\dlss\README-DLSS.txt" -Encoding ASCII
+          @(
+              'Drop Intel XeSS 2.x into this folder to enable the XeSS upscaler choice in the F10 menu:'
+              '  - libxess.dll'
+              ''
+              'XeSS works on any DirectX 12 card. Without the file the choice falls back to the next upscaler.'
+          ) | Set-Content -Path "$binDir\xess\README-XESS.txt" -Encoding ASCII
           Copy-Item -Force 'docs\controls.example.ini' "$stage\controls.example.ini"
           Copy-Item -Force 'tools\install-fsr.ps1' "$toolsDir\install-fsr.ps1"
           Copy-Item -Force 'tools\darp-benchmark.ps1' "$toolsDir\darp-benchmark.ps1"

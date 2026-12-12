@@ -12,7 +12,7 @@ pub const VRAM_SERIES_X_FLOOR_MIB: u64 = 14_000;
 pub const DEFAULT_KEEP_LOGS: usize = 20;
 pub const DEFAULT_KEEP_DUMPS: usize = 5;
 pub const DEFAULT_KEEP_SNAPSHOTS: usize = 10;
-pub const DARP_VERSION: &str = "v1.2.4-darp.4";
+pub const DARP_VERSION: &str = "v1.3.1-darp.1";
 pub const RELEASES_API_URL: &str = "https://api.github.com/repos/Zackpaul15/Darp/releases/latest";
 pub const RELEASES_WEB_URL: &str = "https://github.com/Zackpaul15/Darp/releases/latest";
 
@@ -235,6 +235,39 @@ impl Layout {
             default_game_dir: None,
         }
     }
+}
+
+/// Whether the F10 menu's "MFG Unlocker" start option is on for any title under
+/// `data_dir`: `<data_dir>\<title id>\menu_style.ini` holds `mfg_unlocker = 1`
+/// (the file's last line for the key counts, as `larp run` reads it).
+pub fn mfg_unlocker_chosen(data_dir: &Path) -> bool {
+    let Ok(titles) = fs::read_dir(data_dir) else { return false };
+    titles.flatten().any(|title| {
+        let Ok(bytes) = fs::read(title.path().join("menu_style.ini")) else { return false };
+        let text = match bytes.as_slice() {
+            [0xFF, 0xFE, rest @ ..] => {
+                let units: Vec<u16> = rest.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+                String::from_utf16_lossy(&units)
+            }
+            _ => String::from_utf8_lossy(&bytes).into_owned(),
+        };
+        text.lines()
+            .filter_map(|l| l.split_once('='))
+            .filter(|(k, v)| k.trim().trim_start_matches('\u{FEFF}') == "mfg_unlocker" && !v.trim().is_empty())
+            .last()
+            .is_some_and(|(_, v)| v.trim() == "1")
+    })
+}
+
+/// What `Darp.exe` gives the runtime as `LARP_MFG_UNLOCKER`, if anything. Upstream
+/// v1.3.x loads an MFG Unlocker DLL it finds in its own folder without being asked
+/// (`LARP_NO_MODS` does not gate that); `0` keeps it out. But `0` also fixes the
+/// built-in unlocker off and makes `larp run` pass over the F10 menu's choice, so it
+/// is given only when nobody asked for the unlocker: not when the variable is already
+/// set (`inherited`, blank counts as unset), and not when the menu's option is on.
+pub fn mfg_unlocker_env(inherited: Option<&std::ffi::OsStr>, data_dir: &Path) -> Option<&'static str> {
+    let set_by_user = inherited.is_some_and(|v| !v.to_string_lossy().trim().is_empty());
+    (!set_by_user && !mfg_unlocker_chosen(data_dir)).then_some("0")
 }
 
 pub fn prune_logs_and_dumps(logs_dir: &Path) {
@@ -542,6 +575,44 @@ mod tests {
         assert_eq!(status.pipeline_blobs, 2);
         assert_eq!(status.dstorage_mb, 2);
         assert!(status.summary().contains("2 pipeline blobs"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mfg_unlocker_is_kept_out_unless_someone_asked_for_it() {
+        let dir = std::env::temp_dir().join(format!("darp-launcher-mfg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let title = dir.join("7952987A");
+        fs::create_dir_all(&title).unwrap();
+        let off = std::ffi::OsStr::new("0");
+        let blank = std::ffi::OsStr::new("  ");
+
+        // No data folder, no menu file, or the key absent: nobody asked.
+        assert_eq!(mfg_unlocker_env(None, &dir.join("missing")), Some("0"));
+        assert_eq!(mfg_unlocker_env(None, &dir), Some("0"));
+        fs::write(title.join("menu_style.ini"), "perf_overlay = full\nprompts = xbox\n").unwrap();
+        assert_eq!(mfg_unlocker_env(None, &dir), Some("0"));
+        assert_eq!(mfg_unlocker_env(Some(blank), &dir), Some("0"));
+
+        // The F10 menu's option is on: the choice is left to `larp run`.
+        fs::write(title.join("menu_style.ini"), "prompts = xbox\r\nmfg_unlocker = 1\r\n").unwrap();
+        assert!(mfg_unlocker_chosen(&dir));
+        assert_eq!(mfg_unlocker_env(None, &dir), None);
+
+        // The file's last line for the key counts.
+        fs::write(title.join("menu_style.ini"), "mfg_unlocker = 1\nmfg_unlocker = 0\n").unwrap();
+        assert_eq!(mfg_unlocker_env(None, &dir), Some("0"));
+
+        // A file saved as UTF-16 with a byte order mark is read too.
+        let mut wide = vec![0xFF, 0xFE];
+        wide.extend("mfg_unlocker = 1\r\n".encode_utf16().flat_map(u16::to_le_bytes));
+        fs::write(title.join("menu_style.ini"), wide).unwrap();
+        assert!(mfg_unlocker_chosen(&dir));
+
+        // A variable the user set themselves is never replaced.
+        fs::write(title.join("menu_style.ini"), "prompts = xbox\n").unwrap();
+        assert_eq!(mfg_unlocker_env(Some(off), &dir), None);
 
         let _ = fs::remove_dir_all(&dir);
     }

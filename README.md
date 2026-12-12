@@ -2,7 +2,7 @@
 
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 
-**Darp** is a Windows D3D12 Xbox Series compatibility layer forked from **[LarpCity (`larpcity/larp`)](https://github.com/larpcity/larp)** (`v1.2.4-amd`), focused on smooth AMD FSR 4.0 / DLSS frame-generation pacing, AVX2 stereo audio DSP, crash/hang diagnostics, and fast shader-cache iteration — with **zero new permanent environment switches**.
+**Darp** is a Windows D3D12 Xbox Series compatibility layer forked from **[LarpCity (`larpcity/larp`)](https://github.com/larpcity/larp)** (currently based on `v1.3.1-amd-rc.4`), focused on smooth AMD FSR 4.0 / DLSS frame-generation pacing, AVX2 stereo audio DSP, crash/hang diagnostics, and fast shader-cache iteration — with **zero new permanent environment switches**.
 
 > **This repository contains no game files, code, or assets.** You must supply your own copy of the title. Darp is not affiliated with or endorsed by the title's developer or publisher.
 
@@ -78,7 +78,7 @@ cd Darp
 
 - **Live In-Game Menu (`F10`):** Resolution, upscaler & scale, frame generation, HDR10 / exposure, controls editor, and 11-language UI localisation.
 - **Inputs & Camera:** Direct 1:1 mouse camera, Raw Input, world-map mouse, first-person toggle (`F7`), keyboard driving, and native DualSense / DualShock 4 HID (USB & Bluetooth) with keycap/button prompts.
-- **Diagnostics:** Royal Purple dark-glass perf overlay (`F9`: `Mini` / `Medium` / `Full`), sanitized log packager (`Darp.exe` → **Zip Logs** or `bin\darp-core.exe zip-logs`), and crash/hang `.dmp` minidumps in `logs\`.
+- **Diagnostics:** Royal Purple dark-glass perf overlay (`F9`: `Mini` / `Medium` / `Full`), moment marker (`F11`: log line + screenshot in `logs\marks\`), sanitized log packager (`Darp.exe` → **Zip Logs** or `bin\darp-core.exe zip-logs`), and crash/hang `.dmp` minidumps in `logs\`.
 
 | Guide | What It Covers |
 |---|---|
@@ -101,6 +101,7 @@ Darp evolved through measured, telemetry-gated iterations on AMD Ryzen 7 7800X3D
 4. **Harvesting ReVIctory's Best Subsystems + Fast Caching:** Ported and adversarially QC-hardened ReVIctory's crash/panic/hang `.dmp` minidumps and AVX2+FMA stereo/512-frame DSP convolution reverb (`0.119 ms/block`), then built an opt-in read-only sibling DXIL blob cache (`~1.6 min` cold starts vs 15–25 min).
 5. **FSR 4.0, Dedicated Present Queue & Async Compute ACEs:** Brought up native FSR `4.1.2` ML upscaling + FSR `4.0.2` 2x Frame Generation on RDNA 4, isolated an on-screen `22.5 / 10.9 ms` display pacing split (`94.8%` `MBDC_swing10`) caused by `Kept` frames stalling behind Frame `N+1` on `queues[GRAPHICS]`, and solved it at the root with a dedicated high-priority D3D12 `present_queue` (`94.8% → 3.3%`) followed by Async Compute FSR FG on AMD ACEs (**`94.8% → 1.4%`**, a **`67.7×`** reduction in display judder with `0.000%` steady-state `>50 ms`).
 6. **Standalone `Darp` Releases & Native GUI Launcher:** Packaged everything into **Darp** with a Zero-Config AMD Auto-Tuner, native Windows 11 dark-mode **`Darp.exe`** GUI launcher (auto VRAM preset + rotating save backups + log retention), upstream AMD fixes (PR #3251 SSR rounding & PR #3535 sparse-tile unmap wait), sanitized community benchmarking (`darp-benchmark.ps1`), and automated Windows x64 GitHub Releases.
+7. **`v1.3.1-amd-rc.4` Rebase (`v1.3.1-darp.1`):** Moved to upstream's v1.3.1 AMD release candidate (379 upstream commits, reviewed by area), which brings `F10` rows for HDR, field of view, film grain, lens flares and vignette, a "Recommend settings" action, and an optional weather fix. On top of it Darp adds an `F11` marker (a log line plus a full-size screenshot of the moment), paints the `F10` menu off the present path (no more stalls while using the menu), offers Intel XeSS as an upscaler choice (bring your own `bin\xess\libxess.dll`), fixes the mip layout of thick 3D textures (clouds), and no longer loads an MFG Unlocker DLL found in its folder unless you ask for it.
 
 ---
 
@@ -108,7 +109,7 @@ Darp evolved through measured, telemetry-gated iterations on AMD Ryzen 7 7800X3D
 
 Darp stands on the shoulders of the upstream compatibility-layer community:
 
-- **[LarpCity (`larpcity/larp`)](https://github.com/larpcity/larp)** (`GPL-3.0-or-later`) — upstream base (`v1.2.4-amd`, `15c6efc`) and community contributors for the core runtime, AMD RDNA fixes, hot-PSO residency, UI/HUDLess FG, and input stack.
+- **[LarpCity (`larpcity/larp`)](https://github.com/larpcity/larp)** (`GPL-3.0-or-later`) — upstream base (`v1.3.1-amd-rc.4`, `2554c23`) and community contributors for the core runtime, AMD RDNA fixes, hot-PSO residency, UI/HUDLess FG, and input stack.
 - **ReVIctory** (`GPL-3.0-or-later`) — upstream source for the ported crash/hang minidump writer (`minidump.rs`) and AVX2+FMA stereo/512-frame DSP convolution reverb (`dsp/convolve.rs`).
 - **CNF (`larp` commit `1c2a608`, `GPL-3.0-or-later`)** — original `larp` base.
 - **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and contributors (`GPL-3.0-or-later`).
