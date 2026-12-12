@@ -589,6 +589,17 @@ impl Renderer {
         })
     }
 
+    /// Draws `picture` from the next paint on, with the same cover fit and
+    /// tint; `None`: the purple gradient, as when the picture did not
+    /// decode (R40: the owner's picture, or the built-in one again).
+    pub fn set_picture(&mut self, picture: Option<Image>) {
+        self.picture = picture;
+        if let Some(target) = self.target.as_mut() {
+            target.picture = None;
+            target.backdrop = None;
+        }
+    }
+
     /// The window's client area changed size.
     pub fn resize(&mut self, width: u32, height: u32) {
         if let Some(target) = &self.target {

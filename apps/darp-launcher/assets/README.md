@@ -6,10 +6,8 @@ compiled with the Windows SDK's `rc.exe`).
 
 | File | What it is | Source | Licence |
 | --- | --- | --- | --- |
-| `fonts/BarlowCondensed-Bold.ttf` | Barlow Condensed Bold, version 1.408 | The Barlow project, <https://github.com/jpt/barlow> | SIL Open Font License 1.1, `fonts/BarlowCondensed-OFL.txt` |
 | `fonts/BarlowSemiCondensed-Medium.ttf` | Barlow Semi Condensed Medium, version 1.408 | The Barlow project, <https://github.com/jpt/barlow> | SIL Open Font License 1.1, `fonts/BarlowSemiCondensed-OFL.txt` |
-| `fonts/BarlowSemiCondensed-SemiBold.ttf` | Barlow Semi Condensed SemiBold, version 1.408 | The Barlow project, <https://github.com/jpt/barlow> | SIL Open Font License 1.1, `fonts/BarlowSemiCondensed-OFL.txt` |
-| `fonts/BarlowCondensed-OFL.txt`, `fonts/BarlowSemiCondensed-OFL.txt` | The fonts' licence text | Shipped with the fonts | - |
+| `fonts/BarlowSemiCondensed-OFL.txt` | The font's licence text | Shipped with the font | - |
 | `fonts/SquadaOne-Regular.ttf` | Squada One Regular, version 1.001 | Google Fonts, <https://github.com/google/fonts> (`ofl/squadaone`) | SIL Open Font License 1.1, `fonts/SquadaOne-OFL.txt` |
 | `fonts/SquadaOne-OFL.txt` | Squada One's licence text (`OFL.txt` in `ofl/squadaone`, renamed) | Shipped with the font | - |
 | `background.jpg` | The launcher's background picture, 1672×941, sRGB JPEG (quality 86, no metadata) | Darp's own artwork, made by the project owner with Codex; owner approved shipping it with Darp on 2026-12-12. | All rights reserved by the project owner; shipped with Darp |
@@ -18,6 +16,13 @@ compiled with the Windows SDK's `rc.exe`).
 
 The DARP and PLAY letters are not a font or a file here: they are Darp's own
 drawn shapes, as path data in `src/ui/logo.rs`.
+
+The window draws its text with DirectWrite (`src/ui/text.rs`): Squada One for
+labels and Barlow Semi Condensed Medium for sentences and values. The other
+Barlow faces the old window used (Barlow Condensed Bold, Barlow Semi
+Condensed SemiBold) and their licence copy were removed when its controls
+went (Task 11). The icon's "D" was drawn once in Barlow Condensed Bold; the
+icon is a picture and holds no font.
 
 ## The fonts
 

@@ -4,6 +4,7 @@
 //! `pages::layout_page` makes them and tests them. The `draw` functions at the
 //! bottom paint them through [`Painter`].
 
+use super::content::ToolId;
 use super::d2d::Painter;
 use super::text::{Align, Font, Style};
 use super::theme::{self as t, Rgba};
@@ -26,12 +27,34 @@ pub enum WidgetId {
     List(PageId),
     /// A small button (a chip in a card, or a page's button).
     Button(ButtonId),
-    /// A setting's ◀ value ▶ row, by its `settings_table` key.
-    #[allow(
-        dead_code,
-        reason = "the Game settings page (Task 11) lays out these rows"
-    )]
+    /// A Game settings ◀ value ▶ row, by its `settings_table` key.
     Setting(&'static str),
+    /// A Setup ◀ value ▶ row.
+    Choice(SetupChoice),
+    /// A Setup row naming a file or folder, with its buttons.
+    Path(SetupPath),
+    /// A Tools row.
+    Tool(ToolId),
+    /// The line under the Game settings box.
+    Caption,
+    /// The page's last message (a result, a refusal).
+    Message,
+    /// The Clear cache confirmation.
+    Confirm,
+}
+
+/// The Setup page's ◀ ▶ rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SetupChoice {
+    Preset,
+    Controls,
+}
+
+/// The Setup page's file and folder rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SetupPath {
+    GameFolder,
+    Background,
 }
 
 /// What a small button does.
@@ -39,17 +62,50 @@ pub enum WidgetId {
 pub enum ButtonId {
     OpenLog,
     ZipLogs,
+    /// Setup: choose the game folder.
+    Browse,
+    /// Setup: choose a background picture (R40).
+    ChooseBackground,
+    /// Setup: back to the built-in picture.
+    DefaultBackground,
+    /// The Clear cache confirmation's buttons.
+    ClearConfirm,
+    ClearCancel,
 }
 
 impl ButtonId {
     /// Every button, for the test that measures their labels.
     #[cfg(test)]
-    pub const ALL: [ButtonId; 2] = [ButtonId::OpenLog, ButtonId::ZipLogs];
+    pub const ALL: [ButtonId; 7] = [
+        ButtonId::OpenLog,
+        ButtonId::ZipLogs,
+        ButtonId::Browse,
+        ButtonId::ChooseBackground,
+        ButtonId::DefaultBackground,
+        ButtonId::ClearConfirm,
+        ButtonId::ClearCancel,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             ButtonId::OpenLog => "Open log",
             ButtonId::ZipLogs => "Zip logs",
+            ButtonId::Browse => "Browse",
+            ButtonId::ChooseBackground => "Choose…",
+            ButtonId::DefaultBackground => "Use default",
+            ButtonId::ClearConfirm => "Clear cache",
+            ButtonId::ClearCancel => "Cancel",
+        }
+    }
+
+    /// Its width in units: its label at `theme::CHIP_SIZE` and at least 10
+    /// units each side (`chip_labels_fit_their_width` measures each).
+    pub fn width(self) -> f32 {
+        match self {
+            ButtonId::OpenLog | ButtonId::ZipLogs => t::CHIP_W,
+            ButtonId::Browse | ButtonId::ClearCancel => 64.0,
+            ButtonId::ChooseBackground => 70.0,
+            ButtonId::DefaultBackground | ButtonId::ClearConfirm => 84.0,
         }
     }
 }
@@ -62,6 +118,10 @@ pub enum TextStyle {
     Version,
     /// The line under Play.
     Status,
+    /// A quiet line under a box.
+    Caption,
+    /// A page's message, in its tone.
+    Message(Tone),
 }
 
 /// A titled glass box listing label/value rows, cut to the rows that fit.
@@ -98,19 +158,42 @@ pub enum WidgetKind {
     /// [`WidgetKind::Button`]s of their own, laid out inside it.
     Card(CardContent),
     InfoList(InfoList),
-    /// A small rounded button (`theme::CHIP_W` wide).
+    /// A small rounded button (`ButtonId::width` wide).
     Button {
         label: String,
     },
+    /// A glass box with its title; its rows are widgets of their own.
+    Glass {
+        title: String,
+    },
     /// A setting changed with ◀ ▶ (Left/Right step it rather than moving
-    /// the focus).
-    #[allow(
-        dead_code,
-        reason = "the Game settings page (Task 11) lays out these rows"
-    )]
-    Stepper {
+    /// the focus). Not `enabled`: shown only, a step does nothing. A `note`
+    /// is a line under it, in its tone.
+    ArrowRow {
         label: String,
         value: String,
+        note: Option<(String, Tone)>,
+        enabled: bool,
+        /// A hairline under it (not the box's last row).
+        line: bool,
+    },
+    /// A Tools row: icon, label, and its note on the right. `busy`: its
+    /// work runs; shown dimmed, a press does nothing.
+    ToolRow {
+        tool: ToolId,
+        label: String,
+        note: String,
+        busy: bool,
+        line: bool,
+    },
+    /// A Setup row naming a folder or file; its buttons are widgets of
+    /// their own at its right.
+    PathRow {
+        label: String,
+        value: String,
+        /// Device pixels at its right kept for its buttons.
+        reserve: f32,
+        line: bool,
     },
 }
 
@@ -126,6 +209,8 @@ pub struct Widget {
     /// How far the mouse-hover highlight has faded in, 0..=1
     /// (`Model::hover`).
     pub hover: f32,
+    /// How far the pressed look has faded in, 0..=1 (`Model::pressed`).
+    pub press: f32,
 }
 
 impl Widget {
@@ -136,6 +221,7 @@ impl Widget {
             kind,
             focused: false,
             hover: 0.0,
+            press: 0.0,
         }
     }
 
@@ -147,7 +233,8 @@ impl Widget {
             WidgetKind::Tab { .. }
                 | WidgetKind::PlayButton { .. }
                 | WidgetKind::Button { .. }
-                | WidgetKind::Stepper { .. }
+                | WidgetKind::ArrowRow { .. }
+                | WidgetKind::ToolRow { .. }
         )
     }
 
@@ -185,6 +272,7 @@ pub fn backdrop_parts(widgets: &[Widget]) -> Vec<(WidgetId, RectF)> {
                 WidgetKind::Panel
                     | WidgetKind::Card(_)
                     | WidgetKind::InfoList(_)
+                    | WidgetKind::Glass { .. }
                     | WidgetKind::PlayButton { enabled: true }
             )
         })
@@ -202,7 +290,12 @@ pub fn draw_backdrop(p: &Painter, widgets: &[Widget]) {
     }
     let glass: Vec<RectF> = widgets
         .iter()
-        .filter(|w| matches!(w.kind, WidgetKind::Card(_) | WidgetKind::InfoList(_)))
+        .filter(|w| {
+            matches!(
+                w.kind,
+                WidgetKind::Card(_) | WidgetKind::InfoList(_) | WidgetKind::Glass { .. }
+            )
+        })
         .map(|w| w.rect)
         .collect();
     if !glass.is_empty() {
@@ -237,11 +330,7 @@ pub fn draw_all(p: &Painter, widgets: &[Widget]) {
 /// An accent ring just outside the focused widget, following its corners.
 fn draw_focus_ring(p: &Painter, w: &Widget) {
     let u = p.u;
-    let radius = match w.kind {
-        WidgetKind::Tab { .. } => t::TAB_RADIUS * u,
-        WidgetKind::Button { .. } => w.rect.h / 2.0,
-        _ => t::GLASS_RADIUS * u,
-    };
+    let radius = corner_radius(w, u);
     let gap = t::FOCUS_GAP * u;
     p.stroke_round(
         w.rect.inset(-gap),
@@ -251,7 +340,31 @@ fn draw_focus_ring(p: &Painter, w: &Widget) {
     );
 }
 
+/// The radius of `w`'s corners, for its focus ring and pressed look.
+fn corner_radius(w: &Widget, u: f32) -> f32 {
+    match w.kind {
+        WidgetKind::Tab { .. } => t::TAB_RADIUS * u,
+        WidgetKind::Button { .. } => w.rect.h / 2.0,
+        WidgetKind::ArrowRow { .. } | WidgetKind::ToolRow { .. } => t::ROW_RADIUS * u,
+        _ => t::GLASS_RADIUS * u,
+    }
+}
+
 fn draw(p: &Painter, w: &Widget) {
+    draw_kind(p, w);
+    // The pressed look, over the widget, fading as hover does; not on what
+    // a press does nothing to.
+    let usable = match w.kind {
+        WidgetKind::ArrowRow { enabled, .. } | WidgetKind::PlayButton { enabled } => enabled,
+        WidgetKind::ToolRow { busy, .. } => !busy,
+        _ => w.interactive(),
+    };
+    if w.press > 0.0 && usable {
+        p.fill_round(w.rect, corner_radius(w, p.u), t::PRESS_SHADE.fade(w.press));
+    }
+}
+
+fn draw_kind(p: &Painter, w: &Widget) {
     let u = p.u;
     let r = w.rect;
     match &w.kind {
@@ -272,6 +385,20 @@ fn draw(p: &Painter, w: &Widget) {
                 t::BODY,
                 t::TEXT_SHADOW,
             ),
+            TextStyle::Caption => p.text_shadowed(
+                text,
+                r,
+                Style::new(Font::Body, t::CAPTION_SIZE * u),
+                t::MUTED,
+                t::TEXT_SHADOW,
+            ),
+            TextStyle::Message(tone) => p.text_shadowed(
+                text,
+                r,
+                Style::new(Font::Body, t::MESSAGE_SIZE * u),
+                tone_color(*tone),
+                t::TEXT_SHADOW,
+            ),
         },
         WidgetKind::Tab { page, selected } => draw_tab(p, r, *page, *selected, w.hover),
         WidgetKind::Notice { text } => draw_notice(p, r, text),
@@ -279,7 +406,30 @@ fn draw(p: &Painter, w: &Widget) {
         WidgetKind::Card(card) => draw_card(p, r, card),
         WidgetKind::InfoList(list) => draw_list(p, r, list),
         WidgetKind::Button { label } => draw_button(p, r, label, w.hover),
-        WidgetKind::Stepper { label, value } => draw_stepper(p, r, label, value, w.hover),
+        WidgetKind::Glass { title } => {
+            draw_glass(p, r);
+            glass_title(p, r, title, Tone::Muted);
+        }
+        WidgetKind::ArrowRow {
+            label,
+            value,
+            note,
+            enabled,
+            line,
+        } => draw_arrow_row(p, w, label, value, note.as_ref(), *enabled, *line),
+        WidgetKind::ToolRow {
+            tool,
+            label,
+            note,
+            busy,
+            line,
+        } => draw_tool_row(p, w, *tool, label, note, *busy, *line),
+        WidgetKind::PathRow {
+            label,
+            value,
+            reserve,
+            line,
+        } => draw_path_row(p, r, label, value, *reserve, *line),
     }
 }
 
@@ -516,61 +666,285 @@ fn draw_button(p: &Painter, r: RectF, label: &str, hover: f32) {
     );
 }
 
-/// A ◀ value ▶ row: the label on the left, the value between two arrows on
-/// the right.
-fn draw_stepper(p: &Painter, r: RectF, label: &str, value: &str, hover: f32) {
-    let u = p.u;
-    if hover > 0.0 {
-        p.fill_round(r, t::TAB_RADIUS * u, t::HOVER_SHEEN.fade(hover));
+/// A row's hover highlight (`.sel.hot` of the reference), when it can be
+/// used.
+fn row_hover(p: &Painter, w: &Widget, usable: bool) {
+    if usable && w.hover > 0.0 {
+        p.fill_round(w.rect, t::ROW_RADIUS * p.u, t::ROW_HOT.fade(w.hover));
     }
-    let pad = t::CARD_PAD_X * u;
+}
+
+/// The hairline under a row of a box.
+fn row_line(p: &Painter, r: RectF) {
+    let inset = t::ROW_INSET * p.u;
+    p.fill_rect(
+        RectF::new(
+            r.x + inset,
+            r.bottom() - p.px,
+            (r.w - 2.0 * inset).max(0.0),
+            p.px,
+        ),
+        t::ROW_LINE,
+    );
+}
+
+/// A row's label on its left, in the display face; returns where it ends.
+fn row_label(p: &Painter, r: RectF, label: &str, max_w: f32) -> f32 {
+    let u = p.u;
     let label = label.to_uppercase();
-    let label_style = Style::new(Font::Display, t::ROW_LABEL_SIZE * u).spaced(t::ROW_LABEL_SPACING);
-    let label_w = p.measure(&label, label_style).min(r.w * 0.5);
+    let style = Style::new(Font::Display, t::ROW_LABEL_SIZE * u).spaced(t::ROW_LABEL_SPACING);
+    let x = r.x + t::ROW_INSET * u;
+    let w = p.measure(&label, style).min(max_w.max(0.0));
     p.text(
         &label,
-        RectF::new(r.x + pad, r.y, label_w + p.px, r.h),
-        label_style,
+        RectF::new(x, r.y, w + p.px, t::ROW_H * u),
+        style,
         t::MUTED,
     );
-    let arrow = 8.0 * u;
-    let cy = r.y + r.h / 2.0;
-    let right = r.right() - pad;
-    let left = (r.x + pad + label_w + 14.0 * u).min(right - 2.0 * arrow);
-    p.path(
-        &[
-            (left + arrow, cy - arrow / 2.0),
-            (left + arrow, cy + arrow / 2.0),
-            (left, cy),
-        ],
-        t::ACCENT,
-        true,
-        true,
-        0.0,
-    );
-    p.path(
-        &[
-            (right - arrow, cy - arrow / 2.0),
-            (right - arrow, cy + arrow / 2.0),
-            (right, cy),
-        ],
-        t::ACCENT,
-        true,
-        true,
-        0.0,
-    );
-    let inside = left + arrow + 6.0 * u;
+    x + w
+}
+
+/// A ◀ value ▶ row: the label on the left, the value between two arrows on
+/// the right (`pages::arrow_value_rect`); shown only, without arrows, when
+/// not `enabled`; its note on a line under it.
+fn draw_arrow_row(
+    p: &Painter,
+    w: &Widget,
+    label: &str,
+    value: &str,
+    note: Option<&(String, Tone)>,
+    enabled: bool,
+    line: bool,
+) {
+    let u = p.u;
+    let r = w.rect;
+    row_hover(p, w, enabled);
+    let v = super::pages::arrow_value_rect(r, u);
+    row_label(p, r, label, v.x - r.x - 2.0 * t::ROW_INSET * u);
+    let value_style = Style::new(Font::Body, t::ROW_VALUE_SIZE * u);
+    if enabled {
+        let (arrow, cy) = (t::ARROW_SIZE * u, v.y + v.h / 2.0);
+        let ink = t::BODY.fade(t::ARROW_ALPHA);
+        let (left, right) = (v.x, v.right());
+        p.path(
+            &[
+                (left + arrow, cy - arrow / 2.0),
+                (left + arrow, cy + arrow / 2.0),
+                (left, cy),
+            ],
+            ink,
+            true,
+            true,
+            0.0,
+        );
+        p.path(
+            &[
+                (right - arrow, cy - arrow / 2.0),
+                (right - arrow, cy + arrow / 2.0),
+                (right, cy),
+            ],
+            ink,
+            true,
+            true,
+            0.0,
+        );
+        let inside = left + arrow + 6.0 * u;
+        p.text(
+            value,
+            RectF::new(
+                inside,
+                v.y,
+                (right - arrow - 6.0 * u - inside).max(0.0),
+                v.h,
+            ),
+            value_style.align(Align::Center),
+            t::BODY,
+        );
+    } else {
+        p.text(value, v, value_style.align(Align::End), t::MUTED);
+    }
+    if let Some((text, tone)) = note {
+        let x = r.x + t::ROW_INSET * u;
+        p.text(
+            text,
+            RectF::new(
+                x,
+                r.y + (t::ROW_H - t::NOTE_LIFT) * u,
+                (r.right() - t::ROW_INSET * u - x).max(0.0),
+                t::NOTE_H * u,
+            ),
+            Style::new(Font::Body, t::NOTE_SIZE * u),
+            tone_color(*tone),
+        );
+    }
+    if line {
+        row_line(p, r);
+    }
+}
+
+/// A Tools row: its icon, its label, and its note at the right; dimmed
+/// while its work runs.
+fn draw_tool_row(
+    p: &Painter,
+    w: &Widget,
+    tool: ToolId,
+    label: &str,
+    note: &str,
+    busy: bool,
+    line: bool,
+) {
+    let u = p.u;
+    let r = w.rect;
+    row_hover(p, w, !busy);
+    let icon = t::TOOL_ICON_SIZE * u;
+    let b = RectF::new(r.x + t::ROW_INSET * u, r.y + (r.h - icon) / 2.0, icon, icon);
+    let ink = if busy {
+        t::TOOL_ICON.fade(0.5)
+    } else {
+        t::TOOL_ICON
+    };
+    draw_tool_icon(p, tool, b, ink);
+    let label_style = Style::new(Font::Body, t::TOOL_LABEL_SIZE * u);
+    let x = b.right() + 10.0 * u;
+    let label_w = p.measure(label, label_style).min((r.w * 0.5).max(0.0));
     p.text(
-        value,
+        label,
+        RectF::new(x, r.y, label_w + p.px, r.h),
+        label_style,
+        if busy { t::MUTED } else { t::BODY },
+    );
+    let note_x = x + label_w + 14.0 * u;
+    p.text(
+        note,
         RectF::new(
-            inside,
+            note_x,
             r.y,
-            (right - arrow - 6.0 * u - inside).max(0.0),
+            (r.right() - t::ROW_INSET * u - note_x).max(0.0),
             r.h,
         ),
-        Style::new(Font::Body, t::ROW_VALUE_SIZE * u).align(Align::Center),
+        Style::new(Font::Body, t::NOTE_SIZE * u).align(Align::End),
+        if busy {
+            t::ACCENT
+        } else {
+            t::BODY.fade(t::TOOL_NOTE_ALPHA)
+        },
+    );
+    if line {
+        row_line(p, r);
+    }
+}
+
+/// The Tools rows' line icons, after the reference's 16-unit drawings.
+fn draw_tool_icon(p: &Painter, tool: ToolId, b: RectF, c: Rgba) {
+    let s = b.w / 16.0;
+    let at = |x: f32, y: f32| (b.x + x * s, b.y + y * s);
+    let width = (1.4 * s).max(p.px);
+    let open = |points: &[(f32, f32)]| {
+        let points: Vec<(f32, f32)> = points.iter().map(|&(x, y)| at(x, y)).collect();
+        p.path(&points, c, false, false, width);
+    };
+    let closed = |points: &[(f32, f32)]| {
+        let points: Vec<(f32, f32)> = points.iter().map(|&(x, y)| at(x, y)).collect();
+        p.path(&points, c, false, true, width);
+    };
+    let line = |x1: f32, y1: f32, x2: f32, y2: f32| p.line(at(x1, y1), at(x2, y2), c, width);
+    let rect = |x: f32, y: f32, w: f32, h: f32, radius: f32| {
+        // `stroke_round` draws inside its rectangle: centre the stroke on
+        // the drawing's edge as SVG does.
+        let half = 0.7;
+        p.stroke_round(
+            RectF::new(
+                b.x + (x - half) * s,
+                b.y + (y - half) * s,
+                (w + 2.0 * half) * s,
+                (h + 2.0 * half) * s,
+            ),
+            (radius + half) * s,
+            c,
+            width,
+        );
+    };
+    let folder = [
+        (2.0, 4.5),
+        (6.0, 4.5),
+        (7.2, 6.0),
+        (14.0, 6.0),
+        (14.0, 13.0),
+        (2.0, 13.0),
+    ];
+    match tool {
+        ToolId::BackUp => {
+            line(8.0, 2.0, 8.0, 10.0);
+            open(&[(5.0, 7.0), (8.0, 10.0), (11.0, 7.0)]);
+            open(&[(2.5, 10.5), (2.5, 13.0), (13.5, 13.0), (13.5, 10.5)]);
+        }
+        ToolId::ViewSaves => {
+            closed(&folder);
+            line(6.0, 9.5, 10.0, 9.5);
+        }
+        ToolId::OpenLogs => closed(&folder),
+        ToolId::ZipLogs => {
+            rect(2.5, 3.0, 11.0, 10.5, 1.5);
+            line(8.0, 3.0, 8.0, 5.0);
+            line(8.0, 6.5, 8.0, 8.0);
+            line(8.0, 9.5, 8.0, 11.0);
+        }
+        ToolId::F11Pictures => {
+            rect(2.0, 3.5, 12.0, 9.5, 1.5);
+            p.circle(at(6.0, 7.0), 1.2 * s, c, width);
+            open(&[
+                (3.0, 12.0),
+                (6.5, 9.0),
+                (9.0, 11.0),
+                (11.0, 9.5),
+                (13.0, 11.5),
+            ]);
+        }
+        ToolId::Fsr => {
+            rect(4.0, 4.0, 8.0, 8.0, 1.0);
+            for v in [6.0, 10.0] {
+                line(v, 1.5, v, 4.0);
+                line(v, 12.0, v, 14.5);
+                line(1.5, v, 4.0, v);
+                line(12.0, v, 14.5, v);
+            }
+        }
+        ToolId::ClearCache => {
+            line(3.0, 4.5, 13.0, 4.5);
+            open(&[(6.0, 4.5), (6.0, 3.0), (10.0, 3.0), (10.0, 4.5)]);
+            open(&[(4.5, 4.5), (5.2, 13.5), (10.8, 13.5), (11.5, 4.5)]);
+        }
+        ToolId::CheckUpdates => {
+            // Most of a circle of radius 5 round (8, 8), clockwise from
+            // its right, and an arrow head at its open end.
+            let arc: Vec<(f32, f32)> = (0..=21)
+                .map(|i| {
+                    let a = (i as f32 * 15.0).min(314.0).to_radians();
+                    (8.0 + 5.0 * a.cos(), 8.0 + 5.0 * a.sin())
+                })
+                .collect();
+            open(&arc);
+            open(&[(13.0, 2.5), (13.0, 5.5), (10.0, 5.5)]);
+        }
+    }
+}
+
+/// A Setup row naming a folder or file: its label on the left, the name
+/// right-aligned before the `reserve` pixels its buttons take.
+fn draw_path_row(p: &Painter, r: RectF, label: &str, value: &str, reserve: f32, line: bool) {
+    let u = p.u;
+    let label_end = row_label(p, r, label, r.w * 0.4);
+    let x = label_end + 14.0 * u;
+    let end = r.right() - t::ROW_INSET * u - reserve - 8.0 * u;
+    p.text(
+        value,
+        RectF::new(x, r.y, (end - x).max(0.0), r.h),
+        Style::new(Font::Body, t::PATH_VALUE_SIZE * u).align(Align::End),
         t::BODY,
     );
+    if line {
+        row_line(p, r);
+    }
 }
 
 fn draw_list(p: &Painter, r: RectF, list: &InfoList) {

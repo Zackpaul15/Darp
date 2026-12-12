@@ -136,7 +136,7 @@ impl Focus {
             Nav::Down => self.index = if i == last { 0 } else { i + 1 },
             Nav::Left | Nav::Right => {
                 let step = if nav == Nav::Left { -1 } else { 1 };
-                if let WidgetKind::Stepper { .. } = here.kind {
+                if let WidgetKind::ArrowRow { .. } = here.kind {
                     return Action::Step(here.id, step);
                 }
                 if let Some(index) = beside(&list, i, step) {
@@ -286,13 +286,7 @@ mod tests {
                 log: None,
                 backup: None,
             }),
-            quick: Vec::new(),
-            tools: Vec::new(),
-            setup: Vec::new(),
-            running: false,
-            page,
-            focus: None,
-            hover: Vec::new(),
+            ..Model::new(page)
         }
     }
 
@@ -409,9 +403,12 @@ mod tests {
             Widget::new(
                 WidgetId::Setting("frame_cap"),
                 RectF::new(300.0, 140.0, 400.0, 31.0),
-                WidgetKind::Stepper {
+                WidgetKind::ArrowRow {
                     label: "Frame-rate cap".to_owned(),
                     value: "60".to_owned(),
+                    note: None,
+                    enabled: true,
+                    line: true,
                 },
             ),
             button(ButtonId::ZipLogs, 200.0),

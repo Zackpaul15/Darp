@@ -9,6 +9,7 @@
 
 pub mod backdrop;
 pub mod background;
+pub mod content;
 pub mod d2d;
 pub mod focus;
 pub mod gamepad;
@@ -153,12 +154,19 @@ pub struct Model {
     pub status: String,
     /// How the last game started from this launcher went; `None` before any.
     pub last_session: Option<Summary>,
-    /// Game settings page rows (wired in a later task).
-    pub quick: Vec<Row>,
-    /// Tools page rows (wired in a later task).
-    pub tools: Vec<Row>,
-    /// Setup page rows (wired in a later task).
-    pub setup: Vec<Row>,
+    /// The Game settings page's seven ◀ ▶ rows (`content::quick_rows`).
+    pub quick: Vec<content::QuickRow>,
+    /// There is no `settings.ini` yet: the page says how one is made.
+    pub settings_missing: bool,
+    /// The Tools page's rows (`content::tool_rows`).
+    pub tools: Vec<content::ToolRow>,
+    /// The Clear cache confirmation, shown on the Tools page in place of
+    /// its rows (`content::clear_confirm`).
+    pub confirm: Option<CardContent>,
+    /// The Setup page.
+    pub setup: content::SetupModel,
+    /// The last result or refusal, on the page it belongs to.
+    pub message: Option<Message>,
     /// A game started from this launcher is running (the launch sets it):
     /// Play is disabled, the controller is not read and nothing animates.
     pub running: bool,
@@ -170,6 +178,50 @@ pub struct Model {
     /// The mouse-hover highlights and how far each has faded in, 0..=1
     /// (`focus::Hover::amounts`).
     pub hover: Vec<(widgets::WidgetId, f32)>,
+    /// The pressed look (the left button is down on it), faded the same way.
+    pub pressed: Vec<(widgets::WidgetId, f32)>,
+}
+
+impl Model {
+    /// Nothing to show yet, on `page`.
+    pub fn new(page: PageId) -> Self {
+        Self {
+            version: String::new(),
+            system: Vec::new(),
+            notice: None,
+            status: String::new(),
+            last_session: None,
+            quick: Vec::new(),
+            settings_missing: false,
+            tools: Vec::new(),
+            confirm: None,
+            setup: content::SetupModel::default(),
+            message: None,
+            running: false,
+            page,
+            focus: None,
+            hover: Vec::new(),
+            pressed: Vec::new(),
+        }
+    }
+}
+
+/// A line on one page: what an action did or why it did not.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Message {
+    pub page: PageId,
+    pub text: String,
+    pub tone: Tone,
+}
+
+impl Message {
+    pub fn new(page: PageId, text: impl Into<String>, tone: Tone) -> Self {
+        Self {
+            page,
+            text: text.into(),
+            tone,
+        }
+    }
 }
 
 /// The variables the launcher always sets on the game itself

@@ -32,6 +32,7 @@ pub fn is_runtime_name(exe: &str) -> bool {
 
 /// True when any process on the machine is a Darp runtime. Also true when the process list
 /// cannot be read: refusing is safer than writing under a running game.
+#[allow(dead_code, reason = "Task 13's Play asks it before starting a game")]
 pub fn runtime_running() -> bool {
     scan() != Scan::Clear
 }

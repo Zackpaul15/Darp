@@ -197,3 +197,41 @@ pub const ROW_H: f32 = 31.0;
 pub const LIST_MAX_W: f32 = 620.0;
 /// Widest the Game settings list grows.
 pub const SETTINGS_MAX_W: f32 = 520.0;
+
+// ── Game settings, Tools and Setup rows (Task 11) ──────────────────────────
+
+/// A row's highlight under the mouse (the reference's `.sel.hot`).
+pub const ROW_HOT: Rgba = rgba(0xa855f7, 0.16);
+/// The pressed look over a button, a row, a tab or Play (feature A).
+pub const PRESS_SHADE: Rgba = rgba(0x000000, 0.22);
+/// A row's corners, and how far its highlight reaches past its text.
+pub const ROW_RADIUS: f32 = 6.0;
+pub const ROW_INSET: f32 = 6.0;
+/// ◀ ▶: the arrows' size and opacity, and the width of the value between
+/// them (at most this share of the row).
+pub const ARROW_SIZE: f32 = 7.0;
+pub const ARROW_ALPHA: f32 = 0.55;
+pub const ARROW_VALUE_W: f32 = 190.0;
+pub const ARROW_VALUE_SHARE: f32 = 0.5;
+/// A note under a row: its size, its line's height, how far it sits up into
+/// the row, and what it adds to the row's height.
+pub const NOTE_SIZE: f32 = 11.0;
+pub const NOTE_H: f32 = 16.0;
+pub const NOTE_LIFT: f32 = 6.0;
+pub const NOTE_EXTRA: f32 = 12.0;
+/// Tools rows: the icons' colour (`#d8b4fe`) and size, the label's size,
+/// and the note's opacity.
+pub const TOOL_ICON: Rgba = rgb(0xd8b4fe);
+pub const TOOL_ICON_SIZE: f32 = 16.0;
+pub const TOOL_LABEL_SIZE: f32 = 13.0;
+pub const TOOL_NOTE_ALPHA: f32 = 0.6;
+/// A Setup path row's folder or file name.
+pub const PATH_VALUE_SIZE: f32 = 12.0;
+/// The line under the Game settings box, and a page's message.
+pub const CAPTION_SIZE: f32 = 12.0;
+pub const CAPTION_H: f32 = 18.0;
+pub const MESSAGE_SIZE: f32 = 12.5;
+pub const MESSAGE_H: f32 = 20.0;
+/// Gaps above the caption and the message.
+pub const CAPTION_GAP: f32 = 8.0;
+pub const MESSAGE_GAP: f32 = 6.0;

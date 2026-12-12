@@ -32,20 +32,27 @@ pub struct Image {
 /// Starts COM on this thread for the call when it is not running yet (and
 /// stops it again); every WIC object is released before that.
 pub fn decode(bytes: &[u8]) -> Result<Image> {
+    decode_limited(bytes, u32::MAX)
+}
+
+/// As [`decode`], refusing a picture wider or taller than `max_side`
+/// pixels before its pixels are made (a picture the owner chose, R40); the
+/// error's message gives its size.
+pub fn decode_limited(bytes: &[u8], max_side: u32) -> Result<Image> {
     if bytes.is_empty() {
         return Err(Error::from(E_INVALIDARG));
     }
     // S_OK or S_FALSE: this call owes one CoUninitialize. RPC_E_CHANGED_MODE:
     // COM already runs here in the other model, which WIC also works in.
     let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
-    let result = decode_with_com(bytes);
+    let result = decode_with_com(bytes, max_side);
     if com {
         unsafe { CoUninitialize() };
     }
     result
 }
 
-fn decode_with_com(bytes: &[u8]) -> Result<Image> {
+fn decode_with_com(bytes: &[u8], max_side: u32) -> Result<Image> {
     unsafe {
         let factory: IWICImagingFactory =
             CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
@@ -58,6 +65,16 @@ fn decode_with_com(bytes: &[u8]) -> Result<Image> {
             WICDecodeMetadataCacheOnDemand,
         )?;
         let frame = decoder.GetFrame(0)?;
+        let (mut frame_w, mut frame_h) = (0u32, 0u32);
+        frame.GetSize(&mut frame_w, &mut frame_h)?;
+        if frame_w > max_side || frame_h > max_side {
+            return Err(Error::new(
+                E_INVALIDARG,
+                format!(
+                    "the picture is {frame_w} × {frame_h} pixels; at most {max_side} a side is taken"
+                ),
+            ));
+        }
         let converter = factory.CreateFormatConverter()?;
         converter.Initialize(
             &frame,
@@ -150,6 +167,15 @@ mod tests {
         assert!(decode(b"not a picture at all").is_err());
         // A JPEG cut short after its header.
         assert!(decode(&JPEG[..64]).is_err());
+    }
+
+    #[test]
+    fn a_limited_decode_refuses_a_picture_larger_than_its_limit() {
+        assert!(decode_limited(JPEG, 1671).is_err(), "1672 wide");
+        assert!(decode_limited(JPEG, 1000).is_err());
+        let image = decode_limited(JPEG, 1672).expect("at the limit");
+        assert_eq!((image.width, image.height), (1672, 941));
+        assert!(decode_limited(b"not a picture", 8192).is_err());
     }
 
     #[test]

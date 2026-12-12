@@ -52,14 +52,6 @@ impl CacheStatus {
             .unwrap_or(0);
         Self { pipeline_blobs, dstorage_mb }
     }
-
-    pub fn summary(&self) -> String {
-        if self.pipeline_blobs == 0 && self.dstorage_mb == 0 {
-            "Empty · shaders compile on first launch".to_owned()
-        } else {
-            format!("{} pipeline blobs · {} MB I/O", self.pipeline_blobs, self.dstorage_mb)
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,18 +77,6 @@ impl UpscalerStatus {
         let fsr_fg = fsr_upscaler && fsr_dir.join("amd_fidelityfx_framegeneration_dx12.dll").is_file();
         let dlss = dlss_dir.join("nvngx_dlss.dll").is_file();
         Self { fsr_upscaler, fsr_fg, dlss }
-    }
-
-    pub fn summary(&self) -> String {
-        if self.fsr_fg {
-            "FSR + frame generation ready".to_owned()
-        } else if self.fsr_upscaler {
-            "FSR upscaling ready".to_owned()
-        } else if self.dlss {
-            "DLSS ready".to_owned()
-        } else {
-            "Optional upscalers not installed".to_owned()
-        }
     }
 }
 
@@ -791,7 +771,6 @@ mod tests {
         let status = CacheStatus::detect(&dir);
         assert_eq!(status.pipeline_blobs, 2);
         assert_eq!(status.dstorage_mb, 2);
-        assert!(status.summary().contains("2 pipeline blobs"));
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -99,14 +99,6 @@ fn ram_label(kib: Option<u64>, memory_type: Option<&str>) -> String {
     }
 }
 
-pub fn gpu_label(name: &str, vram_mib: u64) -> String {
-    match vram_mib {
-        0 => name.to_owned(),
-        1..=1023 => format!("{name} · {vram_mib} MB VRAM"),
-        _ => format!("{name} · {:.0} GB VRAM", vram_mib as f64 / 1024.0),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -118,9 +110,6 @@ mod tests {
         assert_eq!(ram_label(Some(48 * 1024 * 1024), Some("DDR5")), "48 GB DDR5");
         assert_eq!(ram_label(Some(32 * 1024 * 1024), None), "32 GB");
         assert_eq!(ram_label(None, Some("DDR5")), "Unavailable");
-        assert_eq!(gpu_label("Radeon RX 9070 XT", 16_191), "Radeon RX 9070 XT · 16 GB VRAM");
-        assert_eq!(gpu_label("Intel Graphics", 128), "Intel Graphics · 128 MB VRAM");
-        assert_eq!(gpu_label("Integrated graphics", 0), "Integrated graphics");
     }
 
     #[test]
