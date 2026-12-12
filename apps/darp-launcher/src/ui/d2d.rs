@@ -391,6 +391,20 @@ impl Painter<'_> {
         self.text(s, r, style, c);
     }
 
+    /// `s` wrapped onto as many lines as it needs from the top of `r` (see
+    /// `Text::paragraph`); returns the height it takes. Lines past `r` are
+    /// drawn too: clip first to cut them.
+    pub fn paragraph(&self, s: &str, r: RectF, style: Style, c: Rgba) -> f32 {
+        let (Ok(layout), Some(b)) = (self.text.paragraph(s, style, r.w, r.h), self.brush(c)) else {
+            return 0.0;
+        };
+        unsafe {
+            self.rt
+                .DrawTextLayout(pt(r.x, r.y), &layout, &b, D2D1_DRAW_TEXT_OPTIONS_NONE)
+        };
+        Text::height(&layout)
+    }
+
     pub fn measure(&self, s: &str, style: Style) -> f32 {
         self.text.measure(s, style)
     }
@@ -610,8 +624,37 @@ impl Renderer {
         }
     }
 
+    /// No picture: the purple gradient of `background` under the widgets
+    /// (the All graphics settings window, as the design reference draws it).
+    pub fn plain() -> Result<Self> {
+        let factory: ID2D1Factory =
+            unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
+        Ok(Self {
+            logos: None,
+            factory,
+            text: Text::new()?,
+            picture: None,
+            target: None,
+        })
+    }
+
     /// Paints `model`'s page into `hwnd` as for `dpi`.
     pub fn paint(&mut self, hwnd: HWND, model: &Model, dpi: f32) -> Painted {
+        self.paint_widgets(hwnd, |client| {
+            (
+                pages::unit(client, dpi),
+                pages::layout_page(model.page, client, dpi, model),
+            )
+        })
+    }
+
+    /// Paints into `hwnd` the widgets `layout` gives for its client area,
+    /// with the unit it gives (device pixels per reference unit).
+    pub fn paint_widgets(
+        &mut self,
+        hwnd: HWND,
+        layout: impl FnOnce(RectF) -> (f32, Vec<widgets::Widget>),
+    ) -> Painted {
         let mut rc = RECT::default();
         if unsafe { GetClientRect(hwnd, &mut rc) }.is_err() {
             return Painted::Done;
@@ -641,8 +684,7 @@ impl Renderer {
         }
 
         let client = RectF::new(0.0, 0.0, w as f32, h as f32);
-        let u = pages::unit(client, dpi);
-        let widgets = pages::layout_page(model.page, client, dpi, model);
+        let (u, widgets) = layout(client);
         let key = BackdropKey {
             w,
             h,

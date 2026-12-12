@@ -41,6 +41,22 @@ pub enum WidgetId {
     Message,
     /// The Clear cache confirmation.
     Confirm,
+    /// A part of the All graphics settings window (`gfx_window`).
+    Gfx(GfxPart),
+}
+
+/// The All graphics settings window's parts that are not rows or buttons.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GfxPart {
+    Title,
+    Subtitle,
+    /// The box the rows scroll in.
+    List,
+    /// A group's heading in the list (its index in `gfx_window::GROUPS`).
+    Heading(usize),
+    ScrollBar,
+    /// The selected row's description.
+    About,
 }
 
 /// The Setup page's ◀ ▶ rows.
@@ -71,12 +87,23 @@ pub enum ButtonId {
     /// The Clear cache confirmation's buttons.
     ClearConfirm,
     ClearCancel,
+    /// Game settings: opens the All graphics settings window.
+    AllSettings,
+    /// The All graphics settings window's Reset, for a setting that is a
+    /// field of the title's own settings (`TargetKind::Field`): its
+    /// `default` is the game's own value...
+    ResetGame,
+    /// ...and for every other kind: Darp's default.
+    ResetDarp,
+    /// The All graphics settings window's Cancel and Save.
+    GfxCancel,
+    GfxSave,
 }
 
 impl ButtonId {
     /// Every button, for the test that measures their labels.
     #[cfg(test)]
-    pub const ALL: [ButtonId; 7] = [
+    pub const ALL: [ButtonId; 12] = [
         ButtonId::OpenLog,
         ButtonId::ZipLogs,
         ButtonId::Browse,
@@ -84,6 +111,11 @@ impl ButtonId {
         ButtonId::DefaultBackground,
         ButtonId::ClearConfirm,
         ButtonId::ClearCancel,
+        ButtonId::AllSettings,
+        ButtonId::ResetGame,
+        ButtonId::ResetDarp,
+        ButtonId::GfxCancel,
+        ButtonId::GfxSave,
     ];
 
     pub fn label(self) -> &'static str {
@@ -94,19 +126,43 @@ impl ButtonId {
             ButtonId::ChooseBackground => "Choose…",
             ButtonId::DefaultBackground => "Use default",
             ButtonId::ClearConfirm => "Clear cache",
-            ButtonId::ClearCancel => "Cancel",
+            ButtonId::ClearCancel | ButtonId::GfxCancel => "Cancel",
+            ButtonId::AllSettings => "All graphics settings…",
+            ButtonId::ResetGame => "Reset to the game's own value",
+            ButtonId::ResetDarp => "Reset to Darp's default",
+            ButtonId::GfxSave => "SAVE",
         }
     }
 
-    /// Its width in units: its label at `theme::CHIP_SIZE` and at least 10
-    /// units each side (`chip_labels_fit_their_width` measures each).
+    /// Its width in units: its label at [`ButtonId::text_size`] and at
+    /// least 10 units each side (`chip_labels_fit_their_width` measures
+    /// each).
     pub fn width(self) -> f32 {
         match self {
             ButtonId::OpenLog | ButtonId::ZipLogs => t::CHIP_W,
             ButtonId::Browse | ButtonId::ClearCancel => 64.0,
             ButtonId::ChooseBackground => 70.0,
             ButtonId::DefaultBackground | ButtonId::ClearConfirm => 84.0,
+            ButtonId::AllSettings => 140.0,
+            ButtonId::ResetGame => 190.0,
+            ButtonId::ResetDarp => 160.0,
+            ButtonId::GfxCancel => 80.0,
+            ButtonId::GfxSave => 96.0,
         }
+    }
+
+    /// Its label's size in units: Save's is larger, the others are chips'.
+    pub fn text_size(self) -> f32 {
+        if self.primary() {
+            t::SAVE_SIZE
+        } else {
+            t::CHIP_SIZE
+        }
+    }
+
+    /// Drawn in Play's gradient: the window's Save.
+    pub fn primary(self) -> bool {
+        self == ButtonId::GfxSave
     }
 }
 
@@ -122,6 +178,12 @@ pub enum TextStyle {
     Caption,
     /// A page's message, in its tone.
     Message(Tone),
+    /// A window's own title in the display face (GRAPHICS SETTINGS).
+    WindowTitle,
+    /// A group's heading in a list, as a box's title is drawn.
+    Heading,
+    /// A message on as many lines as its box holds, in its tone.
+    Wrapped(Tone),
 }
 
 /// A titled glass box listing label/value rows, cut to the rows that fit.
@@ -176,6 +238,24 @@ pub enum WidgetKind {
         enabled: bool,
         /// A hairline under it (not the box's last row).
         line: bool,
+        /// Changed and not saved yet: the value is drawn in the accent.
+        changed: bool,
+        /// The selected row of a list whose description is shown: always
+        /// highlighted, whatever the mouse and the focus do.
+        selected: bool,
+    },
+    /// A thin bar at a list's right: where the rows shown are among all of
+    /// them (shares of the whole, 0..=1).
+    ScrollBar {
+        start: f32,
+        share: f32,
+    },
+    /// A glass box describing one setting: its title, its description on as
+    /// many lines as it needs, then `lines` under it.
+    About {
+        title: String,
+        text: String,
+        lines: Vec<(String, Tone)>,
     },
     /// A Tools row: icon, label, and its note on the right. `busy`: its
     /// work runs; shown dimmed, a press does nothing.
@@ -273,6 +353,7 @@ pub fn backdrop_parts(widgets: &[Widget]) -> Vec<(WidgetId, RectF)> {
                     | WidgetKind::Card(_)
                     | WidgetKind::InfoList(_)
                     | WidgetKind::Glass { .. }
+                    | WidgetKind::About { .. }
                     | WidgetKind::PlayButton { enabled: true }
             )
         })
@@ -293,7 +374,10 @@ pub fn draw_backdrop(p: &Painter, widgets: &[Widget]) {
         .filter(|w| {
             matches!(
                 w.kind,
-                WidgetKind::Card(_) | WidgetKind::InfoList(_) | WidgetKind::Glass { .. }
+                WidgetKind::Card(_)
+                    | WidgetKind::InfoList(_)
+                    | WidgetKind::Glass { .. }
+                    | WidgetKind::About { .. }
             )
         })
         .map(|w| w.rect)
@@ -399,13 +483,39 @@ fn draw_kind(p: &Painter, w: &Widget) {
                 tone_color(*tone),
                 t::TEXT_SHADOW,
             ),
+            TextStyle::WindowTitle => p.text_shadowed(
+                &text.to_uppercase(),
+                r,
+                Style::new(Font::Display, t::GFX_TITLE_SIZE * u).spaced(0.04),
+                t::BODY,
+                t::TEXT_SHADOW,
+            ),
+            TextStyle::Heading => p.text(
+                &text.to_uppercase(),
+                r,
+                Style::new(Font::Display, t::CARD_TITLE_SIZE * u).spaced(t::CARD_TITLE_SPACING),
+                t::MUTED,
+            ),
+            TextStyle::Wrapped(tone) => {
+                p.clip(r);
+                p.paragraph(
+                    text,
+                    r,
+                    Style::new(Font::Body, t::MESSAGE_SIZE * u),
+                    tone_color(*tone),
+                );
+                p.unclip();
+            }
         },
         WidgetKind::Tab { page, selected } => draw_tab(p, r, *page, *selected, w.hover),
         WidgetKind::Notice { text } => draw_notice(p, r, text),
         WidgetKind::PlayButton { enabled } => draw_play(p, r, *enabled, w.hover),
         WidgetKind::Card(card) => draw_card(p, r, card),
         WidgetKind::InfoList(list) => draw_list(p, r, list),
-        WidgetKind::Button { label } => draw_button(p, r, label, w.hover),
+        WidgetKind::Button { label } => match w.id {
+            WidgetId::Button(id) if id.primary() => draw_primary(p, r, label, id, w.hover),
+            _ => draw_button(p, r, label, w.hover),
+        },
         WidgetKind::Glass { title } => {
             draw_glass(p, r);
             glass_title(p, r, title, Tone::Muted);
@@ -416,7 +526,18 @@ fn draw_kind(p: &Painter, w: &Widget) {
             note,
             enabled,
             line,
-        } => draw_arrow_row(p, w, label, value, note.as_ref(), *enabled, *line),
+            changed,
+            selected,
+        } => draw_arrow_row(
+            p,
+            w,
+            (label, value, note.as_ref()),
+            *enabled,
+            *line,
+            (*changed, *selected),
+        ),
+        WidgetKind::ScrollBar { start, share } => draw_scroll_bar(p, r, *start, *share),
+        WidgetKind::About { title, text, lines } => draw_about(p, r, title, text, lines),
         WidgetKind::ToolRow {
             tool,
             label,
@@ -704,21 +825,80 @@ fn row_label(p: &Painter, r: RectF, label: &str, max_w: f32) -> f32 {
     x + w
 }
 
+/// The window's Save: Play's gradient, its label larger in the display face.
+fn draw_primary(p: &Painter, r: RectF, label: &str, id: ButtonId, hover: f32) {
+    let radius = r.h / 2.0;
+    p.gradient_round(r, radius, t::PLAY_FROM, t::PLAY_TO);
+    if hover > 0.0 {
+        p.fill_round(r, radius, t::HOVER_SHEEN.fade(hover));
+    }
+    p.stroke_round(r, radius, t::PLAY_BORDER, p.px);
+    p.text(
+        label,
+        r,
+        Style::new(Font::Display, id.text_size() * p.u)
+            .align(Align::Center)
+            .spaced(0.04),
+        t::LOGO_FILL,
+    );
+}
+
+/// A list's scroll bar: a faint track and the thumb over the part shown.
+fn draw_scroll_bar(p: &Painter, r: RectF, start: f32, share: f32) {
+    let radius = r.w / 2.0;
+    p.fill_round(r, radius, t::SCROLL_TRACK);
+    let h = (r.h * share.clamp(0.0, 1.0)).max(r.w * 2.0).min(r.h);
+    let y = r.y + (r.h - h) * (start / (1.0 - share).max(f32::EPSILON)).clamp(0.0, 1.0);
+    p.fill_round(RectF::new(r.x, y, r.w, h), radius, t::SCROLL_THUMB);
+}
+
+/// The description box: the setting's name, what it does on as many lines
+/// as it needs, then its other lines (when it applies, what wins over it),
+/// all cut at the box's foot.
+fn draw_about(p: &Painter, r: RectF, title: &str, text: &str, lines: &[(String, Tone)]) {
+    let u = p.u;
+    draw_glass(p, r);
+    p.clip(r);
+    let inner = glass_title(p, r, title, Tone::Muted);
+    let mut y = inner.y + (t::CARD_TITLE_H + t::CARD_TITLE_GAP) * u;
+    let used = p.paragraph(
+        text,
+        RectF::new(inner.x, y, inner.w, (inner.bottom() - y).max(0.0)),
+        Style::new(Font::Body, t::ABOUT_SIZE * u),
+        t::BODY,
+    );
+    y += used + t::ABOUT_GAP * u;
+    for (line, tone) in lines {
+        let h = t::CARD_LINE_H * u;
+        p.text(
+            line,
+            RectF::new(inner.x, y, inner.w, h),
+            Style::new(Font::Body, t::NOTE_SIZE * u),
+            tone_color(*tone),
+        );
+        y += h;
+    }
+    p.unclip();
+}
+
 /// A ◀ value ▶ row: the label on the left, the value between two arrows on
 /// the right (`pages::arrow_value_rect`); shown only, without arrows, when
-/// not `enabled`; its note on a line under it.
+/// not `enabled`; its note on a line under it. A `changed` value is drawn in
+/// the accent; a `selected` row is highlighted.
 fn draw_arrow_row(
     p: &Painter,
     w: &Widget,
-    label: &str,
-    value: &str,
-    note: Option<&(String, Tone)>,
+    (label, value, note): (&str, &str, Option<&(String, Tone)>),
     enabled: bool,
     line: bool,
+    (changed, selected): (bool, bool),
 ) {
     let u = p.u;
     let r = w.rect;
-    row_hover(p, w, enabled);
+    if selected {
+        p.fill_round(r, t::ROW_RADIUS * u, t::ROW_HOT);
+    }
+    row_hover(p, w, enabled && !selected);
     let v = super::pages::arrow_value_rect(r, u);
     row_label(p, r, label, v.x - r.x - 2.0 * t::ROW_INSET * u);
     let value_style = Style::new(Font::Body, t::ROW_VALUE_SIZE * u);
@@ -758,7 +938,7 @@ fn draw_arrow_row(
                 v.h,
             ),
             value_style.align(Align::Center),
-            t::BODY,
+            if changed { t::ACCENT } else { t::BODY },
         );
     } else {
         p.text(value, v, value_style.align(Align::End), t::MUTED);

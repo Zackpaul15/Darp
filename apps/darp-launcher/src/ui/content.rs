@@ -41,47 +41,58 @@ pub fn quick_rows(
     QUICK_KEYS
         .iter()
         .filter_map(|&key| find(key))
-        .map(|s| {
-            let pick = file.map(|f| f.pick(s));
-            let in_file = || {
-                pick.as_ref()
-                    .map_or_else(|| "—".to_owned(), |p| pick_text(s, p))
-            };
-            let unknown_note = || match &pick {
-                Some(Pick::Unknown(v)) => Some((
-                    format!("\"{v}\" is not a value the game takes; it uses default"),
-                    Tone::Warn,
-                )),
-                _ => None,
-            };
-            match env_fix(s, &env) {
-                EnvFix::Fixed { var, text } => QuickRow {
-                    key: s.key,
-                    label: s.label,
-                    value: text,
-                    note: Some((format!("Set by {var}"), Tone::Muted)),
-                    editable: false,
-                },
-                EnvFix::Ignored { var } if file.is_some() => QuickRow {
-                    key: s.key,
-                    label: s.label,
-                    value: in_file(),
-                    note: Some((
-                        format!("{var} is set but not a valid value; the file is used"),
-                        Tone::Warn,
-                    )),
-                    editable: true,
-                },
-                _ => QuickRow {
-                    key: s.key,
-                    label: s.label,
-                    value: in_file(),
-                    note: unknown_note(),
-                    editable: file.is_some(),
-                },
-            }
-        })
+        .map(|s| setting_row(s, file.map(|f| f.pick(s)), &env))
         .collect()
+}
+
+/// One ◀ ▶ row for `s` whose value is `pick` (`None`: there is no
+/// `settings.ini`), as the Game settings page and the All graphics settings
+/// window show it: a variable that fixes it makes it read-only, "Set by"; one
+/// set to a value the game does not take leaves it to the file, with a note;
+/// a value in the file the game does not take is shown as written, with a
+/// note.
+pub fn setting_row(
+    s: &'static Setting,
+    pick: Option<Pick>,
+    env: &impl Fn(&str) -> Option<String>,
+) -> QuickRow {
+    let in_file = || {
+        pick.as_ref()
+            .map_or_else(|| "—".to_owned(), |p| pick_text(s, p))
+    };
+    let unknown_note = || match &pick {
+        Some(Pick::Unknown(v)) => Some((
+            format!("\"{v}\" is not a value the game takes; it uses default"),
+            Tone::Warn,
+        )),
+        _ => None,
+    };
+    match env_fix(s, env) {
+        EnvFix::Fixed { var, text } => QuickRow {
+            key: s.key,
+            label: s.label,
+            value: text,
+            note: Some((format!("Set by {var}"), Tone::Muted)),
+            editable: false,
+        },
+        EnvFix::Ignored { var } if pick.is_some() => QuickRow {
+            key: s.key,
+            label: s.label,
+            value: in_file(),
+            note: Some((
+                format!("{var} is set but not a valid value; the file is used"),
+                Tone::Warn,
+            )),
+            editable: true,
+        },
+        _ => QuickRow {
+            key: s.key,
+            label: s.label,
+            value: in_file(),
+            note: unknown_note(),
+            editable: pick.is_some(),
+        },
+    }
 }
 
 /// A setting's value as a row shows it.

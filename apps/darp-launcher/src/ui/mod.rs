@@ -13,6 +13,7 @@ pub mod content;
 pub mod d2d;
 pub mod focus;
 pub mod gamepad;
+pub mod gfx_window;
 pub mod logo;
 pub mod pages;
 pub mod picture;
@@ -22,9 +23,34 @@ pub mod widgets;
 
 use std::time::Duration;
 
+use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DwmSetWindowAttribute,
+};
+
 use crate::logic::{CacheStatus, GpuInfo, UpscalerStatus};
 use crate::session::{self, Exit, Summary};
 use widgets::ButtonId;
+
+/// The native title bar in the launcher's palette: dark mode, the caption
+/// colour, the border and the text (both windows).
+pub fn dress_title_bar(hwnd: HWND) {
+    // A BOOL: four bytes, 1.
+    let dark: u32 = 1;
+    let set = |attribute, value: &u32| unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            attribute,
+            std::ptr::from_ref(value).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
+    };
+    set(DWMWA_USE_IMMERSIVE_DARK_MODE, &dark);
+    set(DWMWA_CAPTION_COLOR, &theme::CAPTION_COLORREF);
+    set(DWMWA_BORDER_COLOR, &theme::BORDER_COLORREF);
+    set(DWMWA_TEXT_COLOR, &theme::TITLE_TEXT_COLORREF);
+}
 
 /// A rectangle in device pixels.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]

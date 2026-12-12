@@ -15,15 +15,7 @@ mod procs;
     reason = "run_and_back_up and the Last session card of later tasks use it"
 )]
 mod session;
-#[allow(
-    dead_code,
-    reason = "Task 12's All graphics settings window reads the rest"
-)]
 mod settings_file;
-#[allow(
-    dead_code,
-    reason = "Task 12's All graphics settings window reads the rest"
-)]
 mod settings_table;
 mod ui;
 
@@ -39,10 +31,6 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{
-    DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
-    DwmSetWindowAttribute,
-};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_FLAGS,
     DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IDXGIAdapter1, IDXGIFactory6,
@@ -103,10 +91,8 @@ const WINDOW_FRAME: WINDOW_STYLE = WINDOW_STYLE(
 /// The window's class: a second launcher finds the first by it (R10).
 const WINDOW_CLASS: &str = "DarpLauncherWindow";
 
-/// Painted when Direct2D cannot draw, and the title bar's border and text.
+/// Painted when Direct2D cannot draw.
 const BG_DARK: COLORREF = COLORREF(0x0018_090D); // #0D0918
-const BORDER_DIM: COLORREF = COLORREF(0x00D9_286D); // #6D28D9
-const TEXT_ACCENT: COLORREF = COLORREF(0x00FC_84C0); // #C084FC
 
 /// What the window and its worker threads share. Never kept locked across a
 /// call that can send the window a message.
@@ -717,7 +703,48 @@ fn press_button(hwnd: HWND, button: ButtonId) {
         ButtonId::ClearCancel => close_confirm(hwnd),
         // The Last session card's: Task 13.
         ButtonId::OpenLog | ButtonId::ZipLogs => {}
+        ButtonId::AllSettings => open_all_settings(hwnd),
+        // The All graphics settings window's own.
+        ButtonId::ResetGame | ButtonId::ResetDarp | ButtonId::GfxCancel | ButtonId::GfxSave => {}
     }
+}
+
+/// Game settings' All graphics settings…: the window over this one, which
+/// is disabled until it closes. It runs on this thread's message loop.
+fn open_all_settings(hwnd: HWND) {
+    let Some(data_dir) = with_ui(|ui| ui.layout.data_dir.clone()) else {
+        return;
+    };
+    // Makes and shows a window, which sends this one messages: nothing is
+    // borrowed here.
+    if let Err(text) = ui::gfx_window::open(hwnd, &data_dir) {
+        say(
+            hwnd,
+            Some(Message::new(PageId::GameSettings, text, Tone::Bad)),
+        );
+    }
+}
+
+/// The All graphics settings window saved: the Game settings rows show the
+/// file again (R12).
+fn settings_saved(hwnd: HWND) {
+    with_ui(|ui| {
+        read_settings(ui);
+        show_focus(hwnd, ui);
+    });
+    repaint(hwnd);
+}
+
+/// The All graphics settings window closed: the focus goes back to its
+/// button, with the ring when a key or the controller closed it.
+fn settings_closed(hwnd: HWND, by_keys: bool) {
+    with_ui(|ui| {
+        if by_keys {
+            ui.focus_visible = true;
+        }
+        focus_on(hwnd, ui, WidgetId::Button(ButtonId::AllSettings));
+    });
+    repaint(hwnd);
 }
 
 /// Shows the Clear cache plan for confirmation, with the focus on Cancel.
@@ -1273,34 +1300,8 @@ fn launch_game(hwnd: HWND) {
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_CREATE => {
-            unsafe {
-                // Native title bar in the launcher palette.
-                let dark: i32 = 1;
-                let _ = DwmSetWindowAttribute(
-                    hwnd,
-                    DWMWA_USE_IMMERSIVE_DARK_MODE,
-                    &dark as *const _ as *const _,
-                    std::mem::size_of::<i32>() as u32,
-                );
-                let _ = DwmSetWindowAttribute(
-                    hwnd,
-                    DWMWA_CAPTION_COLOR,
-                    &ui::theme::CAPTION_COLORREF as *const _ as *const _,
-                    std::mem::size_of::<u32>() as u32,
-                );
-                let _ = DwmSetWindowAttribute(
-                    hwnd,
-                    DWMWA_BORDER_COLOR,
-                    &BORDER_DIM.0 as *const _ as *const _,
-                    std::mem::size_of::<u32>() as u32,
-                );
-                let _ = DwmSetWindowAttribute(
-                    hwnd,
-                    DWMWA_TEXT_COLOR,
-                    &TEXT_ACCENT.0 as *const _ as *const _,
-                    std::mem::size_of::<u32>() as u32,
-                );
-            }
+            // Native title bar in the launcher palette.
+            ui::dress_title_bar(hwnd);
             LRESULT(0)
         }
         WM_GETMINMAXINFO => {
@@ -1523,6 +1524,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_JOB_DONE => {
             take_done(hwnd);
+            LRESULT(0)
+        }
+        ui::gfx_window::WM_SETTINGS_SAVED => {
+            settings_saved(hwnd);
+            LRESULT(0)
+        }
+        ui::gfx_window::WM_SETTINGS_CLOSED => {
+            settings_closed(hwnd, wparam.0 != 0);
             LRESULT(0)
         }
         WM_LAUNCH_DONE => {

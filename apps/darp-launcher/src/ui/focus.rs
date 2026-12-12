@@ -409,6 +409,8 @@ mod tests {
                     note: None,
                     enabled: true,
                     line: true,
+                    changed: false,
+                    selected: false,
                 },
             ),
             button(ButtonId::ZipLogs, 200.0),

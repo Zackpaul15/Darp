@@ -16,10 +16,21 @@ use super::{CardContent, Model, PageId, RectF, Row, Tone, session_card};
 /// reference it grows with the window, up to 1.5 times; below the minimum
 /// (a DPI change can briefly leave a window there) it shrinks with it.
 pub fn unit(client: RectF, dpi: f32) -> f32 {
+    unit_for(
+        client,
+        dpi,
+        (CLIENT_WIDTH, CLIENT_HEIGHT),
+        (MIN_WIDTH, MIN_HEIGHT),
+    )
+}
+
+/// [`unit`] for a window whose reference client size is `reference` and
+/// smallest is `min` (DIPs).
+pub fn unit_for(client: RectF, dpi: f32, reference: (i32, i32), min: (i32, i32)) -> f32 {
     let scale = dpi / 96.0;
     let (w, h) = (client.w / scale, client.h / scale);
-    let (ref_w, ref_h) = (CLIENT_WIDTH as f32, CLIENT_HEIGHT as f32);
-    let (min_w, min_h) = (MIN_WIDTH as f32, MIN_HEIGHT as f32);
+    let (ref_w, ref_h) = (reference.0 as f32, reference.1 as f32);
+    let (min_w, min_h) = (min.0 as f32, min.1 as f32);
     let k = if w >= ref_w && h >= ref_h {
         (w / ref_w).min(h / ref_h).min(1.5)
     } else if w < min_w || h < min_h {
@@ -70,8 +81,9 @@ pub fn layout_page(page: PageId, client: RectF, dpi: f32, model: &Model) -> Vec<
     out
 }
 
-/// The Game settings page: the seven ◀ ▶ rows in a box, the line saying
-/// when changes apply, and the page's message.
+/// The Game settings page: the seven ◀ ▶ rows in a box; under it the All
+/// graphics settings… button with the line saying when changes apply beside
+/// it; then the page's message.
 fn settings_page(content: RectF, u: f32, model: &Model, out: &mut Vec<Widget>) {
     let heights: Vec<f32> = model
         .quick
@@ -97,13 +109,29 @@ fn settings_page(content: RectF, u: f32, model: &Model, out: &mut Vec<Widget>) {
                 note: row.note.clone(),
                 enabled: row.editable && !model.settings_missing,
                 line: i != last,
+                changed: false,
+                selected: false,
             },
         ));
     }
-    let caption = RectF::new(
+    let button = RectF::new(
         glass.rect.x,
         glass.rect.bottom() + t::CAPTION_GAP * u,
-        glass.rect.w,
+        ButtonId::AllSettings.width() * u,
+        t::CHIP_H * u,
+    );
+    out.push(Widget::new(
+        WidgetId::Button(ButtonId::AllSettings),
+        button,
+        WidgetKind::Button {
+            label: ButtonId::AllSettings.label().to_owned(),
+        },
+    ));
+    let caption_x = button.right() + t::CHIP_GAP * u;
+    let caption = RectF::new(
+        caption_x,
+        button.y + (button.h - t::CAPTION_H * u) / 2.0,
+        (glass.rect.right() - caption_x).max(0.0),
         t::CAPTION_H * u,
     );
     out.push(Widget::new(
@@ -117,7 +145,8 @@ fn settings_page(content: RectF, u: f32, model: &Model, out: &mut Vec<Widget>) {
     let missing = model
         .settings_missing
         .then(|| (NO_SETTINGS_FILE.to_owned(), Tone::Warn));
-    message(PageId::GameSettings, caption, u, model, missing, out);
+    let above = RectF::new(glass.rect.x, button.y, glass.rect.w, button.h);
+    message(PageId::GameSettings, above, u, model, missing, out);
 }
 
 /// The Tools page: its rows in a box, or the Clear cache confirmation in
@@ -190,6 +219,8 @@ fn setup_page(content: RectF, u: f32, model: &Model, out: &mut Vec<Widget>) {
                 note: None,
                 enabled: true,
                 line: true,
+                changed: false,
+                selected: false,
             },
         ));
     }
@@ -741,6 +772,9 @@ mod tests {
                     for id in expected {
                         find(&widgets, id);
                     }
+                    if page == PageId::GameSettings {
+                        find(&widgets, WidgetId::Button(ButtonId::AllSettings));
+                    }
                     if page == PageId::Play {
                         // The bad session's card buttons.
                         let card = find(&widgets, WidgetId::LastSession).rect;
@@ -818,6 +852,25 @@ mod tests {
                     let caption = find(&widgets, WidgetId::Caption);
                     assert!(caption.rect.y >= glass.rect.bottom());
                     assert!(message.rect.y >= caption.rect.bottom());
+                    // All graphics settings… under the box, after its last
+                    // row in the focus order, the caption beside it.
+                    let button = find(&widgets, WidgetId::Button(ButtonId::AllSettings));
+                    assert!(button.rect.y >= glass.rect.bottom());
+                    assert!((button.rect.x - glass.rect.x).abs() < 0.01);
+                    assert!(button.rect.right() <= caption.rect.x);
+                    assert!(
+                        caption.rect.y >= button.rect.y
+                            && caption.rect.bottom() <= button.rect.bottom()
+                    );
+                    assert!(caption.rect.right() <= glass.rect.right() + 0.01);
+                    assert!(message.rect.y >= button.rect.bottom());
+                    let order: Vec<WidgetId> = widgets
+                        .iter()
+                        .filter(|w| w.interactive() && !w.in_column())
+                        .map(|w| w.id)
+                        .collect();
+                    assert_eq!(order.last(), Some(&WidgetId::Button(ButtonId::AllSettings)));
+                    assert_eq!(order.len(), QUICK_KEYS.len() + 1);
                     assert!(matches!(
                         &caption.kind,
                         WidgetKind::Text { text, style: TextStyle::Caption }

@@ -11,12 +11,13 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STRETCH_SEMI_CONDENSED, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL,
     DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_GRID_FIT_MODE_DISABLED, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC, DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
-    DWRITE_TEXT_RANGE, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-    DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteFactory2,
-    IDWriteFactory5, IDWriteFontCollection, IDWriteInMemoryFontFileLoader, IDWriteRenderingParams,
-    IDWriteRenderingParams1, IDWriteTextFormat, IDWriteTextLayout, IDWriteTextLayout1,
+    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
+    DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
+    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE, DWRITE_TRIMMING,
+    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
+    DWriteCreateFactory, IDWriteFactory, IDWriteFactory2, IDWriteFactory5, IDWriteFontCollection,
+    IDWriteInMemoryFontFileLoader, IDWriteRenderingParams, IDWriteRenderingParams1,
+    IDWriteTextFormat, IDWriteTextLayout, IDWriteTextLayout1,
 };
 use windows::core::{IUnknown, Interface, PCWSTR, Result, w};
 
@@ -270,6 +271,33 @@ impl Text {
         }
     }
 
+    /// `s` on as many lines as it needs in a `max_w`×`max_h` box, set in
+    /// `style`: words wrapped, from the top. Lines past the box overflow it
+    /// (the caller clips).
+    pub(super) fn paragraph(
+        &self,
+        s: &str,
+        style: Style,
+        max_w: f32,
+        max_h: f32,
+    ) -> Result<IDWriteTextLayout> {
+        let layout = self.layout(s, style, max_w, max_h)?;
+        unsafe {
+            layout.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
+            layout.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
+        }
+        Ok(layout)
+    }
+
+    /// The height a laid-out text takes.
+    pub(super) fn height(layout: &IDWriteTextLayout) -> f32 {
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        match unsafe { layout.GetMetrics(&mut metrics) } {
+            Ok(()) => metrics.height,
+            Err(_) => 0.0,
+        }
+    }
+
     /// The width `s` takes on one line.
     pub fn measure(&self, s: &str, style: Style) -> f32 {
         let Ok(layout) = self.layout(s, style.align(Align::Start), 100_000.0, 1_000.0) else {
@@ -409,7 +437,6 @@ fn resolve(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::theme as t;
     use crate::ui::widgets;
 
     /// The embedded faces load into DirectWrite and each role finds the face
@@ -470,8 +497,11 @@ mod tests {
     #[test]
     fn chip_labels_fit_their_width() {
         let text = Text::new().expect("DirectWrite");
-        let style = Style::new(Font::Display, t::CHIP_SIZE);
         for button in widgets::ButtonId::ALL {
+            let mut style = Style::new(Font::Display, button.text_size());
+            if button.primary() {
+                style = style.spaced(0.04);
+            }
             let w = text.measure(button.label(), style);
             assert!(w > 10.0, "{button:?} measured {w}");
             assert!(w + 20.0 <= button.width(), "{button:?} is {w} wide");

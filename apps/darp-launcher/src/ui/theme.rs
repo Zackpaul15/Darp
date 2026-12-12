@@ -53,6 +53,9 @@ pub const fn rgba(hex: u32, a: f32) -> Rgba {
 
 /// The title bar (`DWMWA_CAPTION_COLOR`), as a `COLORREF` (0x00BBGGRR) of `#170a35`.
 pub const CAPTION_COLORREF: u32 = 0x0035_0A17;
+/// The title bar's border (`#6D28D9`) and text (`#C084FC`), as `COLORREF`s.
+pub const BORDER_COLORREF: u32 = 0x00D9_286D;
+pub const TITLE_TEXT_COLORREF: u32 = 0x00FC_84C0;
 
 /// Background diagonal: top left, middle (45 %), bottom right.
 pub const BG_START: u32 = 0x2a1257;
@@ -235,3 +238,43 @@ pub const MESSAGE_H: f32 = 20.0;
 /// Gaps above the caption and the message.
 pub const CAPTION_GAP: f32 = 8.0;
 pub const MESSAGE_GAP: f32 = 6.0;
+
+// ── All graphics settings window (Task 12) ─────────────────────────────────
+
+/// Client size at 96 DPI (DIPs), and its smallest.
+pub const GFX_WIDTH: i32 = 900;
+pub const GFX_HEIGHT: i32 = 600;
+pub const GFX_MIN_WIDTH: i32 = 700;
+pub const GFX_MIN_HEIGHT: i32 = 480;
+/// Padding (`3.5% 4%` of the reference) and the gap between its two sides,
+/// as shares of the client size; the list's side against the description's
+/// (`flex: 1.1` and `.9`).
+pub const GFX_PAD_X: f32 = 0.04;
+pub const GFX_PAD_Y: f32 = 0.035;
+pub const GFX_SIDE_GAP: f32 = 0.04;
+pub const GFX_LIST_FLEX: f32 = 1.1;
+pub const GFX_ABOUT_FLEX: f32 = 0.9;
+/// GRAPHICS SETTINGS, and the line under it.
+pub const GFX_TITLE_SIZE: f32 = 28.0;
+pub const GFX_TITLE_H: f32 = 34.0;
+pub const GFX_SUBTITLE_H: f32 = 18.0;
+pub const GFX_SUBTITLE_GAP: f32 = 6.0;
+/// The list box's padding above and below its rows, and a group heading's
+/// height (its gap above included).
+pub const GFX_LIST_PAD_Y: f32 = 8.0;
+pub const GFX_HEADING_H: f32 = 28.0;
+/// The scroll bar: its width, and its gap from the rows.
+pub const SCROLL_W: f32 = 4.0;
+pub const SCROLL_GAP: f32 = 6.0;
+pub const SCROLL_TRACK: Rgba = rgba(0xffffff, 0.06);
+pub const SCROLL_THUMB: Rgba = rgba(0xd8b4fe, 0.45);
+/// The description box: at most this tall; its text's size, and the gap
+/// under it.
+pub const ABOUT_MAX_H: f32 = 230.0;
+pub const ABOUT_SIZE: f32 = 13.0;
+pub const ABOUT_GAP: f32 = 8.0;
+/// The window's buttons: their height, and Save's label size.
+pub const GFX_BUTTON_H: f32 = 30.0;
+pub const SAVE_SIZE: f32 = 16.0;
+/// A wrapped message's box: three lines.
+pub const GFX_MESSAGE_H: f32 = 54.0;

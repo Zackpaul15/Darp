@@ -66,6 +66,7 @@ pub enum TargetKind {
     /// Never in the current table: every `Target` variant has a kind of its
     /// own above. A new variant breaks the build of this module's tests
     /// until it is named here and in their `kind_of`.
+    #[allow(dead_code, reason = "never in the current table, by design")]
     Other,
 }
 
@@ -87,6 +88,9 @@ pub struct Setting {
     pub about: &'static str,
     pub target: TargetKind,
     pub choices: &'static [Choice],
+    /// Kept as `larp_game` has it (`table_matches_larp_game`); the launcher
+    /// always says a change applies at the next launch.
+    #[allow(dead_code, reason = "the launcher always says next launch")]
     pub when: When,
     /// An environment variable that sets the same thing and wins over the file.
     pub env: Option<&'static str>,

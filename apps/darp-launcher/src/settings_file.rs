@@ -291,6 +291,7 @@ impl SettingsFile {
         })
     }
 
+    #[cfg_attr(not(test), allow(dead_code, reason = "the reader's tests check it"))]
     pub fn encoding(&self) -> Encoding {
         self.encoding
     }
