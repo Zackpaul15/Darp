@@ -56,6 +56,11 @@ pub fn layout_page(page: PageId, client: RectF, dpi: f32, model: &Model) -> Vec<
     }
     for w in &mut out {
         w.focused = model.focus == Some(w.id);
+        w.hover = model
+            .hover
+            .iter()
+            .find(|(id, _)| *id == w.id)
+            .map_or(0.0, |&(_, amount)| amount);
     }
     out
 }
@@ -152,11 +157,14 @@ fn play(content: RectF, u: f32, model: &Model, out: &mut Vec<Widget>) {
     let card_h = card_height(&card, u)
         .min(content.bottom() - card_y)
         .max(0.0);
+    let card_rect = RectF::new(content.x, card_y, left_w, card_h);
+    let buttons = card_buttons(&card, card_rect, u);
     out.push(Widget::new(
         WidgetId::LastSession,
-        RectF::new(content.x, card_y, left_w, card_h),
+        card_rect,
         WidgetKind::Card(card),
     ));
+    out.extend(buttons);
     out.push(info_list(
         WidgetId::System,
         "System",
@@ -174,6 +182,35 @@ fn list_page(page: PageId, content: RectF, u: f32, rows: &[Row]) -> Widget {
     };
     let area = RectF::new(content.x, content.y, content.w.min(max_w * u), content.h);
     info_list(WidgetId::List(page), page.label(), rows, area, u)
+}
+
+/// A card's buttons, in a row under its lines; those the card is too small
+/// to hold are left out.
+fn card_buttons(card: &CardContent, rect: RectF, u: f32) -> Vec<Widget> {
+    let y = rect.y
+        + u * (t::CARD_PAD_Y
+            + t::CARD_TITLE_H
+            + t::CARD_TITLE_GAP
+            + card.lines.len() as f32 * t::CARD_LINE_H
+            + t::CHIP_GAP);
+    let (w, h) = (t::CHIP_W * u, t::CHIP_H * u);
+    let mut x = rect.x + t::CARD_PAD_X * u;
+    let mut out = Vec::new();
+    for &button in &card.buttons {
+        let chip = RectF::new(x, y, w, h);
+        if chip.right() > rect.right() - t::CARD_PAD_X * u || chip.bottom() > rect.bottom() {
+            break;
+        }
+        out.push(Widget::new(
+            WidgetId::Button(button),
+            chip,
+            WidgetKind::Button {
+                label: button.label().to_owned(),
+            },
+        ));
+        x = chip.right() + t::CHIP_GAP * u;
+    }
+    out
 }
 
 /// The height a card needs for its title, lines and buttons.
@@ -273,6 +310,7 @@ mod tests {
             running: false,
             page,
             focus: None,
+            hover: Vec::new(),
         }
     }
 

@@ -23,6 +23,34 @@ pub enum WidgetId {
     System,
     /// The list of a page other than Play.
     List(PageId),
+    /// A small button (a chip in a card, or a page's button).
+    Button(ButtonId),
+    /// A setting's ◀ value ▶ row, by its `settings_table` key.
+    #[allow(
+        dead_code,
+        reason = "the Game settings page (Task 11) lays out these rows"
+    )]
+    Setting(&'static str),
+}
+
+/// What a small button does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ButtonId {
+    OpenLog,
+    ZipLogs,
+}
+
+impl ButtonId {
+    /// Every button, for the test that measures their labels.
+    #[cfg(test)]
+    pub const ALL: [ButtonId; 2] = [ButtonId::OpenLog, ButtonId::ZipLogs];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ButtonId::OpenLog => "Open log",
+            ButtonId::ZipLogs => "Zip logs",
+        }
+    }
 }
 
 /// The styles of plain text.
@@ -65,9 +93,24 @@ pub enum WidgetKind {
     PlayButton {
         enabled: bool,
     },
-    /// A glass box with a title, lines and small buttons (Last session).
+    /// A glass box with a title and lines (Last session). Its buttons are
+    /// [`WidgetKind::Button`]s of their own, laid out inside it.
     Card(CardContent),
     InfoList(InfoList),
+    /// A small rounded button (`theme::CHIP_W` wide).
+    Button {
+        label: String,
+    },
+    /// A setting changed with ◀ ▶ (Left/Right step it rather than moving
+    /// the focus).
+    #[allow(
+        dead_code,
+        reason = "the Game settings page (Task 11) lays out these rows"
+    )]
+    Stepper {
+        label: String,
+        value: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -76,8 +119,12 @@ pub struct Widget {
     /// In device pixels.
     pub rect: RectF,
     pub kind: WidgetKind,
-    /// Has the keyboard and controller focus (a later task moves it).
+    /// Has the keyboard and controller focus, and the ring is shown
+    /// (`Model::focus`).
     pub focused: bool,
+    /// How far the mouse-hover highlight has faded in, 0..=1
+    /// (`Model::hover`).
+    pub hover: f32,
 }
 
 impl Widget {
@@ -87,23 +134,23 @@ impl Widget {
             rect,
             kind,
             focused: false,
+            hover: 0.0,
         }
     }
 
-    /// Takes clicks, keys or the controller.
-    #[allow(
-        dead_code,
-        reason = "focus (Task 10) moves between interactive widgets"
-    )]
+    /// Takes clicks, keys or the controller: the focus moves between these,
+    /// in the order of the widget list.
     pub fn interactive(&self) -> bool {
         matches!(
             self.kind,
-            WidgetKind::Tab { .. } | WidgetKind::PlayButton { .. }
+            WidgetKind::Tab { .. }
+                | WidgetKind::PlayButton { .. }
+                | WidgetKind::Button { .. }
+                | WidgetKind::Stepper { .. }
         )
     }
 
     /// Belongs to the left column rather than the page.
-    #[cfg(test)]
     pub fn in_column(&self) -> bool {
         matches!(
             self.id,
@@ -175,11 +222,32 @@ pub fn draw_backdrop(p: &Painter, widgets: &[Widget]) {
     }
 }
 
-/// Paints every widget, over what [`draw_backdrop`] drew.
+/// Paints every widget, over what [`draw_backdrop`] drew, then the focus
+/// ring. Hover and focus are drawn here, each paint, never into the backdrop.
 pub fn draw_all(p: &Painter, widgets: &[Widget]) {
     for w in widgets {
         draw(p, w);
     }
+    for w in widgets.iter().filter(|w| w.focused) {
+        draw_focus_ring(p, w);
+    }
+}
+
+/// An accent ring just outside the focused widget, following its corners.
+fn draw_focus_ring(p: &Painter, w: &Widget) {
+    let u = p.u;
+    let radius = match w.kind {
+        WidgetKind::Tab { .. } => t::TAB_RADIUS * u,
+        WidgetKind::Button { .. } => w.rect.h / 2.0,
+        _ => t::GLASS_RADIUS * u,
+    };
+    let gap = t::FOCUS_GAP * u;
+    p.stroke_round(
+        w.rect.inset(-gap),
+        radius + gap,
+        t::ACCENT,
+        t::FOCUS_WIDTH * p.px,
+    );
 }
 
 fn draw(p: &Painter, w: &Widget) {
@@ -204,19 +272,13 @@ fn draw(p: &Painter, w: &Widget) {
                 t::TEXT_SHADOW,
             ),
         },
-        WidgetKind::Tab { page, selected } => draw_tab(p, r, *page, *selected),
+        WidgetKind::Tab { page, selected } => draw_tab(p, r, *page, *selected, w.hover),
         WidgetKind::Notice { text } => draw_notice(p, r, text),
-        WidgetKind::PlayButton { enabled } => draw_play(p, r, *enabled),
+        WidgetKind::PlayButton { enabled } => draw_play(p, r, *enabled, w.hover),
         WidgetKind::Card(card) => draw_card(p, r, card),
         WidgetKind::InfoList(list) => draw_list(p, r, list),
-    }
-    if w.focused {
-        p.stroke_round(
-            r.inset(-3.0 * u),
-            (t::GLASS_RADIUS + 3.0) * u,
-            t::ACCENT,
-            2.0 * p.px,
-        );
+        WidgetKind::Button { label } => draw_button(p, r, label, w.hover),
+        WidgetKind::Stepper { label, value } => draw_stepper(p, r, label, value, w.hover),
     }
 }
 
@@ -238,13 +300,23 @@ fn draw_title(p: &Painter, r: RectF, text: &str) {
     }
 }
 
-fn draw_tab(p: &Painter, r: RectF, page: PageId, selected: bool) {
+fn draw_tab(p: &Painter, r: RectF, page: PageId, selected: bool, hover: f32) {
     let u = p.u;
     if selected {
         p.fill_round(r, t::TAB_RADIUS * u, t::TAB_ON_FILL);
         p.stroke_round(r, t::TAB_RADIUS * u, t::TAB_ON_EDGE, p.px);
+        if hover > 0.0 {
+            p.fill_round(r, t::TAB_RADIUS * u, t::HOVER_SHEEN.fade(hover));
+        }
+    } else if hover > 0.0 {
+        p.fill_round(
+            r,
+            t::TAB_RADIUS * u,
+            t::TAB_ON_FILL.fade(t::TAB_HOVER * hover),
+        );
     }
-    let ink = t::BODY.fade(if selected { 1.0 } else { t::TAB_OFF_ALPHA });
+    let off = t::TAB_OFF_ALPHA + (1.0 - t::TAB_OFF_ALPHA) * hover;
+    let ink = t::BODY.fade(if selected { 1.0 } else { off });
     let (pad, icon) = (12.0 * u, 14.0 * u);
     let icon_box = RectF::new(r.x + pad, r.y + (r.h - icon) / 2.0, icon, icon);
     draw_icon(p, page, icon_box, ink);
@@ -355,10 +427,13 @@ fn draw_notice(p: &Painter, r: RectF, text: &str) {
     );
 }
 
-fn draw_play(p: &Painter, r: RectF, enabled: bool) {
+fn draw_play(p: &Painter, r: RectF, enabled: bool, hover: f32) {
     let radius = t::GLASS_RADIUS * p.u;
     if enabled {
         p.gradient_round(r, radius, t::PLAY_FROM, t::PLAY_TO);
+        if hover > 0.0 {
+            p.fill_round(r, radius, t::HOVER_SHEEN.fade(hover));
+        }
         p.stroke_round(r, radius, t::PLAY_BORDER, p.px);
     } else {
         p.fill_round(r, radius, t::MUTED.fade(0.2));
@@ -421,24 +496,80 @@ fn draw_card(p: &Painter, r: RectF, card: &CardContent) {
         );
         y += h;
     }
-    if !card.buttons.is_empty() {
-        y += t::CHIP_GAP * u;
-        let mut x = inner.x;
-        for label in &card.buttons {
-            let w = p.measure(label, Style::new(Font::Display, t::CHIP_SIZE * u)) + 20.0 * u;
-            let chip = RectF::new(x, y, w, t::CHIP_H * u);
-            p.fill_round(chip, chip.h / 2.0, t::CHIP_FILL);
-            p.stroke_round(chip, chip.h / 2.0, t::CHIP_EDGE, p.px);
-            p.text(
-                label,
-                chip,
-                Style::new(Font::Display, t::CHIP_SIZE * u).align(Align::Center),
-                t::BODY,
-            );
-            x = chip.right() + t::CHIP_GAP * u;
-        }
-    }
     p.unclip();
+}
+
+/// A small rounded button: a chip with its label in the display face.
+fn draw_button(p: &Painter, r: RectF, label: &str, hover: f32) {
+    let radius = r.h / 2.0;
+    p.fill_round(r, radius, t::CHIP_FILL);
+    if hover > 0.0 {
+        p.fill_round(r, radius, t::HOVER_SHEEN.fade(hover));
+    }
+    p.stroke_round(r, radius, t::CHIP_EDGE, p.px);
+    p.text(
+        label,
+        r,
+        Style::new(Font::Display, t::CHIP_SIZE * p.u).align(Align::Center),
+        t::BODY,
+    );
+}
+
+/// A ◀ value ▶ row: the label on the left, the value between two arrows on
+/// the right.
+fn draw_stepper(p: &Painter, r: RectF, label: &str, value: &str, hover: f32) {
+    let u = p.u;
+    if hover > 0.0 {
+        p.fill_round(r, t::TAB_RADIUS * u, t::HOVER_SHEEN.fade(hover));
+    }
+    let pad = t::CARD_PAD_X * u;
+    let label = label.to_uppercase();
+    let label_style = Style::new(Font::Display, t::ROW_LABEL_SIZE * u).spaced(t::ROW_LABEL_SPACING);
+    let label_w = p.measure(&label, label_style).min(r.w * 0.5);
+    p.text(
+        &label,
+        RectF::new(r.x + pad, r.y, label_w + p.px, r.h),
+        label_style,
+        t::MUTED,
+    );
+    let arrow = 8.0 * u;
+    let cy = r.y + r.h / 2.0;
+    let right = r.right() - pad;
+    let left = (r.x + pad + label_w + 14.0 * u).min(right - 2.0 * arrow);
+    p.path(
+        &[
+            (left + arrow, cy - arrow / 2.0),
+            (left + arrow, cy + arrow / 2.0),
+            (left, cy),
+        ],
+        t::ACCENT,
+        true,
+        true,
+        0.0,
+    );
+    p.path(
+        &[
+            (right - arrow, cy - arrow / 2.0),
+            (right - arrow, cy + arrow / 2.0),
+            (right, cy),
+        ],
+        t::ACCENT,
+        true,
+        true,
+        0.0,
+    );
+    let inside = left + arrow + 6.0 * u;
+    p.text(
+        value,
+        RectF::new(
+            inside,
+            r.y,
+            (right - arrow - 6.0 * u - inside).max(0.0),
+            r.h,
+        ),
+        Style::new(Font::Body, t::ROW_VALUE_SIZE * u).align(Align::Center),
+        t::BODY,
+    );
 }
 
 fn draw_list(p: &Painter, r: RectF, list: &InfoList) {

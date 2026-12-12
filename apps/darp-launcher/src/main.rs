@@ -32,6 +32,7 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
@@ -55,23 +56,29 @@ use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_DISABLED, ODS_FOCUS, ODS_SELECTED};
-use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+use windows::Win32::UI::Controls::{
+    DRAWITEMSTRUCT, ODS_DISABLED, ODS_FOCUS, ODS_SELECTED, WM_MOUSELEAVE,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    EnableWindow, GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT,
+    TrackMouseEvent, VK_SHIFT,
+};
 use windows::Win32::UI::Shell::{
     FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BS_OWNERDRAW, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CBS_DROPDOWNLIST, CW_USEDEFAULT,
     CreateWindowExW, DefWindowProcW, DestroyIcon, DispatchMessageW, GetClientRect, GetDlgCtrlID,
-    GetDlgItem, GetMessageW, GetWindowTextW, HICON, ICON_BIG, ICON_SMALL, IDC_ARROW, IMAGE_ICON,
-    LR_DEFAULTCOLOR, LoadCursorW, LoadImageW, MINMAXINFO, MSG, PostMessageW, PostQuitMessage,
-    RegisterClassExW, SIZE_MINIMIZED, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SW_SHOW,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SYSTEM_METRICS_INDEX, SendMessageW, SetWindowPos,
-    SetWindowTextW, ShowWindow, TranslateMessage, WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_COMMAND,
-    WM_CREATE, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED,
-    WM_DRAWITEM, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_PAINT, WM_SETFONT, WM_SETICON, WM_SIZE,
-    WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU,
-    WS_TABSTOP, WS_THICKFRAME,
+    GetDlgItem, GetForegroundWindow, GetMessageW, GetWindowTextW, HICON, ICON_BIG, ICON_SMALL,
+    IDC_ARROW, IMAGE_ICON, IsIconic, KillTimer, LR_DEFAULTCOLOR, LoadCursorW, LoadImageW,
+    MINMAXINFO, MSG, PostMessageW, PostQuitMessage, RegisterClassExW, SIZE_MINIMIZED, SM_CXICON,
+    SM_CXSMICON, SM_CYICON, SM_CYSMICON, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
+    SYSTEM_METRICS_INDEX, SendMessageW, SetTimer, SetWindowPos, SetWindowTextW, ShowWindow,
+    TranslateMessage, WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_COMMAND, WM_CREATE,
+    WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM,
+    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_PAINT, WM_SETFONT, WM_SETICON, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_BORDER, WS_CAPTION,
+    WS_CHILD, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU, WS_TABSTOP, WS_THICKFRAME,
 };
 use windows::core::{PCWSTR, w};
 
@@ -104,6 +111,10 @@ const WM_LAUNCH_DONE: u32 = WM_APP + 1;
 const WM_FSR_DONE: u32 = WM_APP + 2;
 const WM_UTIL_DONE: u32 = WM_APP + 3;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+/// The controller poll timer (`ui::gamepad::POLL_MS`).
+const PAD_TIMER: usize = 1;
+/// Drives the hover fade while one is running.
+const HOVER_TIMER: usize = 2;
 const WINDOW_FRAME: WINDOW_STYLE = WINDOW_STYLE(
     WS_CAPTION.0 | WS_SYSMENU.0 | WS_THICKFRAME.0 | WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0,
 );
@@ -167,6 +178,24 @@ struct Ui {
     /// The icons last sent with `WM_SETICON` (big, small), destroyed when
     /// replaced.
     icons: [Option<HICON>; 2],
+    /// Keyboard, controller and click focus; `model.focus` shows it.
+    focus: ui::focus::Focus,
+    /// The focus ring shows: the keyboard or the controller moved the focus
+    /// last. A click moves it too, but hides the ring.
+    focus_visible: bool,
+    hover: ui::focus::Hover,
+    /// When the hover fade last moved; `None` while nothing fades.
+    hover_tick: Option<Instant>,
+    /// The widget the left button went down on.
+    pressed: Option<ui::widgets::WidgetId>,
+    /// `TrackMouseEvent` will send `WM_MOUSELEAVE`.
+    tracking_mouse: bool,
+    pad: ui::gamepad::Pad,
+    /// `PAD_TIMER` runs: the window is in front and no game runs
+    /// (`model.running`, the game-running flag the launch sets).
+    pad_polling: bool,
+    /// The clock the controller's repeat times count from.
+    epoch: Instant,
 }
 
 thread_local! {
@@ -222,6 +251,155 @@ fn set_window_icons(hwnd: HWND, dpi: u32) {
         // A size that failed to load keeps the old icon on the window.
         if let (Some(old), Some(_)) = (old, new) {
             let _ = unsafe { DestroyIcon(old) };
+        }
+    }
+}
+
+/// The page's widgets as they are drawn now: the layout `Renderer::paint`
+/// draws, for hit-testing and the focus.
+fn page_widgets(hwnd: HWND, ui: &Ui) -> Vec<ui::widgets::Widget> {
+    let mut rc = RECT::default();
+    let _ = unsafe { GetClientRect(hwnd, &mut rc) };
+    let client = ui::RectF::new(
+        0.0,
+        0.0,
+        (rc.right - rc.left).max(0) as f32,
+        (rc.bottom - rc.top).max(0) as f32,
+    );
+    ui::pages::layout_page(ui.model.page, client, ui.dpi as f32, &ui.model)
+}
+
+/// Puts the focus ring on the focused widget, or takes it away.
+fn show_focus(hwnd: HWND, ui: &mut Ui) {
+    ui.model.focus = if ui.focus_visible {
+        ui.focus.current(&page_widgets(hwnd, ui))
+    } else {
+        None
+    };
+}
+
+fn repaint(hwnd: HWND) {
+    unsafe {
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    }
+}
+
+/// A step from a key or the controller. While the ring is hidden, a key
+/// that would move or press only shows where the focus is: nothing is
+/// pressed that the user cannot see.
+fn navigate(hwnd: HWND, nav: ui::focus::Nav) {
+    use ui::focus::{Action, Nav};
+    let action = with_ui(|ui| {
+        let reveal_only =
+            !ui.focus_visible && !matches!(nav, Nav::Back | Nav::NextTab | Nav::PrevTab);
+        ui.focus_visible = true;
+        let action = if reveal_only {
+            Action::None
+        } else {
+            let widgets = page_widgets(hwnd, ui);
+            ui.focus.apply(nav, &widgets)
+        };
+        show_focus(hwnd, ui);
+        action
+    });
+    if let Some(action) = action {
+        perform(hwnd, action);
+    }
+    repaint(hwnd);
+}
+
+/// Does what a key, the controller or a click asked for: a tab shows its
+/// page and Back returns to the Play page. Play, the card's buttons and
+/// ◀ ▶ rows do nothing yet: Task 13 wires Play, later tasks the rest.
+fn perform(hwnd: HWND, action: ui::focus::Action) {
+    use ui::focus::Action;
+    use ui::widgets::WidgetId;
+    match action {
+        Action::Activate(WidgetId::Tab(page)) => show_page(hwnd, page),
+        Action::Back => {
+            if with_ui(|ui| ui.model.page) != Some(ui::PageId::Play) {
+                show_page(hwnd, ui::PageId::Play);
+            }
+        }
+        Action::Activate(_) | Action::Step(..) | Action::None => {}
+    }
+}
+
+/// Shows `page`, with the focus on its tab.
+fn show_page(hwnd: HWND, page: ui::PageId) {
+    with_ui(|ui| {
+        ui.model.page = page;
+        ui.focus.set_page(page);
+        let widgets = page_widgets(hwnd, ui);
+        ui.focus.set(ui::widgets::WidgetId::Tab(page), &widgets);
+        show_focus(hwnd, ui);
+    });
+    repaint(hwnd);
+}
+
+/// The interactive widget at client point (`x`, `y`), in device pixels.
+fn widget_at(hwnd: HWND, ui: &Ui, x: f32, y: f32) -> Option<ui::widgets::WidgetId> {
+    page_widgets(hwnd, ui)
+        .iter()
+        .rev()
+        .find(|w| w.interactive() && w.rect.contains_point(x, y))
+        .map(|w| w.id)
+}
+
+/// The mouse position of a mouse message.
+fn mouse_point(lparam: LPARAM) -> (f32, f32) {
+    let x = (lparam.0 & 0xFFFF) as u16 as i16;
+    let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16;
+    (f32::from(x), f32::from(y))
+}
+
+/// The mouse is now over `id`: its highlight fades in and the old one out,
+/// over `focus::HOVER_MS`; at once while a game runs (nothing animates then).
+fn set_hover(hwnd: HWND, id: Option<ui::widgets::WidgetId>) {
+    let start = with_ui(|ui| {
+        if !ui.hover.set(id) {
+            return false;
+        }
+        let elapsed = if ui.model.running { f32::INFINITY } else { 0.0 };
+        let fading = ui.hover.advance(elapsed);
+        ui.model.hover = ui.hover.amounts();
+        // Already fading: the running timer carries on from its last tick.
+        let start = fading && ui.hover_tick.is_none();
+        if start {
+            ui.hover_tick = Some(Instant::now());
+        }
+        start
+    });
+    if start == Some(true) {
+        unsafe { SetTimer(Some(hwnd), HOVER_TIMER, ui::gamepad::POLL_MS, None) };
+    }
+    repaint(hwnd);
+}
+
+/// Reads the controller only while `active` (the window is in front and
+/// not minimised) and no game runs; otherwise its timer is killed.
+fn update_pad_polling(hwnd: HWND, active: bool) {
+    let change = with_ui(|ui| {
+        let want = active && !ui.model.running;
+        if want == ui.pad_polling {
+            return None;
+        }
+        ui.pad_polling = want;
+        if want {
+            ui.pad.reset();
+        }
+        Some(want)
+    })
+    .flatten();
+    unsafe {
+        match change {
+            Some(true) => {
+                SetTimer(Some(hwnd), PAD_TIMER, ui::gamepad::POLL_MS, None);
+            }
+            Some(false) => {
+                let _ = KillTimer(Some(hwnd), PAD_TIMER);
+            }
+            None => {}
         }
     }
 }
@@ -1142,6 +1320,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_ACTIVATE => {
+            // Low word: activated (not WA_INACTIVE); high word: minimised.
+            let active = (wparam.0 & 0xFFFF) != 0 && (wparam.0 >> 16) & 0xFFFF == 0;
+            update_pad_polling(hwnd, active);
             if (wparam.0 & 0xFFFF) != 0 {
                 let info = STATE.get().and_then(|cell| {
                     let s = cell.lock().ok()?;
@@ -1170,6 +1351,130 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     }
                 }
             }
+            // Gives the window the keyboard focus when it is activated.
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_KEYDOWN => {
+            use ui::focus::Nav;
+            let shift = unsafe { GetKeyState(i32::from(VK_SHIFT.0)) } < 0;
+            match ui::focus::key_to_nav(wparam.0 as u16, shift) {
+                Some(nav) => {
+                    // Bit 30: the key was already down (auto-repeat). A held
+                    // arrow walks on; Enter, Esc and Tab act once.
+                    let repeat = lparam.0 & (1 << 30) != 0;
+                    if !repeat || matches!(nav, Nav::Up | Nav::Down | Nav::Left | Nav::Right) {
+                        navigate(hwnd, nav);
+                    }
+                    LRESULT(0)
+                }
+                None => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+            }
+        }
+        WM_MOUSEMOVE => {
+            let (x, y) = mouse_point(lparam);
+            let track = with_ui(|ui| !std::mem::replace(&mut ui.tracking_mouse, true));
+            if track == Some(true) {
+                let mut leave = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                if unsafe { TrackMouseEvent(&mut leave) }.is_err() {
+                    with_ui(|ui| ui.tracking_mouse = false);
+                }
+            }
+            if let Some(hit) = with_ui(|ui| widget_at(hwnd, ui, x, y)) {
+                set_hover(hwnd, hit);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            with_ui(|ui| ui.tracking_mouse = false);
+            set_hover(hwnd, None);
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            let (x, y) = mouse_point(lparam);
+            let hit = with_ui(|ui| {
+                ui.pressed = widget_at(hwnd, ui, x, y);
+                ui.pressed
+            })
+            .flatten();
+            if hit.is_some() {
+                unsafe { SetCapture(hwnd) };
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let (x, y) = mouse_point(lparam);
+            let (pressed, hit) = with_ui(|ui| (ui.pressed.take(), widget_at(hwnd, ui, x, y)))
+                .unwrap_or((None, None));
+            if pressed.is_some() {
+                // Sends WM_CAPTURECHANGED, so not inside `with_ui`.
+                let _ = unsafe { ReleaseCapture() };
+            }
+            // A click: pressed and released on the same widget. The focus
+            // moves there, without its ring.
+            if let Some(id) = pressed
+                && hit == Some(id)
+            {
+                with_ui(|ui| {
+                    let widgets = page_widgets(hwnd, ui);
+                    ui.focus.set(id, &widgets);
+                    ui.focus_visible = false;
+                    show_focus(hwnd, ui);
+                });
+                perform(hwnd, ui::focus::Action::Activate(id));
+                repaint(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            with_ui(|ui| ui.pressed = None);
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == PAD_TIMER => {
+            let in_front = unsafe { GetForegroundWindow() == hwnd && !IsIconic(hwnd).as_bool() };
+            // Not in front any more (or a game started): stop reading.
+            update_pad_polling(hwnd, in_front);
+            let navs = with_ui(|ui| {
+                if !ui.pad_polling {
+                    return Vec::new();
+                }
+                let now = u64::try_from(ui.epoch.elapsed().as_millis()).unwrap_or(u64::MAX);
+                ui.pad.poll(now)
+            })
+            .unwrap_or_default();
+            for nav in navs {
+                navigate(hwnd, nav);
+            }
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == HOVER_TIMER => {
+            let done = with_ui(|ui| {
+                let now = Instant::now();
+                let elapsed = ui
+                    .hover_tick
+                    .map_or(0.0, |t| now.duration_since(t).as_secs_f32() * 1000.0);
+                ui.hover_tick = Some(now);
+                let elapsed = if ui.model.running {
+                    f32::INFINITY
+                } else {
+                    elapsed
+                };
+                let fading = ui.hover.advance(elapsed);
+                ui.model.hover = ui.hover.amounts();
+                if !fading {
+                    ui.hover_tick = None;
+                }
+                !fading
+            })
+            .unwrap_or(true);
+            if done {
+                let _ = unsafe { KillTimer(Some(hwnd), HOVER_TIMER) };
+            }
+            repaint(hwnd);
             LRESULT(0)
         }
         WM_FSR_DONE => {
@@ -1317,6 +1622,7 @@ fn main() {
         running: false,
         page: ui::PageId::Play,
         focus: None,
+        hover: Vec::new(),
     };
     let system_dpi = unsafe { GetDpiForSystem() }.max(96);
     UI.with(|cell| {
@@ -1326,6 +1632,15 @@ fn main() {
             dpi: forced_dpi.unwrap_or(system_dpi),
             forced_dpi,
             icons: [None, None],
+            focus: ui::focus::Focus::new(ui::PageId::Play),
+            focus_visible: false,
+            hover: ui::focus::Hover::default(),
+            hover_tick: None,
+            pressed: None,
+            tracking_mouse: false,
+            pad: ui::gamepad::Pad::default(),
+            pad_polling: false,
+            epoch: Instant::now(),
         });
     });
 

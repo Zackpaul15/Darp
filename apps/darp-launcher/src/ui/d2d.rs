@@ -1310,6 +1310,19 @@ mod tests {
         assert_eq!(text.formats.borrow().len(), 1);
     }
 
+    /// Every small button's label fits `theme::CHIP_W` with 10 units each
+    /// side (the layout gives buttons that fixed width).
+    #[test]
+    fn chip_labels_fit_their_width() {
+        let text = Text::new().expect("DirectWrite");
+        let style = Style::new(Font::Display, t::CHIP_SIZE);
+        for button in widgets::ButtonId::ALL {
+            let w = text.measure(button.label(), style);
+            assert!(w > 10.0, "{button:?} measured {w}");
+            assert!(w + 20.0 <= t::CHIP_W, "{button:?} is {w} wide");
+        }
+    }
+
     #[test]
     fn points_and_transforms_are_floats() {
         let p: [f32; 2] = unsafe { pt(1.5, -2.0) };

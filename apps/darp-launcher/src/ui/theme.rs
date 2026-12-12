@@ -110,6 +110,15 @@ pub const NOTICE_EDGE: Rgba = rgba(0xf59e0b, 0.5);
 /// Small buttons inside a card (Open log, Zip logs).
 pub const CHIP_FILL: Rgba = rgba(0x140a28, 0.55);
 pub const CHIP_EDGE: Rgba = rgba(0xffffff, 0.14);
+/// Mouse hover (feature A): a light sheen over a button, Play or the
+/// selected tab, and part of the selected tab's fill on another tab; both
+/// fade in and out over `focus::HOVER_MS`.
+pub const HOVER_SHEEN: Rgba = rgba(0xffffff, 0.08);
+pub const TAB_HOVER: f32 = 0.55;
+/// The keyboard and controller focus ring: `ACCENT`, this many device
+/// pixels wide, this many units outside the widget.
+pub const FOCUS_WIDTH: f32 = 2.0;
+pub const FOCUS_GAP: f32 = 3.0;
 /// Lines between list rows.
 pub const ROW_LINE: Rgba = rgba(0xffffff, 0.07);
 
@@ -174,6 +183,9 @@ pub const CARD_TEXT_SIZE: f32 = 12.5;
 pub const CARD_LINE_H: f32 = 19.5;
 pub const CHIP_SIZE: f32 = 12.0;
 pub const CHIP_H: f32 = 24.0;
+/// A small button's width: its label at `CHIP_SIZE` and 10 units each side
+/// (`chip_labels_fit_their_width` measures every label).
+pub const CHIP_W: f32 = 60.0;
 pub const CHIP_GAP: f32 = 8.0;
 
 pub const ROW_LABEL_SIZE: f32 = 11.5;

@@ -4,10 +4,13 @@
 //! positioned [`widgets::Widget`]s for the window's size and DPI (pure, tested);
 //! [`d2d`] draws them, over the background picture ([`picture`]), or the
 //! purple gradient of [`background`] when the picture cannot be decoded. DARP
-//! and PLAY are drawn letters ([`logo`]).
+//! and PLAY are drawn letters ([`logo`]). The keyboard, the mouse and the
+//! controller ([`gamepad`]) share one focus model ([`focus`]).
 
 pub mod background;
 pub mod d2d;
+pub mod focus;
+pub mod gamepad;
 pub mod logo;
 pub mod pages;
 pub mod picture;
@@ -18,6 +21,7 @@ use std::time::Duration;
 
 use crate::logic::{CacheStatus, GpuInfo, UpscalerStatus};
 use crate::session::{self, Exit, Summary};
+use widgets::ButtonId;
 
 /// A rectangle in device pixels.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -60,6 +64,12 @@ impl RectF {
             && other.x < self.right() - E
             && self.y < other.bottom() - E
             && other.y < self.bottom() - E
+    }
+
+    /// Whether point (`x`, `y`) lies in this rectangle (its right and bottom
+    /// edges excluded).
+    pub fn contains_point(&self, x: f32, y: f32) -> bool {
+        x >= self.x && x < self.right() && y >= self.y && y < self.bottom()
     }
 
     /// This rectangle with each side moved in by `by` (out when negative).
@@ -147,12 +157,17 @@ pub struct Model {
     pub tools: Vec<Row>,
     /// Setup page rows (wired in a later task).
     pub setup: Vec<Row>,
-    /// A game started from this launcher is running.
+    /// A game started from this launcher is running (the launch sets it):
+    /// Play is disabled, the controller is not read and nothing animates.
     pub running: bool,
     /// The page shown.
     pub page: PageId,
-    /// The focused widget (keyboard and controller, a later task).
+    /// The focused widget while its ring shows: after the keyboard or the
+    /// controller moved it (a click hides the ring; see `focus::Focus`).
     pub focus: Option<widgets::WidgetId>,
+    /// The mouse-hover highlights and how far each has faded in, 0..=1
+    /// (`focus::Hover::amounts`).
+    pub hover: Vec<(widgets::WidgetId, f32)>,
 }
 
 /// The variables the launcher always sets on the game itself
@@ -293,7 +308,7 @@ pub struct CardContent {
     pub title: String,
     pub title_tone: Tone,
     pub lines: Vec<(String, Tone)>,
-    pub buttons: Vec<String>,
+    pub buttons: Vec<ButtonId>,
 }
 
 /// Play time as the card shows it: `2 h 14 min`, `7 min`, `under a minute`.
@@ -357,7 +372,7 @@ pub fn session_card(summary: Option<&Summary>) -> CardContent {
         lines.push((backup.clone(), backup_tone));
     }
     let buttons = if tone == session::Tone::Bad {
-        vec!["Open log".to_owned(), "Zip logs".to_owned()]
+        vec![ButtonId::OpenLog, ButtonId::ZipLogs]
     } else {
         Vec::new()
     };
@@ -619,7 +634,11 @@ mod tests {
         assert_eq!(card.title_tone, Tone::Bad);
         assert_eq!(card.lines[0].0, "7 min · crashed · log unavailable");
         assert_eq!(card.lines[1].0, "Dump saved: larp-1-2-3-0-crash.dmp");
-        assert_eq!(card.buttons, ["Open log", "Zip logs"]);
+        assert_eq!(card.buttons, [ButtonId::OpenLog, ButtonId::ZipLogs]);
+        assert_eq!(
+            card.buttons.iter().map(|b| b.label()).collect::<Vec<_>>(),
+            ["Open log", "Zip logs"]
+        );
         assert_eq!(played_text(Duration::from_secs(59)), "under a minute");
     }
 

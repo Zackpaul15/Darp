@@ -12,7 +12,7 @@ compiled with the Windows SDK's `rc.exe`).
 | `fonts/BarlowCondensed-OFL.txt`, `fonts/BarlowSemiCondensed-OFL.txt` | The fonts' licence text | Shipped with the fonts | - |
 | `fonts/SquadaOne-Regular.ttf` | Squada One Regular, version 1.001 | Google Fonts, <https://github.com/google/fonts> (`ofl/squadaone`) | SIL Open Font License 1.1, `fonts/SquadaOne-OFL.txt` |
 | `fonts/SquadaOne-OFL.txt` | Squada One's licence text (`OFL.txt` in `ofl/squadaone`, renamed) | Shipped with the font | - |
-| `background.jpg` | The launcher's background picture, 1672×941, sRGB JPEG (quality 86, no metadata) | Darp's own artwork, made by the project owner with Codex; owner approved shipping it with Darp on 2026-12-12. | - |
+| `background.jpg` | The launcher's background picture, 1672×941, sRGB JPEG (quality 86, no metadata) | Darp's own artwork, made by the project owner with Codex; owner approved shipping it with Darp on 2026-12-12. | All rights reserved by the project owner; shipped with Darp |
 | `darp.ico` | The Darp icon: 16, 24, 32, 48, 64 and 256 px | Drawn for Darp: a rounded square in the Play gradient (`#7c3aed` to `#db2777`) with a white "D" set in Barlow Condensed Bold. No third-party or game art | This repository's licence (GPL-3.0-or-later) |
 | `darp.rc` | Names `darp.ico` as icon 1 of `Darp.exe` | Darp | This repository's licence |
 
