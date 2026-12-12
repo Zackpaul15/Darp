@@ -6,6 +6,8 @@ mod hardware;
 mod hash;
 mod layout;
 mod logic;
+#[allow(dead_code, reason = "read by the settings file and pages of later tasks")]
+mod settings_table;
 
 use std::ffi::OsStr;
 use std::fs::{self, File};

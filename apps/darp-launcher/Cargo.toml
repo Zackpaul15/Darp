@@ -29,5 +29,8 @@ windows = { workspace = true, features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[dev-dependencies]
+larp-game = { path = "../../crates/larp-game" }
+
 [lints]
 workspace = true
