@@ -10,6 +10,8 @@ mod logic;
 mod settings_table;
 #[allow(dead_code, reason = "read and written by the settings pages of later tasks")]
 mod settings_file;
+#[allow(dead_code, reason = "read by the settings pages and the main page of later tasks")]
+mod env_rules;
 
 use std::ffi::OsStr;
 use std::fs::{self, File};
