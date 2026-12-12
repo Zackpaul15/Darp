@@ -1,7 +1,8 @@
 //! DirectWrite: the embedded faces (Squada One, Barlow) as an in-memory font
 //! collection, with Bahnschrift from the system when a face is not found;
 //! text formats kept per face, size and alignment; one-line layouts and
-//! measuring for the painter (`d2d::Painter`).
+//! measuring for the painter (`d2d::Painter`). Digits in display text are
+//! set in the body face (ruling R44).
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -232,7 +233,8 @@ impl Text {
     }
 
     /// One line of `s` in a `max_w`×`max_h` box, set in `style`: centred
-    /// vertically, cut with an ellipsis when too long.
+    /// vertically, cut with an ellipsis when too long. Display text has its
+    /// digits in the body face ([`digit_runs`]).
     pub(super) fn layout(
         &self,
         s: &str,
@@ -266,6 +268,21 @@ impl Text {
                         length: wide.len() as u32,
                     },
                 )?;
+            }
+            if font == Font::Display {
+                // Squada One's 1 and 0 read as I and O: digits are set in
+                // the body face, at the same size, on the same baseline.
+                let body = self.face(Font::Body);
+                for (start, length) in digit_runs(&wide) {
+                    let range = DWRITE_TEXT_RANGE {
+                        startPosition: start,
+                        length,
+                    };
+                    layout.SetFontCollection(body.collection.as_ref(), range)?;
+                    layout.SetFontFamilyName(PCWSTR(body.family.as_ptr()), range)?;
+                    layout.SetFontWeight(body.weight, range)?;
+                    layout.SetFontStretch(body.stretch, range)?;
+                }
             }
             Ok(layout)
         }
@@ -355,6 +372,29 @@ fn rendering_params(factory: &IDWriteFactory) -> Option<IDWriteRenderingParams> 
             .cast()
             .ok()
     }
+}
+
+/// The runs of ASCII digits in `wide` (UTF-16), as (start, length) in code
+/// units. Squada One's `1` and `0` read as `I` and `O` ("HDRIO"), so display
+/// text draws these runs in the body face (ruling R44).
+pub(super) fn digit_runs(wide: &[u16]) -> Vec<(u32, u32)> {
+    let is_digit = |c: u16| (u16::from(b'0')..=u16::from(b'9')).contains(&c);
+    let mut runs = Vec::new();
+    let mut start = None;
+    for (i, &c) in wide.iter().enumerate() {
+        match (is_digit(c), start) {
+            (true, None) => start = Some(i),
+            (false, Some(from)) => {
+                runs.push((from as u32, (i - from) as u32));
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(from) = start {
+        runs.push((from as u32, (wide.len() - from) as u32));
+    }
+    runs
 }
 
 fn text_alignment(align: Align) -> DWRITE_TEXT_ALIGNMENT {
@@ -490,6 +530,53 @@ mod tests {
         // The format is made once and kept.
         text.measure("Tools", style);
         assert_eq!(text.formats.borrow().len(), 1);
+    }
+
+    /// Runs of ASCII digits, counted in UTF-16 code units; other digits
+    /// (superscripts, full-width) are not runs.
+    #[test]
+    fn digit_runs_find_each_run_of_ascii_digits() {
+        let runs = |s: &str| digit_runs(&s.encode_utf16().collect::<Vec<_>>());
+        assert_eq!(runs(""), vec![]);
+        assert_eq!(runs("Frame generation"), vec![]);
+        assert_eq!(runs("HDR10 output"), vec![(3, 2)]);
+        assert_eq!(runs("4K 60 fps 120"), vec![(0, 1), (3, 2), (10, 3)]);
+        assert_eq!(runs("2560x1440"), vec![(0, 4), (5, 4)]);
+        assert_eq!(runs("r\u{E9}glage 2"), vec![(8, 1)]);
+        // An emoji is two code units: the run after it starts at 3.
+        assert_eq!(runs("\u{1F3AE}x9"), vec![(3, 1)]);
+        assert_eq!(runs("x\u{B2} \u{FF11}"), vec![]);
+    }
+
+    /// Display text sets its digits in the body face, at the same size; the
+    /// letters keep the display face. Body text is left as it is.
+    #[test]
+    fn display_digits_are_set_in_the_body_face() {
+        let text = Text::new().expect("DirectWrite");
+        let family_at = |layout: &IDWriteTextLayout, at: u32| {
+            let mut name = [0u16; 64];
+            let mut size = 0.0f32;
+            unsafe {
+                layout
+                    .GetFontFamilyName(at, &mut name, None)
+                    .expect("family name");
+                layout.GetFontSize(at, &mut size, None).expect("size");
+            }
+            let end = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+            (String::from_utf16_lossy(&name[..end]), size)
+        };
+        let display = text
+            .layout("HDR10 OUTPUT", Style::new(Font::Display, 15.0), 400.0, 40.0)
+            .expect("layout");
+        assert_eq!(family_at(&display, 0), ("Squada One".to_owned(), 15.0));
+        assert_eq!(family_at(&display, 3), ("Barlow".to_owned(), 15.0));
+        assert_eq!(family_at(&display, 4), ("Barlow".to_owned(), 15.0));
+        assert_eq!(family_at(&display, 5), ("Squada One".to_owned(), 15.0));
+        let body = text
+            .layout("HDR10 output", Style::new(Font::Body, 13.0), 400.0, 40.0)
+            .expect("layout");
+        assert_eq!(family_at(&body, 3), ("Barlow".to_owned(), 13.0));
+        assert_eq!(family_at(&body, 0), ("Barlow".to_owned(), 13.0));
     }
 
     /// Every small button's label fits its width (`ButtonId::width`, which

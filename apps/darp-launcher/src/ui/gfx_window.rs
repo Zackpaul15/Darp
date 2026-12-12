@@ -40,7 +40,7 @@ use crate::procs;
 use crate::settings_file::{Pick, SaveError, SettingsFile, parse_choice};
 use crate::settings_table::{Page, SETTINGS, Setting, TargetKind};
 
-use super::content::{self, NO_SETTINGS_FILE, QuickRow, RELOADED, step_text};
+use super::content::{self, NO_SETTINGS_FILE, QuickRow, step_text};
 use super::d2d::{Painted, Renderer};
 use super::focus::{Hover, Nav, key_to_nav};
 use super::gamepad::{POLL_MS, Pad};
@@ -57,8 +57,8 @@ pub const GROUPS: [(Page, &str); 2] = [
 ];
 
 pub const TITLE: &str = "Graphics settings";
-pub const SUBTITLE: &str =
-    "Saved to settings.ini when you press Save. Only while the game is closed.";
+/// Short enough to show whole at the smallest size (700 DIPs wide).
+pub const SUBTITLE: &str = "Saved to settings.ini on Save, only while the game is closed.";
 /// When a change reaches the game: the launcher always says the next launch
 /// (what the F10 menu does is named only in a setting's description).
 pub const APPLIES: &str = "Applies at next launch";
@@ -250,8 +250,10 @@ impl Sheet {
     /// when the file was written.
     ///
     /// A file changed since it was read (the F10 menu saved) is not written
-    /// over: it is read again and the changes are dropped, as the Game
-    /// settings page does. A refusal or a write error keeps them.
+    /// over: it is read again, and each change is held again on it. A change
+    /// the file now has drops out; the rest stay held for the next Save, and
+    /// every row not changed here shows the file's new value. A refusal or a
+    /// write error keeps the changes as they are.
     pub fn save(&mut self, guard: impl Guard) -> bool {
         if let Err(e) = guard(CHANGING_SETTINGS) {
             self.message = Some((e, Tone::Bad));
@@ -294,12 +296,27 @@ impl Sheet {
                 true
             }
             Err(SaveError::ChangedSinceRead) => {
-                self.cancel();
+                let held = std::mem::replace(&mut self.edits, vec![None; self.settings.len()]);
+                self.message = None;
                 self.read();
-                self.message = Some((
-                    format!("{RELOADED}; your changes were not saved"),
-                    Tone::Warn,
-                ));
+                if self.file.is_none() {
+                    // Gone or unreadable now: there is nothing to hold the
+                    // changes against.
+                    if self.message.is_none() {
+                        self.message = Some((
+                            "settings.ini changed on disk and is gone; your changes were not saved."
+                                .to_owned(),
+                            Tone::Warn,
+                        ));
+                    }
+                    return false;
+                }
+                for (i, edit) in held.into_iter().enumerate() {
+                    if let Some(text) = edit {
+                        self.hold(i, text);
+                    }
+                }
+                self.message = Some((changed_on_disk(self.changes()), Tone::Warn));
                 false
             }
             Err(SaveError::Io(e)) => {
@@ -307,6 +324,17 @@ impl Sheet {
                 false
             }
         }
+    }
+}
+
+/// What Save says when settings.ini changed on disk since it was read and
+/// `held` changes are still held against the file as it is now.
+fn changed_on_disk(held: usize) -> String {
+    const HEAD: &str = "settings.ini changed on disk (F10?); reloaded.";
+    match held {
+        0 => format!("{HEAD} It already has your changes."),
+        1 => format!("{HEAD} 1 change is still held; check it and press Save again."),
+        n => format!("{HEAD} {n} changes are still held; check them and press Save again."),
     }
 }
 
@@ -839,8 +867,8 @@ const WHEEL_ENTRIES: i32 = 3;
 struct Gfx {
     hwnd: Option<HWND>,
     owner: HWND,
-    /// `None` when Direct2D could not start: the window is then plain.
-    renderer: Option<Renderer>,
+    /// Without one the window is not opened ([`open`] says why).
+    renderer: Renderer,
     model: GfxModel,
     dpi: u32,
     hover: Hover,
@@ -881,12 +909,16 @@ pub fn open(owner: HWND, data_dir: &Path) -> Result<(), String> {
         return Ok(());
     }
     let path = data_dir.join("7952987A").join("settings.ini");
+    // No blank window: without Direct2D the window is not opened, and the
+    // launcher says so.
+    let renderer = Renderer::plain()
+        .map_err(|e| format!("Could not open the graphics settings window: {e}"))?;
     let sheet = Sheet::open(path, Box::new(|name| std::env::var(name).ok()));
     let dpi = unsafe { GetDpiForWindow(owner) }.max(96);
     let state = Gfx {
         hwnd: None,
         owner,
-        renderer: Renderer::plain().ok(),
+        renderer,
         model: GfxModel::new(sheet),
         dpi,
         hover: Hover::default(),
@@ -1227,9 +1259,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 ((lparam.0 >> 16) & 0xFFFF) as u32,
             );
             with_gfx(|g| {
-                if let Some(renderer) = g.renderer.as_mut() {
-                    renderer.resize(width, height);
-                }
+                g.renderer.resize(width, height);
                 g.model.follow(client_rect(hwnd), g.dpi as f32);
             });
             repaint(hwnd);
@@ -1241,15 +1271,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let painted = with_gfx(|g| {
                 let dpi = g.dpi as f32;
                 let model = &g.model;
-                g.renderer.as_mut().map(|r| {
-                    r.paint_widgets(hwnd, |client| {
-                        (unit(client, dpi), model.layout(client, dpi))
-                    })
+                g.renderer.paint_widgets(hwnd, |client| {
+                    (unit(client, dpi), model.layout(client, dpi))
                 })
-            })
-            .flatten();
+            });
             if matches!(painted, None | Some(Painted::NotDrawn)) {
-                // No Direct2D: at least the background colour, not garbage.
+                // Direct2D could not draw this time: at least the
+                // background colour, not garbage.
                 unsafe {
                     let brush = CreateSolidBrush(BG_DARK);
                     let mut client = RECT::default();
@@ -1441,7 +1469,8 @@ mod tests {
     use std::path::Path;
 
     use crate::settings_table::{SETTINGS, TargetKind, find};
-    use crate::ui::content::{NO_SETTINGS_FILE, RELOADED};
+    use crate::ui::content::NO_SETTINGS_FILE;
+    use crate::ui::text::{Font, Style, Text};
     use crate::ui::widgets::{GfxPart, TextStyle, WidgetKind};
 
     fn scratch(tag: &str) -> PathBuf {
@@ -1728,18 +1757,41 @@ mod tests {
         assert_eq!(model.run(Command::Save, ok), After::Stay);
         assert_eq!(fs::read(&path).unwrap(), expected);
 
-        // The F10 menu saved since the window read the file: refused, the
-        // file is read again and F10's change stays.
-        model.run(Command::Step(rate, 1), ok);
-        let f10: &[u8] = b"[picture]\r\nframe_rate = 30\r\n";
+        // The F10 menu saved since the window read the file (the cap to 30,
+        // HDR off): nothing is written over it. The file is read again; a
+        // change F10 did not touch stays held, one F10 made too drops out,
+        // and the rows not changed here show F10's values.
+        model.run(Command::Step(water, 1), ok);
+        model.run(Command::Step(hdr, -1), ok);
+        assert_eq!(model.sheet.row(hdr).value, "off");
+        let held = model.sheet.edits[water].clone().expect("water held");
+        let f10: &[u8] = b"; r\xE9glages\r\n[picture]\r\nresolution = 1440p\r\nframe_rate = 30 ; my cap\r\nhdr = off\r\n\r\n[untested]\r\nwater_quality = high\r\ntaa = 1\r\n";
         fs::write(&path, f10).unwrap();
         assert_eq!(model.run(Command::Save, ok), After::Stay);
         assert_eq!(fs::read(&path).unwrap(), f10);
         let (text, tone) = model.sheet.message.clone().unwrap();
-        assert!(text.starts_with(RELOADED), "{text}");
+        assert!(text.contains("changed on disk"), "{text}");
+        assert!(text.contains("1 change is still held"), "{text}");
+        assert!(text.contains("press Save again"), "{text}");
         assert_eq!(tone, Tone::Warn);
-        assert_eq!(model.sheet.changes(), 0);
+        assert_eq!(model.sheet.changes(), 1);
+        assert!(model.sheet.is_changed(water));
+        assert_eq!(model.sheet.edits[water].as_deref(), Some(held.as_str()));
         assert_eq!(model.sheet.row(rate).value, "30");
+        assert!(!model.sheet.is_changed(rate));
+        assert_eq!(model.sheet.row(hdr).value, "off");
+        assert!(!model.sheet.is_changed(hdr));
+        // Saved again: over F10's file, only the held line changes.
+        assert_eq!(model.run(Command::Save, ok), After::Saved);
+        let mut again = f10.to_vec();
+        let line: &[u8] = b"water_quality = high";
+        let at = again.windows(line.len()).position(|w| w == line).unwrap();
+        again.splice(
+            at..at + line.len(),
+            format!("water_quality = {held}").into_bytes(),
+        );
+        assert_eq!(fs::read(&path).unwrap(), again);
+        assert_eq!(model.sheet.changes(), 0);
 
         // No settings.ini: every row is shown only, nothing is made.
         let none = dir.join("none.ini");
@@ -1772,6 +1824,7 @@ mod tests {
             Tone::Bad,
         ));
         let last = model.sheet.len() - 1;
+        let text = Text::new().expect("DirectWrite");
         for (w, h, dpi) in [
             (900.0, 600.0, 96.0),
             (700.0, 480.0, 96.0),
@@ -1829,6 +1882,28 @@ mod tests {
                 }
                 find_widget(&widgets, WidgetId::Gfx(GfxPart::Title));
                 find_widget(&widgets, WidgetId::Message);
+                // The whole line under the title shows ("Only while the
+                // game is closed" too), at every size Windows allows.
+                let subtitle = find_widget(&widgets, WidgetId::Gfx(GfxPart::Subtitle));
+                assert!(matches!(
+                    &subtitle.kind,
+                    WidgetKind::Text { text, style: TextStyle::Caption } if text == SUBTITLE
+                ));
+                assert!(
+                    SUBTITLE
+                        .to_lowercase()
+                        .contains("only while the game is closed")
+                );
+                let allowed = w >= f32::from(GFX_MIN_WIDTH as u16) * dpi / 96.0;
+                if allowed {
+                    let u = unit(client, dpi);
+                    let need = text.measure(SUBTITLE, Style::new(Font::Body, t::CAPTION_SIZE * u));
+                    assert!(
+                        need <= subtitle.rect.w,
+                        "the subtitle needs {need} of {} at {w}x{h} @{dpi}",
+                        subtitle.rect.w
+                    );
+                }
             }
         }
         let _ = fs::remove_dir_all(&dir);
