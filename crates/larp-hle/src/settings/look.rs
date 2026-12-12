@@ -1128,8 +1128,12 @@ fn with_size(s: &State, opt: &super::Opt, pick: Option<usize>, text: String) -> 
                 Some((_, v)) => *v,
                 None => pick.map_or(0.5, |i| opt.def.choices[i].value),
             };
-            let side = |x: u32| (((x as f64 * r) / 16.0).round() as u32 * 16).max(16);
-            Some((side(w), side(h)))
+            if configured_value(s, "upscaler") == Some(f64::from(larp_gpu::dlss::XESS)) {
+                larp_gpu::xess::render_size([w, h], r as f32).map(|[width, height]| (width, height))
+            } else {
+                let side = |x: u32| (((x as f64 * r) / 16.0).round() as u32 * 16).max(16);
+                Some((side(w), side(h)))
+            }
         }
         _ => None,
     };

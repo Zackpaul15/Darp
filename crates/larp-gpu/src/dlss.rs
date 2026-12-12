@@ -95,6 +95,24 @@ mod wanted_tests {
     }
 
     #[test]
+    fn reports_xess_as_an_upscaler() {
+        assert_eq!(super::name(super::XESS), "XeSS");
+    }
+
+    #[test]
+    fn a_request_for_xess_is_kept_as_xess() {
+        use super::{DEFAULT, UPSCALER_SHIFT, XESS, update_request, upscaler_of};
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+        let requested = AtomicU64::new(u64::from(DEFAULT) << UPSCALER_SHIFT | u64::from(0.5f32.to_bits()));
+        update_request(&requested, Some(Some(XESS)), None);
+        assert_eq!(upscaler_of(requested.load(Relaxed)), XESS);
+        // A number that names no upscaler is the default, as before.
+        update_request(&requested, Some(Some(XESS + 1)), None);
+        assert_eq!(upscaler_of(requested.load(Relaxed)), DEFAULT);
+    }
+
+    #[test]
     fn upscaler_off_by_text_or_number_is_unhooked() {
         assert!(wanted_for(None));
         for off in ["off", " OFF ", "0", " 0 "] {
@@ -111,6 +129,7 @@ pub const OWN: u32 = 0;
 pub const DLSS: u32 = 1;
 pub const FSR: u32 = 2;
 pub const DITTO: u32 = 3;
+pub const XESS: u32 = 4;
 /// Asked for: the default ([`ask_upscaler`]).
 const DEFAULT: u32 = u32::MAX;
 
@@ -127,7 +146,7 @@ const NOT_TAKEN: u64 = u64::MAX;
 const UPSCALER_SHIFT: u32 = 32;
 
 /// Why DLSS and FSR, by their number less one, cannot answer in this run.
-static MISSING: [OnceLock<String>; 3] = [const { OnceLock::new() }; 3];
+static MISSING: [OnceLock<String>; 4] = [const { OnceLock::new() }; 4];
 
 /// The title's request for its frame reset (`g_frame_reset_request`, a
 /// byte), as an address; 0 where the reset is not hooked, and what is asked
@@ -140,6 +159,8 @@ static RENDER_THREAD: AtomicBool = AtomicBool::new(false);
 
 /// Why neither DLSS nor FSR answers in this run, where neither can.
 static NOT_USED: OnceLock<String> = OnceLock::new();
+/// Why the requested XeSS context fell back at its current size or preset.
+static XESS_FALLBACK: Mutex<Option<(u32, String)>> = Mutex::new(None);
 
 /// Both sides of the title's render size are multiples of this: it makes
 /// targets of a half, a quarter and a sixteenth of the size rounding down
@@ -152,6 +173,7 @@ fn ready(upscaler: u32) -> bool {
         DLSS => NGX.get().is_some(),
         FSR => crate::fsr::ready(crate::ffx::Library::Amd),
         DITTO => crate::fsr::ready(crate::ffx::Library::Ditto),
+        XESS => crate::xess::ready(),
         _ => true,
     }
 }
@@ -161,6 +183,7 @@ fn name(upscaler: u32) -> &'static str {
         DLSS => "DLSS",
         FSR => "FSR",
         DITTO => "DittoSR",
+        XESS => "XeSS",
         _ => "the title's own",
     }
 }
@@ -177,8 +200,13 @@ fn asked_upscaler(requested: u32) -> u32 {
     match requested {
         DEFAULT => [DLSS, FSR].into_iter().find(|&u| ready(u)).unwrap_or(OWN),
         u if ready(u) => u,
+        XESS => xess_fallback(),
         _ => OWN,
     }
+}
+
+fn xess_fallback() -> u32 {
+    [FSR, DLSS, DITTO].into_iter().find(|&u| ready(u)).unwrap_or(OWN)
 }
 
 fn asked_for() -> u64 {
@@ -220,7 +248,7 @@ pub fn ask_settings(upscaler: Option<Option<u32>>, scale: Option<f64>) {
 }
 
 fn update_request(request: &AtomicU64, upscaler: Option<Option<u32>>, scale: Option<f64>) {
-    let backend = upscaler.map(|which| which.filter(|w| matches!(*w, OWN | DLSS | FSR | DITTO)).unwrap_or(DEFAULT));
+    let backend = upscaler.map(|which| which.filter(|w| matches!(*w, OWN | DLSS | FSR | DITTO | XESS)).unwrap_or(DEFAULT));
     let scale = scale.map(|v| (v as f32).to_bits());
     let _ = request.fetch_update(Relaxed, Relaxed, |previous| {
         let backend = backend.unwrap_or_else(|| upscaler_of(previous));
@@ -259,7 +287,7 @@ pub fn status() -> String {
     }
     let mut said = Vec::new();
     let asked = upscaler_of(ASKED_SETTINGS.load(Relaxed));
-    if matches!(asked, DLSS | FSR | DITTO) && !ready(asked) {
+    if matches!(asked, DLSS | FSR | DITTO | XESS) && !ready(asked) {
         let why = MISSING[asked as usize - 1]
             .get()
             .map(String::as_str)
@@ -273,6 +301,15 @@ pub fn status() -> String {
         }
         taken => match upscaler_of(if taken == NOT_TAKEN { asked_for() } else { taken }) {
             DLSS => said.push(larp_core::i18n::text("status.dlss_answers").to_owned()),
+            XESS => {
+                let fallback = XESS_FALLBACK.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some((backend, why)) = fallback.as_ref() {
+                    said.push(larp_core::i18n::format("status.upscaler_missing", &[&"XeSS", why]));
+                    said.push(larp_core::i18n::format("status.upscaler_fallback", &[&name(*backend)]));
+                } else {
+                    said.push(larp_core::i18n::format("status.xess_answers", &[&crate::xess::version().unwrap_or("")]));
+                }
+            }
             DITTO => said.push(match crate::fsr::version(crate::ffx::Library::Ditto) {
                 Some(v) => larp_core::i18n::format("status.ditto_version_answers", &[&v]),
                 None => larp_core::i18n::text("status.ditto_answers").to_owned(),
@@ -357,7 +394,16 @@ pub fn answers() -> bool {
 /// `height`: each side the scale taken of the output's, to the nearest
 /// line of the title's grid ([`GRID`]) that is not past the output's.
 pub fn render_size(width: i32, height: i32) -> (i32, i32) {
-    let scale = f64::from(f32::from_bits(taken() as u32));
+    let taken = taken();
+    let scale = f32::from_bits(taken as u32);
+    if upscaler_of(taken) == XESS
+        && width > 0
+        && height > 0
+        && let Some([w, h]) = crate::xess::render_size([width as u32, height as u32], scale)
+    {
+        return (w as i32, h as i32);
+    }
+    let scale = f64::from(scale);
     let side = |output: i32| {
         let lines = (f64::from(output) * scale / f64::from(GRID) + 0.5).floor() as i32;
         lines.min(output / GRID).max(1) * GRID
@@ -376,11 +422,11 @@ const QUERY_PHASE_COUNT: u64 = 0x0001_0004;
 const QUERY_JITTER_OFFSET: u64 = 0x0001_0005;
 const QUERY_GPU_MEMORY: u64 = 0x0001_0008;
 /// `FFX_UPSCALE_ENABLE_*` create flags.
-const FFX_HDR: u32 = 1 << 0;
-const FFX_DISPLAY_RESOLUTION_MV: u32 = 1 << 1;
-const FFX_MV_JITTERED: u32 = 1 << 2;
-const FFX_DEPTH_INVERTED: u32 = 1 << 3;
-const FFX_AUTO_EXPOSURE: u32 = 1 << 5;
+pub(crate) const FFX_HDR: u32 = 1 << 0;
+pub(crate) const FFX_DISPLAY_RESOLUTION_MV: u32 = 1 << 1;
+pub(crate) const FFX_MV_JITTERED: u32 = 1 << 2;
+pub(crate) const FFX_DEPTH_INVERTED: u32 = 1 << 3;
+pub(crate) const FFX_AUTO_EXPOSURE: u32 = 1 << 5;
 
 // NGX constants (`nvsdk_ngx_defs.h`).
 const NGX_VERSION_API: u32 = 0x15;
@@ -1187,6 +1233,8 @@ struct Context {
     refused: Mutex<Option<([u32; 2], [u32; 2], bool)>>,
     /// Made for FSR: the runtime's side ([`crate::fsr`]); none, for DLSS.
     fsr: Option<crate::fsr::Context>,
+    xess: Option<Arc<crate::xess::Context>>,
+    upscaler: u32,
 }
 
 /// Since the start: features made and released, the detour's answers that
@@ -1296,9 +1344,34 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         once_unknown("create", header_type(desc));
         return FFX_UNKNOWN_DESCTYPE;
     }
-    let upscaler = match upscaler_of(taken()) {
+    let taken = taken();
+    let mut upscaler = match upscaler_of(taken) {
         OWN => [DLSS, FSR, DITTO].into_iter().find(|&u| ready(u)).unwrap_or(DLSS),
         u => u,
+    };
+    let flags = read(desc, 0x10);
+    let max_render = [read(desc, 0x14), read(desc, 0x18)];
+    let max_upscale = [read(desc, 0x1C), read(desc, 0x20)];
+    let xess = if upscaler == XESS {
+        match crate::xess::create(flags, max_upscale, f32::from_bits(taken as u32)) {
+            Ok(xess) => {
+                *XESS_FALLBACK.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                Some(xess)
+            }
+            Err(why) => {
+                upscaler = xess_fallback();
+                if upscaler == OWN {
+                    // No host fallback can answer the currently routed FidelityFX dispatch.
+                    crate::xess::refuse(why);
+                } else {
+                    tracing::warn!(%why, fallback = name(upscaler), "XeSS: context unavailable for the current setting");
+                    *XESS_FALLBACK.lock().unwrap_or_else(|e| e.into_inner()) = Some((upscaler, why));
+                }
+                None
+            }
+        }
+    } else {
+        None
     };
     let (fsr, code) = match upscaler {
         FSR | DITTO => {
@@ -1306,16 +1379,23 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
             let (fsr, code) = crate::fsr::create(library, desc);
             (Some(fsr), code)
         }
+        OWN => {
+            // There is no host fallback. The render thread switches to the title's path on reset.
+            unsafe { context.write(std::ptr::null_mut()) };
+            return FFX_ERROR;
+        }
         _ => (None, FFX_OK),
     };
     let ctx = Context {
-        flags: read(desc, 0x10),
-        max_render: [read(desc, 0x14), read(desc, 0x18)],
-        max_upscale: [read(desc, 0x1C), read(desc, 0x20)],
+        flags,
+        max_render,
+        max_upscale,
         feature: Mutex::new(None),
         dispatches: AtomicU64::new(0),
         refused: Mutex::new(None),
         fsr,
+        xess,
+        upscaler,
     };
     tracing::info!(
         upscaler = name(upscaler),
@@ -1636,7 +1716,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let (color, depth, vectors, exposure, out) =
         (resource(0x18), resource(0x48), resource(0x78), resource(0xA8), resource(0x138));
     let mut jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
-    if ctx.fsr.is_none() && NGX.get().is_some_and(|ngx| ngx.negate_jitter) {
+    if ctx.upscaler == DLSS && NGX.get().is_some_and(|ngx| ngx.negate_jitter) {
         jitter = [-jitter[0], -jitter[1]];
     }
     let scale: [f32; 2] = [read(desc, 0x170), read(desc, 0x174)];
@@ -1646,7 +1726,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let pre_exposure: f32 = read(desc, 0x194);
     let reset = read::<u8>(desc, 0x198) != 0;
     let dispatch_flags: u32 = read(desc, 0x1AC);
-    if dispatch_flags != 0 && ctx.fsr.is_none() {
+    if dispatch_flags != 0 && ctx.upscaler == DLSS {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
             tracing::warn!(flags = format_args!("{dispatch_flags:#x}"), "DLSS: a dispatch has FidelityFX flags DLSS has no input for (said once)");
@@ -1672,7 +1752,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 pre_exposure,
                 reset,
                 exposure_given = !exposure.is_null(),
-                upscaler = if ctx.fsr.is_some() { "FSR" } else { "DLSS" },
+                upscaler = name(ctx.upscaler),
                 "upscaler: the title's first upscaler dispatch"
             );
         }
@@ -1690,6 +1770,14 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     );
     if let Some(fsr) = &ctx.fsr {
         return crate::fsr::dispatch(fsr, ctx.flags, desc, title_list);
+    }
+    if let Some(xess) = &ctx.xess {
+        if crate::xess::failed() {
+            return FFX_ERROR;
+        }
+        // SAFETY: the title supplies this structure for DISPATCH_UPSCALE.
+        let title = unsafe { desc.cast::<crate::fsr::DispatchUpscale>().read_unaligned() };
+        return crate::xess::dispatch(xess, ctx.flags, title, title_list);
     }
     let Some(ngx) = NGX.get() else { return FFX_ERROR };
     let dispatch = ctx.dispatches.fetch_add(1, Relaxed).wrapping_add(1);

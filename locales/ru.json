@@ -572,7 +572,9 @@
     "status.sharpen_title_unsupported": "Родной апскейлер игры не поддерживает резкость.",
     "status.taken_next_start": "Применится при следующем запуске.",
     "status.texture_drop_inactive": "не действует: выбор уровня текстур игры не совпал в этом билде",
+    "status.upscaler_fallback": "{0} активен как запасной вариант.",
     "status.upscaler_missing": "{0} не найден: {1}.",
-    "status.waits_frame_reset": "Ожидает сброса кадра игрой."
+    "status.waits_frame_reset": "Ожидает сброса кадра игрой.",
+    "status.xess_answers": "XeSS {0} активен."
   }
 }
