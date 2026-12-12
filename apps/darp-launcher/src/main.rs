@@ -1049,7 +1049,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 
 fn main() {
     let root = darp_root();
-    let local_fonts = fonts::LocalFonts::load(&root);
+    let local_fonts = fonts::LocalFonts::load();
     let layout = logic::Layout::detect(&root);
     let gpu = probe_gpu();
     let game_dir = logic::read_game_dir(&root).or_else(|| layout.default_game_dir.clone());

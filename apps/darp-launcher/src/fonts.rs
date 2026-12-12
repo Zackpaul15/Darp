@@ -1,41 +1,76 @@
-use std::os::windows::ffi::OsStrExt;
-use std::path::Path;
+//! The Barlow faces, built into the program (`assets/fonts`, SIL Open Font
+//! License 1.1; `assets/README.md`), so no fonts folder has to sit beside it.
 
-use windows::Win32::Graphics::Gdi::{AddFontResourceExW, FR_PRIVATE, RemoveFontResourceExW};
-use windows::core::PCWSTR;
+use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Graphics::Gdi::{AddFontMemResourceEx, RemoveFontMemResourceEx};
 
-const FILES: [&str; 3] = [
-    "BarlowCondensed-Bold.ttf",
-    "BarlowSemiCondensed-Medium.ttf",
-    "BarlowSemiCondensed-SemiBold.ttf",
+/// Each face's file name and its bytes.
+pub static FONT_FILES: [(&str, &[u8]); 3] = [
+    (
+        "BarlowCondensed-Bold.ttf",
+        include_bytes!("../assets/fonts/BarlowCondensed-Bold.ttf"),
+    ),
+    (
+        "BarlowSemiCondensed-Medium.ttf",
+        include_bytes!("../assets/fonts/BarlowSemiCondensed-Medium.ttf"),
+    ),
+    (
+        "BarlowSemiCondensed-SemiBold.ttf",
+        include_bytes!("../assets/fonts/BarlowSemiCondensed-SemiBold.ttf"),
+    ),
 ];
 
-pub struct LocalFonts(Vec<Vec<u16>>);
+/// The faces of `FONT_FILES` registered for GDI, private to this process,
+/// and removed again when this is dropped.
+pub struct LocalFonts(Vec<HANDLE>);
 
 impl LocalFonts {
-    pub fn load(root: &Path) -> Self {
+    pub fn load() -> Self {
         let mut loaded = Self(Vec::new());
-        let directories = [root.join("runtime/launcher/fonts"), root.join("fonts")];
-        if let Some(dir) = directories.iter().find(|dir| FILES.iter().all(|file| dir.join(file).is_file())) {
-            for file in FILES {
-                let path: Vec<_> = dir.join(file).as_os_str().encode_wide().chain([0]).collect();
-                if unsafe { AddFontResourceExW(PCWSTR(path.as_ptr()), FR_PRIVATE, None) } > 0 {
-                    loaded.0.push(path);
-                }
+        for (_, bytes) in FONT_FILES {
+            let Ok(size) = u32::try_from(bytes.len()) else {
+                continue;
+            };
+            // GDI writes the number of faces it added here. The binding
+            // types it `*const`, so it is passed as a raw pointer.
+            let mut count = 0u32;
+            // The bytes are static, so they outlive the registration.
+            let handle =
+                unsafe { AddFontMemResourceEx(bytes.as_ptr().cast(), size, None, &raw mut count) };
+            if !handle.is_invalid() && count > 0 {
+                loaded.0.push(handle);
             }
         }
         loaded
     }
 
+    /// Whether every face was registered.
     pub fn has_barlow(&self) -> bool {
-        self.0.len() == FILES.len()
+        self.0.len() == FONT_FILES.len()
     }
 }
 
 impl Drop for LocalFonts {
     fn drop(&mut self) {
-        for path in &self.0 {
-            let _ = unsafe { RemoveFontResourceExW(PCWSTR(path.as_ptr()), FR_PRIVATE.0, None) };
+        for handle in &self.0 {
+            let _ = unsafe { RemoveFontMemResourceEx(*handle) };
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FONT_FILES;
+
+    #[test]
+    fn fonts_are_embedded_truetype() {
+        for (name, bytes) in FONT_FILES {
+            assert!(!bytes.is_empty(), "{name} is empty");
+            assert_eq!(
+                bytes[..4],
+                [0x00, 0x01, 0x00, 0x00],
+                "{name} is not TrueType"
+            );
         }
     }
 }
