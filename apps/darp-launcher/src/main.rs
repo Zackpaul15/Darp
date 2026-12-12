@@ -14,6 +14,8 @@ mod settings_file;
 mod env_rules;
 #[allow(dead_code, reason = "called before saving settings, clearing the cache and backing up")]
 mod procs;
+#[allow(dead_code, reason = "called by the Clear cache button of a later task")]
+mod cache_clear;
 
 use std::ffi::OsStr;
 use std::fs::{self, File};
