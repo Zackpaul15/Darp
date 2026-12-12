@@ -388,10 +388,9 @@ fn run_and_back_up(
         Ok(status) => {
             let code = status.code().unwrap_or(-1);
             if code == 0 {
-                let report = logic::backup_save_folder_mirrored(
+                let report = logic::backup_saves(
                     &layout.data_dir,
                     &layout.backups_dir,
-                    layout.backup_mirror.as_deref(),
                     logic::DEFAULT_KEEP_SNAPSHOTS,
                 );
                 format!("Exited cleanly (0) — {}", report.summary())
@@ -778,10 +777,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         let s = STATE.get().unwrap().lock().unwrap();
                         (s.layout.clone(), HWND(s.hwnd_status as _))
                     };
-                    let report = logic::backup_save_folder_mirrored(
+                    let report = logic::backup_saves(
                         &layout.data_dir,
                         &layout.backups_dir,
-                        layout.backup_mirror.as_deref(),
                         logic::DEFAULT_KEEP_SNAPSHOTS,
                     );
                     set_text(hwnd_status, &report.summary());

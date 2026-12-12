@@ -1,6 +1,6 @@
 //! Pure, unit-tested launcher logic for `Darp.exe`:
 //! VRAM preset selection, FSR/DLSS DLL detection, game-dir validation,
-//! log/minidump retention, rotating save snapshots (with an optional mirror),
+//! log/minidump retention, rotating save snapshots,
 //! and the optional runtime pin.
 
 use std::fs;
@@ -108,16 +108,10 @@ pub fn recommended_preset(vram_mib: u64) -> &'static str {
     }
 }
 
-pub const BACKUP_MIRROR_FILE: &str = "backup-mirror.txt";
 pub const RUNTIME_PIN_FILE: &str = "runtime-sha256.txt";
 
 pub fn read_game_dir(root: &Path) -> Option<PathBuf> {
     read_path_file(root, "game-dir.txt")
-}
-
-/// The optional second folder for save snapshots, from `backup-mirror.txt` beside `Darp.exe`.
-pub fn read_backup_mirror(root: &Path) -> Option<PathBuf> {
-    read_path_file(root, BACKUP_MIRROR_FILE)
 }
 
 /// Reads one folder path from a small text file in `root` (BOM, quotes and a trailing `\` removed).
@@ -188,8 +182,6 @@ pub struct Layout {
     pub data_dir: PathBuf,
     pub logs_dir: PathBuf,
     pub backups_dir: PathBuf,
-    /// Second snapshot folder from `backup-mirror.txt`, when the user set one.
-    pub backup_mirror: Option<PathBuf>,
     pub default_game_dir: Option<PathBuf>,
 }
 
@@ -221,7 +213,6 @@ impl Layout {
                 data_dir: rt.join("profiles").join("play").join("data"),
                 logs_dir: rt.join("logs"),
                 backups_dir: root.join("backups").join("saves"),
-                backup_mirror: read_backup_mirror(root),
                 default_game_dir: gd.join("game_scarlett_master.exe").is_file().then_some(gd),
             };
         }
@@ -231,7 +222,6 @@ impl Layout {
             data_dir: root.join("data"),
             logs_dir: root.join("logs"),
             backups_dir: root.join("backups").join("saves"),
-            backup_mirror: read_backup_mirror(root),
             default_game_dir: None,
         }
     }
@@ -292,44 +282,115 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// What one backup request did in each destination.
+/// What one backup request did.
 #[derive(Debug)]
 pub struct BackupReport {
-    pub primary: io::Result<Option<PathBuf>>,
-    /// `None` when no mirror is set.
-    pub mirror: Option<io::Result<Option<PathBuf>>>,
+    /// `Ok(Some)` names the published snapshot; `Ok(None)` means there were no saves to copy.
+    pub result: io::Result<Option<PathBuf>>,
 }
 
 impl BackupReport {
     /// One line for the launcher's status row. A failed copy is always named.
     pub fn summary(&self) -> String {
-        let primary = match &self.primary {
+        match &self.result {
             Ok(Some(p)) => format!("Saves backed up to {}", p.display()),
-            Ok(None) => return "No saves found yet in data\\7952987A\\saves.".to_owned(),
+            Ok(None) => "No saves found yet in data\\7952987A\\saves.".to_owned(),
             Err(e) => format!("Backup FAILED: {e}"),
-        };
-        match &self.mirror {
-            None => primary,
-            Some(Ok(Some(p))) => format!("{primary} and mirrored to {}", p.display()),
-            Some(Ok(None)) => primary,
-            Some(Err(e)) => format!("{primary} — mirror FAILED: {e}"),
         }
     }
 }
 
-/// Snapshots the save folder into `backups_root` and, when set, into `mirror`, under one
-/// snapshot name. The two copies are independent: one failing does not stop the other.
-pub fn backup_save_folder_mirrored(
+/// Snapshots the entire `<data_dir>\7952987A\` folder (`saves\` + `storage\` + `settings.ini`)
+/// into `<backups_root>\play-<stamp>\7952987A\` and rotates to the newest `keep` snapshots.
+pub fn backup_saves(data_dir: &Path, backups_root: &Path, keep: usize) -> BackupReport {
+    backup_saves_with(data_dir, backups_root, keep, copy_dir_recursive)
+}
+
+/// [`backup_saves`] with the folder copy passed in. The copy goes into
+/// `<backups_root>\.partial-play-<stamp>\` and is renamed to `play-<stamp>` only once it
+/// completed, so a failed or interrupted copy never shows up as a snapshot.
+fn backup_saves_with(
     data_dir: &Path,
     backups_root: &Path,
-    mirror: Option<&Path>,
     keep: usize,
+    copy: impl Fn(&Path, &Path) -> io::Result<()>,
 ) -> BackupReport {
-    let name = format!("play-{}", timestamp_slug());
     BackupReport {
-        primary: backup_save_folder_as(data_dir, backups_root, &name, keep),
-        mirror: mirror.map(|m| backup_save_folder_as(data_dir, m, &name, keep)),
+        result: publish_snapshot(data_dir, backups_root, keep, copy),
     }
+}
+
+fn publish_snapshot(
+    data_dir: &Path,
+    backups_root: &Path,
+    keep: usize,
+    copy: impl Fn(&Path, &Path) -> io::Result<()>,
+) -> io::Result<Option<PathBuf>> {
+    let src = data_dir.join("7952987A");
+    if !src.join("saves").is_dir() {
+        return Ok(None);
+    }
+    fs::create_dir_all(backups_root)?;
+    remove_partial_snapshots(backups_root);
+
+    // A second backup within the same second gets `play-<stamp>-2`, … : renaming onto an
+    // existing snapshot fails on Windows, and the earlier snapshot must stay as it is.
+    let stamp = timestamp_slug();
+    let name = std::iter::once(format!("play-{stamp}"))
+        .chain((2u32..).map(|n| format!("play-{stamp}-{n}")))
+        .find(|n| !backups_root.join(n).exists())
+        .expect("an unbounded name sequence has a free name");
+    let partial = backups_root.join(format!(".partial-{name}"));
+    let snap_dir = backups_root.join(&name);
+    if let Err(e) =
+        copy(&src, &partial.join("7952987A")).and_then(|()| fs::rename(&partial, &snap_dir))
+    {
+        let _ = fs::remove_dir_all(&partial);
+        return Err(e);
+    }
+
+    // Rotate old snapshots; the one just published is always kept.
+    for old in completed_snapshots(backups_root)
+        .into_iter()
+        .filter(|p| *p != snap_dir)
+        .skip(keep.saturating_sub(1))
+    {
+        let _ = fs::remove_dir_all(old);
+    }
+    Ok(Some(snap_dir))
+}
+
+/// Removes copies a killed or failed backup left behind (`.partial-*` folders).
+fn remove_partial_snapshots(backups_root: &Path) {
+    let Ok(entries) = fs::read_dir(backups_root) else {
+        return;
+    };
+    for e in entries.filter_map(Result::ok) {
+        let p = e.path();
+        if p.is_dir() && e.file_name().to_string_lossy().starts_with(".partial-") {
+            let _ = fs::remove_dir_all(p);
+        }
+    }
+}
+
+/// The finished snapshots in `backups_root` (folders named `play-*`), newest first.
+pub fn completed_snapshots(backups_root: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(backups_root) else {
+        return Vec::new();
+    };
+    let mut snaps: Vec<(SystemTime, PathBuf)> = entries
+        .filter_map(Result::ok)
+        .filter_map(|e| {
+            let p = e.path();
+            if !p.is_dir() || !e.file_name().to_string_lossy().starts_with("play-") {
+                return None;
+            }
+            let mtime = e.metadata().ok()?.modified().unwrap_or(UNIX_EPOCH);
+            Some((mtime, p))
+        })
+        .collect();
+    snaps.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    snaps.into_iter().map(|(_, p)| p).collect()
 }
 
 /// The pinned SHA-256 from `runtime-sha256.txt` beside `Darp.exe`: `Ok(None)` when there is no
@@ -370,45 +431,6 @@ pub fn check_runtime_pin(root: &Path, runtime_exe: &Path) -> Result<(), String> 
             &pinned[..8]
         ))
     }
-}
-
-/// Snapshots the entire `<data_dir>\7952987A\` folder (`saves\` + `storage\` + `settings.ini`)
-/// into `<backups_root>\<name>\7952987A\` and rotates to the newest `keep` snapshots.
-fn backup_save_folder_as(data_dir: &Path, backups_root: &Path, name: &str, keep: usize) -> io::Result<Option<PathBuf>> {
-    let src = data_dir.join("7952987A");
-    if !src.join("saves").is_dir() {
-        return Ok(None);
-    }
-    fs::create_dir_all(backups_root)?;
-    let snap_dir = backups_root.join(name);
-    let dst = snap_dir.join("7952987A");
-    copy_dir_recursive(&src, &dst)?;
-
-    // Rotate old snapshot directories
-    if let Ok(entries) = fs::read_dir(backups_root) {
-        let mut snaps: Vec<(SystemTime, PathBuf)> = entries
-            .filter_map(Result::ok)
-            .filter_map(|e| {
-                let p = e.path();
-                if !p.is_dir() {
-                    return None;
-                }
-                let name = p.file_name()?.to_string_lossy();
-                if !name.starts_with("play-") {
-                    return None;
-                }
-                let mtime = e.metadata().ok()?.modified().unwrap_or(UNIX_EPOCH);
-                Some((mtime, p))
-            })
-            .collect();
-        if snaps.len() > keep {
-            snaps.sort_by(|a, b| b.0.cmp(&a.0));
-            for (_, old) in snaps.into_iter().skip(keep) {
-                let _ = fs::remove_dir_all(old);
-            }
-        }
-    }
-    Ok(Some(snap_dir))
 }
 
 #[cfg(test)]
@@ -453,7 +475,8 @@ mod tests {
         fs::write(title.join("storage").join("index.bin"), b"idx").unwrap();
         fs::write(title.join("settings.ini"), b"frame_rate = 30").unwrap();
 
-        let snap = backup_save_folder_as(&dir.join("data"), &dir.join("backups").join("saves"), "play-1", 5)
+        let snap = backup_saves(&dir.join("data"), &dir.join("backups").join("saves"), 5)
+            .result
             .unwrap()
             .expect("snapshot created");
         assert!(snap.join("7952987A").join("saves").join("slot0.sav").is_file());
@@ -477,56 +500,172 @@ mod tests {
         dir.join("data")
     }
 
+    /// Writes one file into `dst`, then fails as a full disk would.
+    fn failing_copy(_src: &Path, dst: &Path) -> io::Result<()> {
+        fs::create_dir_all(dst)?;
+        fs::write(dst.join("half.sav"), b"half")?;
+        Err(io::Error::other("disk full"))
+    }
+
     #[test]
-    fn backup_mirror_file_is_read_like_game_dir() {
-        let dir = scratch("mirror-file");
-        assert_eq!(read_backup_mirror(&dir), None);
-        fs::write(dir.join(BACKUP_MIRROR_FILE), "\u{FEFF}\"D:\\Vault\\\"\r\n").unwrap();
-        assert_eq!(read_backup_mirror(&dir), Some(PathBuf::from("D:\\Vault")));
-        assert_eq!(Layout::detect(&dir).backup_mirror, Some(PathBuf::from("D:\\Vault")));
+    fn successful_backup_reports_where_it_went() {
+        let dir = scratch("bak-ok");
+        let data = fake_profile(&dir);
+        let report = backup_saves(&data, &dir.join("a"), 5);
+        let snap = report.result.as_ref().unwrap().clone().expect("snapshot");
+        assert_eq!(
+            report.summary(),
+            format!("Saves backed up to {}", snap.display())
+        );
+        assert_eq!(completed_snapshots(&dir.join("a")), vec![snap]);
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn mirrored_backup_writes_one_snapshot_name_to_both_roots() {
-        let dir = scratch("mirror-both");
+    fn no_saves_yet_is_reported_and_nothing_is_written() {
+        let dir = scratch("bak-none");
+        let root = dir.join("a");
+        let report = backup_saves(&dir.join("data"), &root, 5);
+        assert!(matches!(report.result, Ok(None)));
+        assert_eq!(
+            report.summary(),
+            "No saves found yet in data\\7952987A\\saves."
+        );
+        assert!(!root.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_copy_leaves_no_snapshot_and_reports() {
+        let dir = scratch("bak-fail");
         let data = fake_profile(&dir);
-        let (a, b) = (dir.join("a"), dir.join("b"));
-        let report = backup_save_folder_mirrored(&data, &a, Some(&b), 5);
-        let pa = report.primary.as_ref().unwrap().clone().expect("primary snapshot");
-        let pb = report.mirror.as_ref().unwrap().as_ref().unwrap().clone().expect("mirror snapshot");
-        assert_eq!(pa.file_name(), pb.file_name());
-        for snap in [&pa, &pb] {
-            assert!(snap.join("7952987A").join("saves").join("slot0.sav").is_file());
-            assert!(snap.join("7952987A").join("settings.ini").is_file());
+        let root = dir.join("a");
+        let r = backup_saves_with(&data, &root, 10, failing_copy);
+        assert!(r.result.is_err());
+        assert!(completed_snapshots(&root).is_empty());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0); // partial removed
+        assert!(r.summary().starts_with("Backup FAILED:"), "{}", r.summary());
+        assert!(r.summary().contains("disk full"), "{}", r.summary());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retry_after_failure_publishes_one_snapshot() {
+        let dir = scratch("bak-retry");
+        let data = fake_profile(&dir);
+        let root = dir.join("a");
+        assert!(
+            backup_saves_with(&data, &root, 10, failing_copy)
+                .result
+                .is_err()
+        );
+        let snap = backup_saves(&data, &root, 10)
+            .result
+            .unwrap()
+            .expect("snapshot");
+        let snaps = completed_snapshots(&root);
+        assert_eq!(snaps, vec![snap.clone()]);
+        assert!(
+            snap.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("play-")
+        );
+        assert!(
+            snap.join("7952987A")
+                .join("saves")
+                .join("slot0.sav")
+                .is_file()
+        );
+        assert!(!snap.join("7952987A").join("half.sav").exists());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_partial_is_removed_and_not_counted() {
+        let dir = scratch("bak-stale");
+        let data = fake_profile(&dir);
+        let root = dir.join("a");
+        let stale = root.join(".partial-play-1");
+        fs::create_dir_all(&stale).unwrap();
+        fs::write(stale.join("half.sav"), b"half").unwrap();
+        for i in 1..=10 {
+            let old = root.join(format!("play-{i}"));
+            fs::create_dir_all(&old).unwrap();
+            fs::write(old.join("slot0.sav"), b"old").unwrap();
         }
-        assert!(report.summary().contains("mirrored to"));
+        assert_eq!(completed_snapshots(&root).len(), 10); // the partial is not one of them
+
+        let new = backup_saves(&data, &root, 10)
+            .result
+            .unwrap()
+            .expect("snapshot");
+        assert!(!stale.exists());
+        let snaps = completed_snapshots(&root);
+        assert_eq!(snaps.len(), 10); // oldest completed dropped, new one kept
+        assert!(snaps.contains(&new));
+        assert!(snaps.iter().all(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("play-")
+        }));
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn failed_mirror_keeps_the_primary_snapshot_and_is_reported() {
-        let dir = scratch("mirror-fail");
-        let data = fake_profile(&dir);
-        // A file where the mirror folder should be: creating the folder fails.
-        let blocked = dir.join("not-a-folder");
-        fs::write(&blocked, b"x").unwrap();
-        let report = backup_save_folder_mirrored(&data, &dir.join("a"), Some(&blocked), 5);
-        assert!(report.primary.as_ref().unwrap().is_some());
-        assert!(report.mirror.as_ref().unwrap().is_err());
-        assert!(report.summary().contains("mirror FAILED"));
+    fn layout_has_no_mirror_and_ignores_backup_mirror_txt() {
+        let dir = scratch("bak-nomirror");
+        let root = dir.join("root");
+        let other = dir.join("vault");
+        fs::create_dir_all(&other).unwrap();
+        fake_profile(&root);
+        fs::write(
+            root.join("backup-mirror.txt"),
+            other.to_string_lossy().as_bytes(),
+        )
+        .unwrap();
+
+        let layout = Layout::detect(&root);
+        assert_eq!(layout.backups_dir, root.join("backups").join("saves"));
+        let report = backup_saves(
+            &layout.data_dir,
+            &layout.backups_dir,
+            DEFAULT_KEEP_SNAPSHOTS,
+        );
+        assert!(report.result.unwrap().is_some());
+        assert_eq!(fs::read_dir(&other).unwrap().count(), 0);
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn backup_without_a_mirror_reports_only_the_primary() {
-        let dir = scratch("mirror-none");
+    fn a_second_backup_in_the_same_second_keeps_the_first() {
+        let dir = scratch("bak-same-second");
         let data = fake_profile(&dir);
-        let report = backup_save_folder_mirrored(&data, &dir.join("a"), None, 5);
-        assert!(report.mirror.is_none());
-        assert!(report.summary().starts_with("Saves backed up to"));
-        // The scratch path itself contains "mirror", so look for the two mirror phrases.
-        assert!(!report.summary().contains("mirrored to") && !report.summary().contains("FAILED"));
+        let root = dir.join("a");
+        // Hold both the current and the next second's names, so the backup below
+        // meets an existing snapshot of its own name even across a second boundary.
+        let now: u64 = timestamp_slug().parse().unwrap();
+        let held: Vec<PathBuf> = [now, now + 1]
+            .iter()
+            .map(|s| root.join(format!("play-{s}")))
+            .collect();
+        for h in &held {
+            fs::create_dir_all(h).unwrap();
+            fs::write(h.join("earlier.sav"), b"earlier").unwrap();
+        }
+
+        let new = backup_saves(&data, &root, 10)
+            .result
+            .expect("backup succeeds")
+            .expect("snapshot");
+        assert!(!held.contains(&new));
+        for h in &held {
+            assert!(h.join("earlier.sav").is_file());
+            assert!(!h.join("7952987A").exists());
+        }
+        assert_eq!(completed_snapshots(&root).len(), 3);
         let _ = fs::remove_dir_all(&dir);
     }
 
