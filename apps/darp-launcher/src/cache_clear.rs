@@ -11,7 +11,7 @@ use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::settings_file::SettingsFile;
 
@@ -22,8 +22,8 @@ pub struct ClearPlan {
     pub target: PathBuf,
     /// Where `target` is moved to: `<target>-cleared-<yyyymmdd-hhmm>` beside it.
     pub aside: PathBuf,
-    /// The copy an earlier clear set aside, deleted once `target` has moved.
-    pub previous: Option<PathBuf>,
+    /// The copies earlier clears set aside, oldest first, all deleted once `target` has moved.
+    pub previous: Vec<PathBuf>,
     /// Bytes of the files under `target`, links not followed.
     pub size_bytes: u64,
     /// `target` is a `pipelines` folder with a seed link, copied into the new empty folder.
@@ -32,11 +32,18 @@ pub struct ClearPlan {
 
 #[derive(Debug)]
 pub enum ClearError {
-    /// The folder is not there, or holds nothing but its seed link.
+    /// The folder is not there, or holds no file but its own seed link.
     NothingToClear,
     /// This path is a junction, a symbolic link or another reparse point.
     IsLink(PathBuf),
     Io(io::Error),
+    /// The clear happened (`target` is at `aside`), but these earlier copies could not be
+    /// deleted; `error` is the first failure.
+    ClearedButPreviousKept {
+        aside: PathBuf,
+        previous: Vec<PathBuf>,
+        error: io::Error,
+    },
 }
 
 impl fmt::Display for ClearError {
@@ -50,6 +57,26 @@ impl fmt::Display for ClearError {
                 path.display()
             ),
             ClearError::Io(e) => write!(f, "{e}"),
+            ClearError::ClearedButPreviousKept {
+                aside,
+                previous,
+                error,
+            } => write!(
+                f,
+                "The cache was cleared (moved to {}), but {} set aside before could not be \
+                 deleted ({}): {error}",
+                aside.display(),
+                if previous.len() == 1 {
+                    "a copy"
+                } else {
+                    "copies"
+                },
+                previous
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
         }
     }
 }
@@ -72,14 +99,18 @@ const REPARSE_POINT: u32 = 0x400;
 ///   spaces and quotes go; empty is as unset; `default` (any case) in the file is as unset.
 /// - A file value with a byte that is not text (U+FFFD) is as not written, as the runtime's
 ///   `layer_value` takes it (ruling R13).
-/// - A full path is made full as the runtime's `cache_dir_at` makes it (`std::path::absolute`:
-///   `.` and `..` resolved). Where the runtime would say it cannot be used and take the
-///   cache's own, so does this: inside a source tree (an ancestor holds `.larp-root`), or a
-///   file is where the folder should be. A folder that is not there and that the runtime
-///   could not make is not foreseen: it would have to be made to know.
-/// - A relative value is given back as it is. The runtime makes it full against its own
-///   working folder, which this function does not know; [`plan_clear`] refuses it.
+/// - A relative value is joined to `root`, Darp.exe's folder: the runtime makes it full
+///   against its working folder, and the launcher starts it there (`.current_dir(root)`).
+///   `\pso` is on `root`'s drive; `C:pso` on `root`'s drive is under `root`. `C:pso` on
+///   another drive (whose own working folder is not known) stays relative, and
+///   [`plan_clear`] refuses it.
+/// - The path is then made full as the runtime's `cache_dir_at` makes it
+///   (`std::path::absolute`: `.` and `..` resolved). Where the runtime would say it cannot be
+///   used and take the cache's own, so does this: inside a source tree (an ancestor holds
+///   `.larp-root`), or a file is where the folder should be. A folder that is not there and
+///   that the runtime could not make is not foreseen: it would have to be made to know.
 pub fn pipelines_target(
+    root: &Path,
     cache_dir: &Path,
     settings: Option<&SettingsFile>,
     env: Option<&OsStr>,
@@ -91,6 +122,7 @@ pub fn pipelines_target(
     let Some(dir) = pipelines_override(env, setting) else {
         return own();
     };
+    let dir = under_root(root, &dir);
     if !dir.is_absolute() {
         return dir;
     }
@@ -118,6 +150,25 @@ fn unquoted(value: &str) -> &str {
     value.trim().trim_matches('"').trim()
 }
 
+/// `dir` as a process working in `root` reads it. A full `dir` is itself; `\x` takes
+/// `root`'s drive and `x` goes under `root` (`Path::join`); `C:x` goes under `root` when
+/// `root` is on `C:`, and is left as it is otherwise.
+fn under_root(root: &Path, dir: &Path) -> PathBuf {
+    let joined = root.join(dir);
+    if joined.is_absolute() {
+        return joined;
+    }
+    let mut parts = dir.components();
+    match (parts.next(), root.components().next()) {
+        (Some(Component::Prefix(drive)), Some(Component::Prefix(own)))
+            if drive.as_os_str().eq_ignore_ascii_case(own.as_os_str()) =>
+        {
+            root.join(parts.as_path())
+        }
+        _ => joined,
+    }
+}
+
 /// `larp_core::policy::ensure_outside_repo` refuses `dir`: an ancestor (or `dir`) holds the
 /// source tree's marker file. Read only; the path is not resolved through links.
 fn inside_source_tree(dir: &Path) -> bool {
@@ -126,16 +177,19 @@ fn inside_source_tree(dir: &Path) -> bool {
 
 /// What clearing `target` at `now` (`yyyymmdd-hhmm`) would do. Reads only.
 ///
-/// - [`ClearError::NothingToClear`]: `target` is not there, or holds nothing but its seed
-///   link (just cleared), so a second click cannot delete the copy set aside a moment ago.
+/// - [`ClearError::NothingToClear`]: `target` is not there, or holds no file but its own
+///   seed link (folders and links inside do not count): just cleared, so a second click
+///   cannot delete the copy set aside a moment ago.
 /// - [`ClearError::IsLink`]: `target`, or the folder it sits in, is a reparse point.
-/// - [`ClearError::Io`]: `target` is not a full path or not a folder, `now` is not a plain
-///   name, or a read failed.
+/// - [`ClearError::Io`]: `target` is not a full path or not a folder, `now` is not
+///   `yyyymmdd-hhmm`, or a read failed.
 ///
 /// `aside` is `<target>-cleared-<now>` beside `target`; when a copy of that minute is there
-/// already, `-2`, `-3`, ... is added. `previous` is the oldest by name of the folders beside
-/// `target` named `<target name>-cleared-*` (any case) that are no link. `size_bytes` counts
-/// the files under `target`, never entering a reparse point.
+/// already, `-2`, `-3`, ... is added. `previous` is every folder beside `target` that is no
+/// link and is named as `aside` names are made (`<target name>-cleared-yyyymmdd-hhmm`,
+/// optionally `-<number>`; any case), oldest first; a folder named otherwise by hand, such
+/// as `pipelines-cleared-keep`, is never one. `size_bytes` counts the files under `target`,
+/// never entering a reparse point.
 pub fn plan_clear(target: &Path, now: &str) -> Result<ClearPlan, ClearError> {
     if !target.is_absolute() {
         return Err(invalid(format!(
@@ -143,10 +197,8 @@ pub fn plan_clear(target: &Path, now: &str) -> Result<ClearPlan, ClearError> {
             target.display()
         )));
     }
-    if now.is_empty() || now.contains(['\\', '/', ':']) {
-        return Err(invalid(format!(
-            "{now:?} is not a time for a folder's name"
-        )));
+    if !is_minute(now) {
+        return Err(invalid(format!("{now:?} is not a time as yyyymmdd-hhmm")));
     }
     let target = std::path::absolute(target).map_err(ClearError::Io)?;
     let (parent, name) = parent_and_name(&target)?;
@@ -161,45 +213,33 @@ pub fn plan_clear(target: &Path, now: &str) -> Result<ClearPlan, ClearError> {
     if !meta.is_dir() {
         return Err(invalid(format!("{} is not a folder", target.display())));
     }
-    let only_seed_link = fs::read_dir(&target)
-        .map_err(ClearError::Io)?
-        .map(|e| e.map(|e| e.file_name()))
-        .collect::<io::Result<Vec<_>>>()
-        .map_err(ClearError::Io)?
-        .iter()
-        .all(|n| n.eq_ignore_ascii_case(SEED_LINK));
-    if only_seed_link {
+    let (size_bytes, has_files) = walk(&target).map_err(ClearError::Io)?;
+    if !has_files {
         return Err(ClearError::NothingToClear);
     }
-    let size_bytes = size_of(&target).map_err(ClearError::Io)?;
     let keeps_seed_link =
         name.eq_ignore_ascii_case("pipelines") && regular_file(&target.join(SEED_LINK));
 
-    let prefix = format!("{}-cleared-", name.to_string_lossy()).to_lowercase();
     let mut copies = Vec::new();
     for entry in fs::read_dir(parent).map_err(ClearError::Io)? {
         let entry = entry.map_err(ClearError::Io)?;
         let file_name = entry.file_name();
-        if !file_name
-            .to_string_lossy()
-            .to_lowercase()
-            .starts_with(&prefix)
-        {
+        let Some(order) = aside_order(&file_name, name) else {
             continue;
-        }
+        };
         // On Windows a directory entry's metadata is the entry's own: a link is not followed.
         let meta = entry.metadata().map_err(ClearError::Io)?;
         if meta.is_dir() && !is_reparse(&meta) {
-            copies.push(file_name);
+            copies.push((order, parent.join(file_name)));
         }
     }
-    copies.sort_by_key(|n| n.to_string_lossy().to_lowercase());
-    let previous = copies.first().map(|n| parent.join(n));
+    copies.sort();
+    let previous = copies.into_iter().map(|(_, path)| path).collect();
 
     let mut aside = None;
     for n in 1..100 {
         let mut aside_name = name.to_os_string();
-        aside_name.push("-cleared-");
+        aside_name.push(CLEARED);
         aside_name.push(now);
         if n > 1 {
             aside_name.push(format!("-{n}"));
@@ -239,24 +279,19 @@ pub fn plan_clear(target: &Path, now: &str) -> Result<ClearPlan, ClearError> {
 ///    has been deleted.
 /// 3. An empty `target` is made and the seed link copied into it. If this fails, what was
 ///    made is taken away and `aside` is renamed back.
-/// 4. Only then `previous` is deleted with `std::fs::remove_dir_all`, which takes a junction
-///    or link inside it away without following it. A failure here is reported, but the
-///    clear itself has happened.
+/// 4. Only then every copy in `previous` is deleted with `std::fs::remove_dir_all`, which
+///    takes a junction or link inside it away without following it. Each is tried; those
+///    that could not be deleted come back as [`ClearError::ClearedButPreviousKept`], the
+///    clear itself having happened.
 pub fn clear(plan: &ClearPlan) -> Result<(), ClearError> {
     let (parent, name) = parent_and_name(&plan.target)?;
-    // Only a `<target name>-cleared-*` folder beside the target can be made or deleted.
-    let prefix = format!("{}-cleared-", name.to_string_lossy()).to_lowercase();
+    // Only a folder beside the target, named as set aside copies are named, is made or deleted.
     let beside = |p: &Path| {
         p.parent() == Some(parent)
             && p.file_name()
-                .is_some_and(|n| n.to_string_lossy().to_lowercase().starts_with(&prefix))
+                .is_some_and(|n| aside_order(n, name).is_some())
     };
-    if !beside(&plan.aside)
-        || plan
-            .previous
-            .as_deref()
-            .is_some_and(|p| !beside(p) || p == plan.aside)
-    {
+    if !beside(&plan.aside) || plan.previous.iter().any(|p| !beside(p) || *p == plan.aside) {
         return Err(invalid(
             "the plan's folders are not beside the one to clear".to_owned(),
         ));
@@ -300,20 +335,22 @@ pub fn clear(plan: &ClearPlan) -> Result<(), ClearError> {
         return Err(put_back(plan, e, true));
     }
     // 4.
-    if let Some(previous) = &plan.previous {
-        delete_previous(previous).map_err(|e| {
-            ClearError::Io(io::Error::new(
-                e.kind(),
-                format!(
-                    "the cache was cleared (moved to {}), but the copy set aside before, {}, \
-                     was not deleted: {e}",
-                    plan.aside.display(),
-                    previous.display()
-                ),
-            ))
-        })?;
+    let mut kept = Vec::new();
+    let mut first_error = None;
+    for previous in &plan.previous {
+        if let Err(e) = delete_previous(previous) {
+            kept.push(previous.clone());
+            first_error.get_or_insert(e);
+        }
     }
-    Ok(())
+    match first_error {
+        None => Ok(()),
+        Some(error) => Err(ClearError::ClearedButPreviousKept {
+            aside: plan.aside.clone(),
+            previous: kept,
+            error,
+        }),
+    }
 }
 
 /// Step 3 failed: what step 3 made goes (`made`: the new folder was made), and the cache
@@ -389,10 +426,12 @@ fn exists(path: &Path) -> io::Result<bool> {
     }
 }
 
-/// Bytes of the files under `dir`, never entering a reparse point (nor counting one).
-fn size_of(dir: &Path) -> io::Result<u64> {
+/// Bytes of the files under `target`, and whether any file is there but `target`'s own seed
+/// link. A reparse point is never entered nor counted.
+fn walk(target: &Path) -> io::Result<(u64, bool)> {
     let mut total = 0;
-    let mut dirs = vec![dir.to_path_buf()];
+    let mut has_files = false;
+    let mut dirs = vec![target.to_path_buf()];
     while let Some(dir) = dirs.pop() {
         for entry in fs::read_dir(&dir)? {
             let entry = entry?;
@@ -403,12 +442,55 @@ fn size_of(dir: &Path) -> io::Result<u64> {
             }
             if meta.is_dir() {
                 dirs.push(entry.path());
-            } else {
-                total += meta.len();
+                continue;
             }
+            total += meta.len();
+            let seed_link = dir == target && entry.file_name().eq_ignore_ascii_case(SEED_LINK);
+            has_files |= !seed_link;
         }
     }
-    Ok(total)
+    Ok((total, has_files))
+}
+
+/// `-cleared-`, between a target's name and the minute in its set aside copy's name.
+const CLEARED: &str = "-cleared-";
+
+/// `yyyymmdd-hhmm`: 8 digits, `-`, 4 digits.
+fn is_minute(text: &str) -> bool {
+    let b = text.as_bytes();
+    b.len() == 13
+        && b.iter().enumerate().all(|(i, c)| {
+            if i == 8 {
+                *c == b'-'
+            } else {
+                c.is_ascii_digit()
+            }
+        })
+}
+
+/// Where `file_name` sorts among the copies set aside from a target named `name`, if it is
+/// named as [`plan_clear`] names them: `<name>-cleared-yyyymmdd-hhmm`, optionally followed by
+/// `-<number>` (ASCII case ignored). Any other name, `pipelines-cleared-keep` for one, is
+/// `None`: never a copy, never deleted.
+fn aside_order(file_name: &OsStr, name: &OsStr) -> Option<(String, u64)> {
+    let (file_name, name) = (file_name.to_str()?, name.to_str()?);
+    let head = file_name.get(..name.len() + CLEARED.len())?;
+    if !head.eq_ignore_ascii_case(&format!("{name}{CLEARED}")) {
+        return None;
+    }
+    let rest = &file_name[head.len()..];
+    let minute = rest.get(..13).filter(|m| is_minute(m))?;
+    let number = match &rest[13..] {
+        "" => 1,
+        more => {
+            let digits = more.strip_prefix('-')?;
+            if digits.is_empty() || !digits.bytes().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            digits.parse().ok()?
+        }
+    };
+    Some((minute.to_owned(), number))
 }
 
 fn invalid(message: String) -> ClearError {
@@ -524,28 +606,31 @@ mod tests {
 
         // The environment first, trimmed and unquoted as the runtime reads it.
         assert_eq!(
-            pipelines_target(&cache, Some(&with_setting), Some(env)),
+            pipelines_target(&dir, &cache, Some(&with_setting), Some(env)),
             env_dir
         );
         let quoted = OsString::from(format!(" \"{}\" ", env_dir.display()));
         assert_eq!(
-            pipelines_target(&cache, Some(&with_setting), Some(&quoted)),
+            pipelines_target(&dir, &cache, Some(&with_setting), Some(&quoted)),
             env_dir
         );
-        assert_eq!(pipelines_target(&cache, None, Some(env)), env_dir);
+        assert_eq!(pipelines_target(&dir, &cache, None, Some(env)), env_dir);
         // Then the file's last `pipeline_cache_dir` line; an empty variable is as unset.
-        assert_eq!(pipelines_target(&cache, Some(&with_setting), None), set_dir);
         assert_eq!(
-            pipelines_target(&cache, Some(&with_setting), Some(OsStr::new(""))),
+            pipelines_target(&dir, &cache, Some(&with_setting), None),
             set_dir
         );
         assert_eq!(
-            pipelines_target(&cache, Some(&with_setting), Some(OsStr::new("\"\""))),
+            pipelines_target(&dir, &cache, Some(&with_setting), Some(OsStr::new(""))),
+            set_dir
+        );
+        assert_eq!(
+            pipelines_target(&dir, &cache, Some(&with_setting), Some(OsStr::new("\"\""))),
             set_dir
         );
         // Then the cache's own.
         assert_eq!(
-            pipelines_target(&cache, None, None),
+            pipelines_target(&dir, &cache, None, None),
             cache.join("pipelines")
         );
         for nothing in ["default", "Default", " DEFAULT ", "", "\"\""] {
@@ -554,19 +639,19 @@ mod tests {
                 format!("[layer]\npipeline_cache_dir = {nothing}\n").as_bytes(),
             );
             assert_eq!(
-                pipelines_target(&cache, Some(&file), None),
+                pipelines_target(&dir, &cache, Some(&file), None),
                 cache.join("pipelines"),
                 "{nothing:?}"
             );
             assert_eq!(
-                pipelines_target(&cache, Some(&file), Some(env)),
+                pipelines_target(&dir, &cache, Some(&file), Some(env)),
                 env_dir,
                 "{nothing:?}"
             );
         }
         let unrelated = settings(&dir, b"[picture]\nresolution = 1440p\n");
         assert_eq!(
-            pipelines_target(&cache, Some(&unrelated), None),
+            pipelines_target(&dir, &cache, Some(&unrelated), None),
             cache.join("pipelines")
         );
         // A full path is taken as the runtime's `std::path::absolute` gives it.
@@ -578,7 +663,10 @@ mod tests {
             )
             .as_bytes(),
         );
-        assert_eq!(pipelines_target(&cache, Some(&dotted), None), dir.join("y"));
+        assert_eq!(
+            pipelines_target(&dir, &cache, Some(&dotted), None),
+            dir.join("y")
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -598,12 +686,12 @@ mod tests {
                 .contains('\u{FFFD}')
         );
         assert_eq!(
-            pipelines_target(&cache, Some(&file), None),
+            pipelines_target(&dir, &cache, Some(&file), None),
             cache.join("pipelines")
         );
         let env = dir.join("env");
         assert_eq!(
-            pipelines_target(&cache, Some(&file), Some(env.as_os_str())),
+            pipelines_target(&dir, &cache, Some(&file), Some(env.as_os_str())),
             env
         );
         let _ = fs::remove_dir_all(&dir);
@@ -618,43 +706,113 @@ mod tests {
         write(&dir.join("repo").join(".larp-root"), b"");
         let in_repo = dir.join("repo").join("out").join("pipelines");
         assert_eq!(
-            pipelines_target(&cache, None, Some(in_repo.as_os_str())),
+            pipelines_target(&dir, &cache, None, Some(in_repo.as_os_str())),
             cache.join("pipelines")
         );
         let a_file = dir.join("not-a-folder");
         write(&a_file, b"x");
         assert_eq!(
-            pipelines_target(&cache, None, Some(a_file.as_os_str())),
+            pipelines_target(&dir, &cache, None, Some(a_file.as_os_str())),
             cache.join("pipelines")
         );
         // A folder that is not there yet is still the one asked for.
         let missing = dir.join("later").join("pipelines");
         assert_eq!(
-            pipelines_target(&cache, None, Some(missing.as_os_str())),
+            pipelines_target(&dir, &cache, None, Some(missing.as_os_str())),
             missing
         );
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// The runtime makes a relative value full against its own working folder, which this
-    /// function does not know: the value is given back as it is, and `plan_clear` refuses it.
+    /// Ruling 4: the runtime makes a relative value full against its working folder, which
+    /// the launcher sets to Darp.exe's folder (`root`); so does this, for the file's value
+    /// and the variable's.
     #[test]
-    fn a_relative_target_is_kept_and_refused() {
+    fn a_relative_target_is_joined_to_the_root() {
         let dir = scratch("relative");
-        let cache = dir.join("cache");
-        for value in [r"pso\here", r"\pso", r"C:pso"] {
-            let file = settings(
-                &dir,
-                format!("[layer]\npipeline_cache_dir = {value}\n").as_bytes(),
+        let root = dir.join("darp");
+        let cache = root.join("cache");
+        let file = settings(&dir, b"[layer]\npipeline_cache_dir = pso\\here\n");
+        assert_eq!(
+            pipelines_target(&root, &cache, Some(&file), None),
+            root.join("pso").join("here")
+        );
+        assert_eq!(
+            pipelines_target(
+                &root,
+                &cache,
+                Some(&file),
+                Some(OsStr::new(" \"..\\env pso\" "))
+            ),
+            dir.join("env pso")
+        );
+        // `\pso` is on the root's drive; `C:pso` on the root's drive is under the root.
+        let Some(std::path::Component::Prefix(drive)) = root.components().next() else {
+            panic!("{} has no drive", root.display());
+        };
+        let drive = drive.as_os_str().to_str().unwrap().to_owned();
+        assert_eq!(
+            pipelines_target(&root, &cache, None, Some(OsStr::new(r"\pso"))),
+            PathBuf::from(format!(r"{drive}\pso"))
+        );
+        for value in [
+            format!("{drive}pso"),
+            format!("{}pso", drive.to_lowercase()),
+        ] {
+            assert_eq!(
+                pipelines_target(&root, &cache, None, Some(OsStr::new(&value))),
+                root.join("pso"),
+                "{value}"
             );
-            let target = pipelines_target(&cache, Some(&file), None);
-            assert_eq!(target, PathBuf::from(value));
-            assert!(matches!(
-                plan_clear(&target, "20261212-1030"),
-                Err(ClearError::Io(e)) if e.kind() == io::ErrorKind::InvalidInput
-            ));
         }
+        // Another drive's working folder is not known: kept as it is, and refused.
+        let other = if drive.eq_ignore_ascii_case("Q:") {
+            "R:"
+        } else {
+            "Q:"
+        };
+        let target = pipelines_target(
+            &root,
+            &cache,
+            None,
+            Some(OsStr::new(&format!("{other}pso"))),
+        );
+        assert_eq!(target, PathBuf::from(format!("{other}pso")));
+        assert!(matches!(
+            plan_clear(&target, "20261212-1030"),
+            Err(ClearError::Io(e)) if e.kind() == io::ErrorKind::InvalidInput
+        ));
+        // Joined, then judged as a full path: inside a source tree is the cache's own.
+        write(&root.join(".larp-root"), b"");
+        assert_eq!(
+            pipelines_target(&root, &cache, Some(&file), None),
+            cache.join("pipelines")
+        );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Ruling 2: `now` must have the shape set aside names are found by.
+    #[test]
+    fn now_must_be_a_minute() {
+        let root = scratch("now");
+        let cache = cache(&root, false);
+        for now in [
+            "",
+            "2026-12-12",
+            "20261212-103",
+            "20261212_1030",
+            "20261212-1030-2",
+            "keep",
+        ] {
+            assert!(
+                matches!(
+                    plan_clear(&cache.join("pipelines"), now),
+                    Err(ClearError::Io(e)) if e.kind() == io::ErrorKind::InvalidInput
+                ),
+                "{now:?}"
+            );
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -666,6 +824,17 @@ mod tests {
         fs::create_dir(cache.join("pipelines-old")).unwrap();
         write(&cache.join("pipelines-cleared-note.txt"), b"n");
         fs::create_dir(cache.join("shaders-cleared-20261101-0900")).unwrap();
+        // Ruling 2: folders named by hand are never set aside copies.
+        for by_hand in [
+            "pipelines-cleared-keep",
+            "pipelines-cleared-2026",
+            "pipelines-cleared-20261101-09001",
+            "pipelines-cleared-20261101-0900-",
+            "pipelines-cleared-20261101-0900-x",
+            "pipelines-cleared-2026110a-0900",
+        ] {
+            fs::create_dir(cache.join(by_hand)).unwrap();
+        }
 
         let plan = plan_clear(&target, "20261212-1030").unwrap();
         assert_eq!(
@@ -673,19 +842,32 @@ mod tests {
             ClearPlan {
                 target: target.clone(),
                 aside: cache.join("pipelines-cleared-20261212-1030"),
-                previous: None,
+                previous: vec![],
                 size_bytes: 123,
                 keeps_seed_link: false,
             }
         );
 
-        // With set aside copies, the oldest is the one named.
-        fs::create_dir(cache.join("pipelines-cleared-20261111-0900")).unwrap();
-        fs::create_dir(cache.join("Pipelines-Cleared-20261101-0900")).unwrap();
+        // Ruling 1: every set aside copy is named, oldest first (a number after the minute
+        // counts as a number).
+        for copy in [
+            "pipelines-cleared-20261111-0900-10",
+            "pipelines-cleared-20261111-0900",
+            "Pipelines-Cleared-20261101-0900",
+            "pipelines-cleared-20261111-0900-2",
+        ] {
+            fs::create_dir(cache.join(copy)).unwrap();
+        }
         let plan = plan_clear(&target, "20261212-1030").unwrap();
         assert_eq!(
             plan.previous,
-            Some(cache.join("Pipelines-Cleared-20261101-0900"))
+            [
+                "Pipelines-Cleared-20261101-0900",
+                "pipelines-cleared-20261111-0900",
+                "pipelines-cleared-20261111-0900-2",
+                "pipelines-cleared-20261111-0900-10",
+            ]
+            .map(|n| cache.join(n))
         );
         assert_eq!(plan.size_bytes, 123);
 
@@ -724,7 +906,7 @@ mod tests {
         assert_eq!(plan.aside, cache.join("pipelines-cleared-20261212-1030-2"));
         assert_eq!(
             plan.previous,
-            Some(cache.join("pipelines-cleared-20261212-1030"))
+            [cache.join("pipelines-cleared-20261212-1030")]
         );
         let _ = fs::remove_dir_all(&root);
     }
@@ -772,7 +954,7 @@ mod tests {
 
         let plan = plan_clear(&target, "20261212-1130").unwrap();
         let first = cache.join("pipelines-cleared-20261212-1030");
-        assert_eq!(plan.previous, Some(first.clone()));
+        assert_eq!(plan.previous, std::slice::from_ref(&first));
         clear(&plan).unwrap();
 
         assert!(!first.exists());
@@ -829,7 +1011,7 @@ mod tests {
         let previous = cache.join("pipelines-cleared-20261101-0900");
         fs::create_dir(&previous).unwrap();
         let plan = plan_clear(&target, "20261212-1030").unwrap();
-        assert_eq!(plan.previous.as_deref(), Some(previous.as_path()));
+        assert_eq!(plan.previous, std::slice::from_ref(&previous));
         fs::remove_dir_all(&target).unwrap();
         assert!(matches!(clear(&plan), Err(ClearError::NothingToClear)));
         assert!(previous.is_dir());
@@ -855,7 +1037,7 @@ mod tests {
         let plan = ClearPlan {
             target: target.clone(),
             aside: cache.join("pipelines-cleared-20261212-1030"),
-            previous: None,
+            previous: vec![],
             size_bytes: 1,
             keeps_seed_link: false,
         };
@@ -914,7 +1096,7 @@ mod tests {
             return;
         }
         let plan = plan_clear(&cache.join("pipelines"), "20261212-1030").unwrap();
-        assert_eq!(plan.previous.as_deref(), Some(previous.as_path()));
+        assert_eq!(plan.previous, std::slice::from_ref(&previous));
         clear(&plan).unwrap();
         assert!(!previous.exists());
         assert_eq!(fs::read(outside.join("keep.bin")).unwrap(), b"keep");
@@ -933,7 +1115,7 @@ mod tests {
             return;
         }
         let plan = plan_clear(&cache.join("pipelines"), "20261212-1030").unwrap();
-        assert_eq!(plan.previous, None);
+        assert!(plan.previous.is_empty());
         clear(&plan).unwrap();
         assert_eq!(fs::read(link.join("keep.bin")).unwrap(), b"keep");
         fs::remove_dir(&link).unwrap();
@@ -974,7 +1156,19 @@ mod tests {
         let cache = cache(&root, false);
         let target = cache.join("pipelines");
         let mut plan = plan_clear(&target, "20261212-1030").unwrap();
-        plan.previous = Some(cache.join("shaders"));
+        plan.previous = vec![cache.join("shaders")];
+        assert!(
+            matches!(clear(&plan), Err(ClearError::Io(e)) if e.kind() == io::ErrorKind::InvalidInput)
+        );
+        // Ruling 2: nor a folder named by hand, as the copy to delete or as the aside name.
+        fs::create_dir(cache.join("pipelines-cleared-keep")).unwrap();
+        let mut plan = plan_clear(&target, "20261212-1030").unwrap();
+        plan.previous = vec![cache.join("pipelines-cleared-keep")];
+        assert!(
+            matches!(clear(&plan), Err(ClearError::Io(e)) if e.kind() == io::ErrorKind::InvalidInput)
+        );
+        let mut plan = plan_clear(&target, "20261212-1030").unwrap();
+        plan.aside = cache.join("pipelines-cleared-keep2");
         assert!(
             matches!(clear(&plan), Err(ClearError::Io(e)) if e.kind() == io::ErrorKind::InvalidInput)
         );
@@ -986,7 +1180,13 @@ mod tests {
         assert_eq!(fs::read(target.join("b.bin")).unwrap(), [2; 23]);
         assert_eq!(
             names(&cache),
-            ["dstorage", "images", "pipelines", "shaders"]
+            [
+                "dstorage",
+                "images",
+                "pipelines",
+                "pipelines-cleared-keep",
+                "shaders"
+            ]
         );
         assert_neighbours_stay(&root);
         let _ = fs::remove_dir_all(&root);
@@ -1005,6 +1205,121 @@ mod tests {
         );
         assert_eq!(fs::read(target.join("b.bin")).unwrap(), [2; 23]);
         assert_eq!(names(&plan.aside), ["other.bin"]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Ruling 3: only a file counts. A target holding empty folders (and its seed link, and
+    /// a junction to a full folder) is nothing to clear; one stray file is something.
+    #[test]
+    fn only_empty_subfolders_is_nothing_to_clear() {
+        let root = scratch("empty-subfolders");
+        let target = root.join("cache").join("pipelines");
+        fs::create_dir_all(target.join("blobs-x").join("deeper")).unwrap();
+        fs::create_dir_all(target.join("blobs-y")).unwrap();
+        write(&target.join("fallback-parent.txt"), SEED);
+        let previous = root.join("cache").join("pipelines-cleared-20261101-0900");
+        write(&previous.join("old.bin"), b"old");
+        assert!(matches!(
+            plan_clear(&target, "20261212-1030"),
+            Err(ClearError::NothingToClear)
+        ));
+        let outside = root.join("outside");
+        write(&outside.join("big.bin"), &[0; 1000]);
+        if junction(&target.join("j"), &outside) {
+            assert!(matches!(
+                plan_clear(&target, "20261212-1030"),
+                Err(ClearError::NothingToClear)
+            ));
+            fs::remove_dir(target.join("j")).unwrap();
+        }
+        // A seed link deeper down is a file like any other.
+        write(&target.join("blobs-y").join("fallback-parent.txt"), SEED);
+        let plan = plan_clear(&target, "20261212-1030").unwrap();
+        assert_eq!(plan.size_bytes, 2 * SEED.len() as u64);
+        fs::remove_file(target.join("blobs-y").join("fallback-parent.txt")).unwrap();
+        write(&target.join("blobs-x").join("deeper").join("x.tmp"), b"t");
+        assert_eq!(
+            plan_clear(&target, "20261212-1030").unwrap().previous,
+            std::slice::from_ref(&previous)
+        );
+        assert_eq!(fs::read(previous.join("old.bin")).unwrap(), b"old");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Ruling 1: every earlier copy goes once the new one is in place; a folder named by
+    /// hand stays.
+    #[test]
+    fn every_previous_copy_is_deleted() {
+        let root = scratch("every");
+        let cache = cache(&root, true);
+        for copy in [
+            "pipelines-cleared-20261101-0900",
+            "pipelines-cleared-20261111-0900-2",
+        ] {
+            write(&cache.join(copy).join("old.bin"), b"old");
+        }
+        write(
+            &cache.join("pipelines-cleared-keep").join("mine.bin"),
+            b"mine",
+        );
+        let plan = plan_clear(&cache.join("pipelines"), "20261212-1030").unwrap();
+        assert_eq!(plan.previous.len(), 2);
+        clear(&plan).unwrap();
+        assert_eq!(
+            names(&cache),
+            [
+                "dstorage",
+                "images",
+                "pipelines",
+                "pipelines-cleared-20261212-1030",
+                "pipelines-cleared-keep",
+                "shaders"
+            ]
+        );
+        assert_eq!(
+            fs::read(cache.join("pipelines-cleared-keep").join("mine.bin")).unwrap(),
+            b"mine"
+        );
+        assert_neighbours_stay(&root);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Ruling 5: an earlier copy that cannot be deleted (a file in it held open with no
+    /// sharing) is reported as kept, the clear itself having happened; the others go.
+    #[test]
+    fn a_copy_that_cannot_be_deleted_is_reported_and_kept() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = scratch("kept");
+        let cache = cache(&root, true);
+        let locked = cache.join("pipelines-cleared-20261101-0900");
+        let other = cache.join("pipelines-cleared-20261111-0900");
+        write(&locked.join("old.bin"), b"old");
+        write(&other.join("old.bin"), b"old");
+        let plan = plan_clear(&cache.join("pipelines"), "20261212-1030").unwrap();
+        assert_eq!(plan.previous, [locked.clone(), other.clone()]);
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(locked.join("old.bin"))
+            .unwrap();
+        let result = clear(&plan);
+        drop(held);
+        match result {
+            Err(ClearError::ClearedButPreviousKept {
+                aside,
+                previous,
+                error,
+            }) => {
+                assert_eq!(aside, plan.aside);
+                assert_eq!(previous, std::slice::from_ref(&locked));
+                assert!(error.raw_os_error().is_some(), "{error}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(locked.is_dir());
+        assert!(!other.exists());
+        assert_eq!(names(&cache.join("pipelines")), ["fallback-parent.txt"]);
+        assert_eq!(fs::read(plan.aside.join("b.bin")).unwrap(), [2; 23]);
         let _ = fs::remove_dir_all(&root);
     }
 }
