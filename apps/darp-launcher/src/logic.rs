@@ -6,6 +6,7 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const VRAM_SERIES_X_FLOOR_MIB: u64 = 14_000;
@@ -326,6 +327,12 @@ fn publish_snapshot(
     keep: usize,
     copy: impl Fn(&Path, &Path) -> io::Result<()>,
 ) -> io::Result<Option<PathBuf>> {
+    // One backup at a time in this process: a second one's `.partial-*` sweep would delete the
+    // first one's copy in progress, and in the same second both would pick the same name. A
+    // backup that panicked does not stop later ones.
+    static BACKUP_LOCK: Mutex<()> = Mutex::new(());
+    let _one_at_a_time = BACKUP_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+
     let src = data_dir.join("7952987A");
     if !src.join("saves").is_dir() {
         return Ok(None);
@@ -666,6 +673,77 @@ mod tests {
             assert!(!h.join("7952987A").exists());
         }
         assert_eq!(completed_snapshots(&root).len(), 3);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_backup_started_during_another_never_breaks_it() {
+        let dir = scratch("bak-overlap");
+        let data = fake_profile(&dir);
+        let root = dir.join("a");
+        let second = std::cell::RefCell::new(None);
+        // Copies `saves\`, starts a second backup on another thread (as the Backup button can
+        // while the post-game backup runs), waits, then copies the rest one folder level at a
+        // time, as `copy_dir_recursive` does.
+        let copy = |src: &Path, dst: &Path| -> io::Result<()> {
+            fs::create_dir_all(dst.join("saves"))?;
+            fs::copy(
+                src.join("saves").join("slot0.sav"),
+                dst.join("saves").join("slot0.sav"),
+            )?;
+            let (d, r) = (data.clone(), root.clone());
+            *second.borrow_mut() = Some(std::thread::spawn(move || backup_saves(&d, &r, 10)));
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            fs::create_dir_all(dst)?;
+            fs::copy(src.join("settings.ini"), dst.join("settings.ini"))?;
+            Ok(())
+        };
+
+        let first = backup_saves_with(&data, &root, 10, copy)
+            .result
+            .expect("first backup succeeds")
+            .expect("first snapshot");
+        let handle = second.borrow_mut().take().expect("second backup started");
+        let other = handle
+            .join()
+            .unwrap()
+            .result
+            .expect("second backup succeeds")
+            .expect("second snapshot");
+        assert_ne!(first, other);
+        for snap in [&first, &other] {
+            let title = snap.join("7952987A");
+            assert!(
+                title.join("saves").join("slot0.sav").is_file(),
+                "{}",
+                snap.display()
+            );
+            assert!(title.join("settings.ini").is_file(), "{}", snap.display());
+        }
+        assert_eq!(completed_snapshots(&root).len(), 2);
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2); // no partial left
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_backup_that_panicked_does_not_stop_the_next() {
+        let dir = scratch("bak-panic");
+        let data = fake_profile(&dir);
+        let root = dir.join("a");
+        let panicked = std::panic::catch_unwind(|| {
+            backup_saves_with(&data, &root, 10, |_: &Path, dst: &Path| -> io::Result<()> {
+                fs::create_dir_all(dst)?;
+                panic!("copy panicked");
+            })
+        });
+        assert!(panicked.is_err());
+
+        let snap = backup_saves(&data, &root, 10)
+            .result
+            .expect("backup after a panic succeeds")
+            .expect("snapshot");
+        assert_eq!(completed_snapshots(&root), vec![snap]);
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1); // the panicked partial is swept
         let _ = fs::remove_dir_all(&dir);
     }
 
