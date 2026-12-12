@@ -78,6 +78,8 @@ pub enum SetupPath {
 pub enum ButtonId {
     OpenLog,
     ZipLogs,
+    /// The Last session card: the logs folder, where the dumps are.
+    OpenDumpFolder,
     /// Setup: choose the game folder.
     Browse,
     /// Setup: choose a background picture (R40).
@@ -103,9 +105,10 @@ pub enum ButtonId {
 impl ButtonId {
     /// Every button, for the test that measures their labels.
     #[cfg(test)]
-    pub const ALL: [ButtonId; 12] = [
+    pub const ALL: [ButtonId; 13] = [
         ButtonId::OpenLog,
         ButtonId::ZipLogs,
+        ButtonId::OpenDumpFolder,
         ButtonId::Browse,
         ButtonId::ChooseBackground,
         ButtonId::DefaultBackground,
@@ -122,6 +125,7 @@ impl ButtonId {
         match self {
             ButtonId::OpenLog => "Open log",
             ButtonId::ZipLogs => "Zip logs",
+            ButtonId::OpenDumpFolder => "Open dump folder",
             ButtonId::Browse => "Browse",
             ButtonId::ChooseBackground => "Choose…",
             ButtonId::DefaultBackground => "Use default",
@@ -140,6 +144,7 @@ impl ButtonId {
     pub fn width(self) -> f32 {
         match self {
             ButtonId::OpenLog | ButtonId::ZipLogs => t::CHIP_W,
+            ButtonId::OpenDumpFolder => 100.0,
             ButtonId::Browse | ButtonId::ClearCancel => 64.0,
             ButtonId::ChooseBackground => 70.0,
             ButtonId::DefaultBackground | ButtonId::ClearConfirm => 84.0,
@@ -1111,17 +1116,51 @@ fn draw_tool_icon(p: &Painter, tool: ToolId, b: RectF, c: Rgba) {
 
 /// A Setup row naming a folder or file: its label on the left, the name
 /// right-aligned before the `reserve` pixels its buttons take.
+/// `path` as it fits in `max_w` (as `measure` measures text): whole, or cut
+/// in the middle with `…` so the start and the last folder's name stay; when
+/// even that name is too long, `…` and as much of its end as fits.
+pub fn ellipsize_middle(path: &str, max_w: f32, measure: impl Fn(&str) -> f32) -> String {
+    if measure(path) <= max_w {
+        return path.to_owned();
+    }
+    let chars: Vec<char> = path.chars().collect();
+    let is_sep = |c: &char| *c == '\\' || *c == '/';
+    // The last name starts at the separator before it; one at the very end
+    // (`F:\Games\`) belongs to it.
+    let named = chars.len() - chars.iter().rev().take_while(|c| is_sep(c)).count();
+    let tail_at = chars[..named].iter().rposition(is_sep).unwrap_or(0);
+    let tail: String = chars[tail_at..].iter().collect();
+    let joined = |n: usize| format!("{}…{tail}", chars[..n].iter().collect::<String>());
+    // The longest start that fits, found by halving: widths grow with length.
+    let largest = |fits: &dyn Fn(usize) -> bool, max: usize| {
+        let (mut lo, mut hi) = (0, max);
+        while lo < hi {
+            let mid = (lo + hi).div_ceil(2);
+            if fits(mid) { lo = mid } else { hi = mid - 1 }
+        }
+        lo
+    };
+    if tail_at > 0 && measure(&joined(0)) <= max_w {
+        let n = largest(&|n| measure(&joined(n)) <= max_w, tail_at);
+        return joined(n);
+    }
+    let end = |k: usize| format!("…{}", chars[chars.len() - k..].iter().collect::<String>());
+    let k = largest(&|k| measure(&end(k)) <= max_w, chars.len());
+    end(k)
+}
+
 fn draw_path_row(p: &Painter, r: RectF, label: &str, value: &str, reserve: f32, line: bool) {
     let u = p.u;
     let label_end = row_label(p, r, label, r.w * 0.4);
     let x = label_end + 14.0 * u;
     let end = r.right() - t::ROW_INSET * u - reserve - 8.0 * u;
-    p.text(
-        value,
-        RectF::new(x, r.y, (end - x).max(0.0), r.h),
+    let (w, style) = (
+        (end - x).max(0.0),
         Style::new(Font::Body, t::PATH_VALUE_SIZE * u).align(Align::End),
-        t::BODY,
     );
+    // A long folder is cut in the middle: its last name stays in sight.
+    let shown = ellipsize_middle(value, w, |s| p.measure(s, style));
+    p.text(&shown, RectF::new(x, r.y, w, r.h), style, t::BODY);
     if line {
         row_line(p, r);
     }
@@ -1161,4 +1200,37 @@ fn draw_list(p: &Painter, r: RectF, list: &InfoList) {
         y += h;
     }
     p.unclip();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One unit per character.
+    fn chars(s: &str) -> f32 {
+        s.chars().count() as f32
+    }
+
+    #[test]
+    fn a_long_path_is_cut_in_the_middle() {
+        let path = r"F:\Games\A very long folder name\that goes on\Grand Game";
+        // It fits: as it is.
+        assert_eq!(ellipsize_middle(path, 100.0, chars), path);
+        assert_eq!(ellipsize_middle(path, chars(path), chars), path);
+        // The start and the last folder's name stay; the middle goes.
+        assert_eq!(
+            ellipsize_middle(path, 30.0, chars),
+            r"F:\Games\A very lo…\Grand Game"
+        );
+        assert_eq!(ellipsize_middle(path, 12.0, chars), r"…\Grand Game");
+        // Too narrow even for the last name: its end stays.
+        assert_eq!(ellipsize_middle(path, 6.0, chars), "… Game");
+        // A separator at the end does not hide the last name.
+        assert_eq!(
+            ellipsize_middle(r"F:\Games\Very long name here\Grand Game\", 20.0, chars),
+            r"F:\Game…\Grand Game\"
+        );
+        // No room at all: the ellipsis alone.
+        assert_eq!(ellipsize_middle(path, 0.5, chars), "…");
+    }
 }

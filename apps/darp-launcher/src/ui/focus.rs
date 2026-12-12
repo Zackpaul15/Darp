@@ -282,8 +282,8 @@ mod tests {
                 errors: Some(281),
                 stalls: 0,
                 recovered: 0,
-                crash: Some(PathBuf::from("larp-1-2-3-0-crash.dmp")),
-                log: None,
+                crash: None,
+                log: Some(PathBuf::from("play-1.log")),
                 backup: None,
             }),
             ..Model::new(page)

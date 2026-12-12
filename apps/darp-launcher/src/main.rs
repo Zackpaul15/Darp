@@ -10,10 +10,6 @@ mod hash;
 mod instance;
 mod logic;
 mod procs;
-#[allow(
-    dead_code,
-    reason = "run_and_back_up and the Last session card of later tasks use it"
-)]
 mod session;
 mod settings_file;
 mod settings_table;
@@ -28,7 +24,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dxgi::{
@@ -58,16 +54,16 @@ use windows::Win32::UI::Shell::{
     SIGDN_FILESYSPATH, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyIcon, DispatchMessageW, GetClientRect,
-    GetForegroundWindow, GetMessageW, HICON, ICON_BIG, ICON_SMALL, IDC_ARROW, IMAGE_ICON, IsIconic,
-    KillTimer, LR_DEFAULTCOLOR, LoadCursorW, LoadImageW, MINMAXINFO, MSG, PostMessageW,
-    PostQuitMessage, RegisterClassExW, SIZE_MINIMIZED, SM_CXICON, SM_CXSMICON, SM_CYICON,
-    SM_CYSMICON, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SYSTEM_METRICS_INDEX,
-    SendMessageW, SetTimer, SetWindowPos, ShowWindow, TranslateMessage, WINDOW_STYLE, WM_ACTIVATE,
-    WM_APP, WM_CAPTURECHANGED, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
-    WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_SETICON,
-    WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU,
-    WS_THICKFRAME,
+    CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW,
+    GetClientRect, GetForegroundWindow, GetMessageW, HICON, ICON_BIG, ICON_SMALL, IDC_ARROW,
+    IMAGE_ICON, IsIconic, KillTimer, LR_DEFAULTCOLOR, LoadCursorW, LoadImageW, MINMAXINFO, MSG,
+    PostMessageW, PostQuitMessage, RegisterClassExW, SIZE_MINIMIZED, SM_CXICON, SM_CXSMICON,
+    SM_CYICON, SM_CYSMICON, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOZORDER, SYSTEM_METRICS_INDEX, SendMessageW, SetForegroundWindow, SetTimer, SetWindowPos,
+    ShowWindow, TranslateMessage, WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CLOSE,
+    WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_SETICON, WM_SIZE, WM_TIMER,
+    WNDCLASSEXW, WS_CAPTION, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU, WS_THICKFRAME,
 };
 use windows::core::{PCWSTR, w};
 
@@ -76,10 +72,15 @@ use ui::content::{self, Busy, ToolId};
 use ui::widgets::{ButtonId, SetupChoice, WidgetId, WidgetKind};
 use ui::{Message, PageId, Tone};
 
-/// The launch thread is done (Task 13 wires Play).
+/// The launch thread is done: its result waits in `AppState::finished`.
 const WM_LAUNCH_DONE: u32 = WM_APP + 1;
 /// A worker of a Tools row is done: its result waits in `AppState::done`.
 const WM_JOB_DONE: u32 = WM_APP + 2;
+// WM_APP + 3 and + 4: `ui::gfx_window::WM_SETTINGS_SAVED` and `_CLOSED`.
+/// The game's process started: the window goes down.
+const WM_GAME_STARTED: u32 = WM_APP + 5;
+/// The game's process ended: the window comes back.
+const WM_GAME_EXITED: u32 = WM_APP + 6;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// The controller poll timer (`ui::gamepad::POLL_MS`).
 const PAD_TIMER: usize = 1;
@@ -91,6 +92,90 @@ const WINDOW_FRAME: WINDOW_STYLE = WINDOW_STYLE(
 /// The window's class: a second launcher finds the first by it (R10).
 const WINDOW_CLASS: &str = "DarpLauncherWindow";
 
+/// The line under Play while the build is checked and the game starts.
+const CHECKING: &str = "Checking build…";
+/// The line under Play while the game runs.
+const PLAYING: &str = "Playing — Darp will come back when the game closes";
+/// The line under Play while the saves are backed up after the game.
+const BACKING_UP: &str = "Backing up saves…";
+/// Play refused while the saves are backed up.
+const WAIT_BACKUP: &str = "Wait for the backup to finish";
+/// Play refused while Clear cache works.
+const WAIT_CLEAR: &str = "Wait for Clear cache to finish";
+/// Closing the window while a game runs only minimises it.
+const CLOSE_WHILE_PLAYING: &str = "Darp will back up your saves when the game closes.";
+
+/// Where the game started from this launcher is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Phase {
+    /// No game from this launcher.
+    #[default]
+    Idle,
+    /// Play was pressed: the build is checked, then the game started.
+    Checking,
+    /// The game's process runs (`AppState::running`).
+    Playing,
+    /// The game's process ended: the session is summed up and, after a clean
+    /// exit, the saves are backed up (`Busy::backup`).
+    Ending,
+}
+
+/// What closing the window does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CloseAction {
+    Exit,
+    /// A game is starting or running: the window is minimised, and Darp
+    /// stays to back up the saves when it closes.
+    Minimise,
+    /// Work that must not be cut off runs: this is said, and the window
+    /// closes when it is done.
+    Wait(&'static str),
+}
+
+/// What closing the window does while the launch is at `phase` and `busy`
+/// work runs. Darp exits only when no game from it is starting or running,
+/// and no backup or Clear cache is under way.
+fn on_close(phase: Phase, busy: Busy) -> CloseAction {
+    match phase {
+        Phase::Checking | Phase::Playing => CloseAction::Minimise,
+        _ if busy.backup => CloseAction::Wait(
+            "Darp is still working (backing up your saves); it will close when that finishes.",
+        ),
+        _ if busy.clear => CloseAction::Wait(
+            "Darp is still working (clearing the shader cache); it will close when that finishes.",
+        ),
+        Phase::Idle | Phase::Ending => CloseAction::Exit,
+    }
+}
+
+/// Why Play does nothing now, if it does not: one game at a time, and not
+/// while a backup or Clear cache runs.
+fn play_refusal(phase: Phase, busy: Busy) -> Option<&'static str> {
+    match phase {
+        Phase::Checking => Some(CHECKING),
+        Phase::Playing => Some(PLAYING),
+        _ if busy.backup => Some(WAIT_BACKUP),
+        _ if busy.clear => Some(WAIT_CLEAR),
+        Phase::Ending => Some("The last session is still being summed up"),
+        Phase::Idle => None,
+    }
+}
+
+/// What the launch thread tells the window about the game's process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GameEvent {
+    Started,
+    Exited { clean: bool },
+}
+
+/// How a launch ended, for `WM_LAUNCH_DONE`.
+enum Finished {
+    /// Nothing was started: the line for under Play.
+    Refused(String),
+    /// The game ran (or failed to start): the Last session card.
+    Played(session::Summary),
+}
+
 /// Painted when Direct2D cannot draw.
 const BG_DARK: COLORREF = COLORREF(0x0018_090D); // #0D0918
 
@@ -101,9 +186,16 @@ struct AppState {
     layout: logic::Layout,
     gpu: Option<logic::GpuInfo>,
     game_dir: Option<PathBuf>,
+    /// The game's process runs; `set_running` keeps `Model::running` the same.
     running: bool,
-    last_status: String,
-    /// The Tools rows whose work runs.
+    /// Where the launch is.
+    phase: Phase,
+    /// The launch thread's result, for `WM_LAUNCH_DONE`.
+    finished: Option<Finished>,
+    /// The shader cache as a worker last counted it, for the System rows.
+    cache: Option<logic::CacheStatus>,
+    /// The Tools rows whose work runs; `backup` also while the saves are
+    /// backed up after a game.
     busy: Busy,
     /// Results of finished work, for `WM_JOB_DONE`.
     done: Vec<Done>,
@@ -185,6 +277,12 @@ struct Ui {
     clear_plan: Option<cache_clear::ClearPlan>,
     /// FSR 4 is installed (`bin\fsr`).
     fsr_ready: bool,
+    /// The shader cache as last counted (at start, after Clear cache and
+    /// after a game; never when the window is activated).
+    cache: logic::CacheStatus,
+    /// The window was closed while a backup or Clear cache ran: it closes
+    /// when that is done.
+    close_pending: bool,
     /// What the System rows show that does not change while Darp runs.
     cpu: Option<String>,
     gpu: Option<logic::GpuInfo>,
@@ -320,11 +418,11 @@ fn navigate(hwnd: HWND, nav: ui::focus::Nav) {
     repaint(hwnd);
 }
 
-/// Does what a key, the controller or a click asked for. Play and the Last
-/// session card's buttons do nothing yet: Task 13 wires them.
+/// Does what a key, the controller or a click asked for.
 fn perform(hwnd: HWND, action: ui::focus::Action) {
     use ui::focus::Action;
     match action {
+        Action::Activate(WidgetId::Play) => launch_game(hwnd),
         Action::Activate(WidgetId::Tab(page)) => show_page(hwnd, page),
         Action::Back => {
             let (page, confirming) = with_ui(|ui| (ui.model.page, ui.model.confirm.is_some()))
@@ -360,13 +458,25 @@ fn show_page(hwnd: HWND, page: PageId) {
     repaint(hwnd);
 }
 
-/// Shows `message` on its page.
+/// Shows `message` on its page; the Play page's is the line under Play.
 fn say(hwnd: HWND, message: Option<Message>) {
     with_ui(|ui| {
-        ui.model.message = message;
+        match message {
+            Some(m) if m.page == PageId::Play => ui.model.status = m.text,
+            other => ui.model.message = other,
+        }
         show_focus(hwnd, ui);
     });
     repaint(hwnd);
+}
+
+/// Shows `text` under Play, and on the page shown when that is another.
+fn tell(hwnd: HWND, text: &str, tone: Tone) {
+    let page = with_ui(|ui| ui.model.page).unwrap_or(PageId::Play);
+    if page != PageId::Play {
+        say(hwnd, Some(Message::new(page, text, tone)));
+    }
+    say(hwnd, Some(Message::new(PageId::Play, text, tone)));
 }
 
 /// Reads `settings.ini` again and shows what is in it (R12). A file that is
@@ -462,7 +572,7 @@ fn start_job(hwnd: HWND, job: Job, work: impl FnOnce() -> Done + Send + 'static)
 /// The Tools rows as the busy work and FSR 4 now are.
 fn refresh_tools(hwnd: HWND) {
     let busy = with_state(|s| Busy {
-        game: s.running,
+        game: matches!(s.phase, Phase::Checking | Phase::Playing),
         ..s.busy
     })
     .unwrap_or_default();
@@ -472,18 +582,38 @@ fn refresh_tools(hwnd: HWND) {
     });
 }
 
-/// Looks at `bin` and the cache again: FSR 4 and the System rows.
+/// Counts the shader cache and looks at `bin` again: FSR 4 and the System
+/// rows. The count lists every pipeline file: at start only; later a worker
+/// counts (`take_cache`).
 fn refresh_status(ui: &mut Ui) {
+    ui.cache = logic::CacheStatus::detect(&ui.layout.cache_dir);
+    refresh_upscaler(ui);
+}
+
+/// Looks at `bin` again (FSR 4 may have been installed) and shows the
+/// System rows with the cache as last counted.
+fn refresh_upscaler(ui: &mut Ui) {
     let upscaler = logic::UpscalerStatus::detect(&ui.layout.bin_dir);
-    let cache = logic::CacheStatus::detect(&ui.layout.cache_dir);
     ui.fsr_ready = upscaler.fsr_fg;
     ui.model.system = ui::system_rows(
         ui.cpu.clone(),
         ui.gpu.as_ref(),
         ui.ram.clone(),
         upscaler,
-        cache,
+        ui.cache,
     );
+}
+
+/// The cache count a worker left, if any, for the System rows.
+fn take_cache(ui: &mut Ui) {
+    if let Some(cache) = with_state(|s| s.cache.take()).flatten() {
+        ui.cache = cache;
+    }
+}
+
+/// Whether a game from this launcher is starting or running.
+fn game_on() -> bool {
+    with_state(|s| matches!(s.phase, Phase::Checking | Phase::Playing)).unwrap_or(false)
 }
 
 /// The line under Play for the chosen game folder.
@@ -505,7 +635,8 @@ fn run_tool(hwnd: HWND, tool: ToolId) {
     let tools = |text: &str, tone| Some(Message::new(PageId::Tools, text, tone));
     match tool {
         ToolId::BackUp => {
-            if with_state(|s| s.running).unwrap_or(false) {
+            // Also while the game's session ends: its own backup comes then.
+            if with_state(|s| s.phase != Phase::Idle).unwrap_or(false) {
                 say(
                     hwnd,
                     tools(
@@ -524,29 +655,7 @@ fn run_tool(hwnd: HWND, tool: ToolId) {
         ToolId::ViewSaves => open_in_explorer(&layout.backups_dir),
         ToolId::OpenLogs => open_in_explorer(&layout.logs_dir),
         ToolId::F11Pictures => open_in_explorer(&layout.logs_dir.join("marks")),
-        ToolId::ZipLogs => {
-            let Some(runtime_exe) = logic::runtime_exe_path(&layout.bin_dir) else {
-                say(
-                    hwnd,
-                    tools(
-                        "Darp runtime (darp-core.exe / larp.exe) is missing from this folder.",
-                        Tone::Bad,
-                    ),
-                );
-                return;
-            };
-            if start_job(hwnd, Job::Zip, move || {
-                zip_logs(&root, &layout, &runtime_exe)
-            }) {
-                say(
-                    hwnd,
-                    tools(
-                        "Creating sanitized log ZIP (username stripped)...",
-                        Tone::Muted,
-                    ),
-                );
-            }
-        }
+        ToolId::ZipLogs => start_zip(hwnd, PageId::Tools),
         ToolId::Fsr => {
             let ready = logic::UpscalerStatus::detect(&layout.bin_dir).fsr_fg;
             let fsr_dir = layout.bin_dir.join("fsr");
@@ -566,6 +675,10 @@ fn run_tool(hwnd: HWND, tool: ToolId) {
             }
         }
         ToolId::ClearCache => {
+            if game_on() {
+                say(hwnd, tools(CLEAR_WHILE_PLAYING, Tone::Warn));
+                return;
+            }
             // R21: the same root and cache folder the launch gives the game
             // (`.current_dir(root)`, `LARP_CACHE_DIR`), as they are.
             let env = std::env::var_os("LARP_PIPELINE_CACHE_DIR");
@@ -598,14 +711,49 @@ fn run_tool(hwnd: HWND, tool: ToolId) {
     }
 }
 
+/// Clear cache refused while a game from this launcher starts or runs.
+const CLEAR_WHILE_PLAYING: &str = "A Darp game is running: clear the cache after it closes.";
+
+/// Zip logs, from the Tools row or the Last session card: its lines go to
+/// `page`.
+fn start_zip(hwnd: HWND, page: PageId) {
+    let Some((root, layout)) = with_ui(|ui| (ui.root.clone(), ui.layout.clone())) else {
+        return;
+    };
+    let Some(runtime_exe) = logic::runtime_exe_path(&layout.bin_dir) else {
+        say(
+            hwnd,
+            Some(Message::new(
+                page,
+                "Darp runtime (darp-core.exe / larp.exe) is missing from this folder.",
+                Tone::Bad,
+            )),
+        );
+        return;
+    };
+    if start_job(hwnd, Job::Zip, move || {
+        zip_logs(&root, &layout, &runtime_exe, page)
+    }) {
+        say(
+            hwnd,
+            Some(Message::new(
+                page,
+                "Creating sanitized log ZIP (username stripped)...",
+                Tone::Muted,
+            )),
+        );
+    }
+}
+
 /// The local time as `plan_clear` takes it (R21).
 fn minute_now() -> String {
     let t = unsafe { GetLocalTime() };
     content::minute_stamp(t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute)
 }
 
-/// `runtime zip-logs`, as the old Zip logs button ran it.
-fn zip_logs(root: &Path, layout: &logic::Layout, runtime_exe: &Path) -> Done {
+/// `runtime zip-logs`, as the old Zip logs button ran it; its line goes to
+/// `page`.
+fn zip_logs(root: &Path, layout: &logic::Layout, runtime_exe: &Path, page: PageId) -> Done {
     let out = Command::new(runtime_exe)
         .arg("zip-logs")
         .current_dir(root)
@@ -628,7 +776,7 @@ fn zip_logs(root: &Path, layout: &logic::Layout, runtime_exe: &Path) -> Done {
         }
         Err(e) => (format!("Zip Logs failed: {e}"), Tone::Bad),
     };
-    Done::Message(Message::new(PageId::Tools, text, tone))
+    Done::Message(Message::new(page, text, tone))
 }
 
 /// `tools\install-fsr.ps1`, as the old Install FSR 4 button ran it.
@@ -701,11 +849,26 @@ fn press_button(hwnd: HWND, button: ButtonId) {
         ButtonId::DefaultBackground => default_background(hwnd),
         ButtonId::ClearConfirm => confirm_clear(hwnd),
         ButtonId::ClearCancel => close_confirm(hwnd),
-        // The Last session card's: Task 13.
-        ButtonId::OpenLog | ButtonId::ZipLogs => {}
+        // The Last session card's.
+        ButtonId::OpenLog => open_session_log(),
+        ButtonId::ZipLogs => start_zip(hwnd, PageId::Play),
+        ButtonId::OpenDumpFolder => {
+            if let Some(logs) = with_ui(|ui| ui.layout.logs_dir.clone()) {
+                open_in_explorer(&logs);
+            }
+        }
         ButtonId::AllSettings => open_all_settings(hwnd),
         // The All graphics settings window's own.
         ButtonId::ResetGame | ButtonId::ResetDarp | ButtonId::GfxCancel | ButtonId::GfxSave => {}
+    }
+}
+
+/// The Last session card's Open log: that session's play log, in the app
+/// that opens `.log` files.
+fn open_session_log() {
+    let log = with_ui(|ui| ui.model.last_session.as_ref().and_then(|s| s.log.clone())).flatten();
+    if let Some(log) = log.filter(|l| l.is_file()) {
+        open_file(&log);
     }
 }
 
@@ -773,12 +936,24 @@ fn close_confirm(hwnd: HWND) {
 /// Clears as the confirmed plan says, unless a game started meanwhile
 /// (`procs::guard`, asked again right before the move).
 fn confirm_clear(hwnd: HWND) {
-    let Some(plan) = with_ui(|ui| ui.clear_plan.clone()).flatten() else {
+    let Some((plan, cache_dir)) =
+        with_ui(|ui| Some((ui.clear_plan.clone()?, ui.layout.cache_dir.clone()))).flatten()
+    else {
         return;
     };
     close_confirm(hwnd);
+    if game_on() {
+        say(
+            hwnd,
+            Some(Message::new(PageId::Tools, CLEAR_WHILE_PLAYING, Tone::Warn)),
+        );
+        return;
+    }
     if start_job(hwnd, Job::Clear, move || {
         let (text, tone) = actions::run_clear(&plan, procs::guard);
+        // Counted here, not on the window's thread (R43).
+        let cache = logic::CacheStatus::detect(&cache_dir);
+        with_state(|s| s.cache = Some(cache));
         Done::Message(Message::new(PageId::Tools, text, tone))
     }) {
         say(
@@ -889,9 +1064,145 @@ fn take_done(hwnd: HWND) {
             Done::ClearPlan(plan) => open_confirm(hwnd, plan),
         }
     }
-    with_ui(refresh_status);
+    // A refusal of Play that no longer holds gives way to the usual line.
+    let ready = with_state(|s| {
+        (s.phase == Phase::Idle && play_refusal(s.phase, s.busy).is_none())
+            .then(|| play_status(s.game_dir.as_deref()))
+    })
+    .flatten();
+    with_ui(|ui| {
+        take_cache(ui);
+        refresh_upscaler(ui);
+        if let Some(ready) = ready
+            && (ui.model.status == WAIT_BACKUP || ui.model.status == WAIT_CLEAR)
+        {
+            ui.model.status = ready.to_owned();
+        }
+    });
     refresh_tools(hwnd);
     repaint(hwnd);
+    close_if_pending(hwnd);
+}
+
+/// Closes the window if it was asked to while work ran and nothing holds
+/// it now.
+fn close_if_pending(hwnd: HWND) {
+    if !with_ui(|ui| ui.close_pending).unwrap_or(false) {
+        return;
+    }
+    let action = with_state(|s| on_close(s.phase, s.busy)).unwrap_or(CloseAction::Exit);
+    if action == CloseAction::Exit {
+        // Sends WM_DESTROY: nothing is borrowed.
+        let _ = unsafe { DestroyWindow(hwnd) };
+    }
+}
+
+/// The window was closed (title bar, Alt+F4): see `on_close`.
+fn close_window(hwnd: HWND) {
+    let action = with_state(|s| on_close(s.phase, s.busy)).unwrap_or(CloseAction::Exit);
+    match action {
+        CloseAction::Exit => {
+            let _ = unsafe { DestroyWindow(hwnd) };
+        }
+        CloseAction::Minimise => {
+            tell(hwnd, CLOSE_WHILE_PLAYING, Tone::Muted);
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_MINIMIZE);
+            }
+        }
+        CloseAction::Wait(text) => {
+            with_ui(|ui| ui.close_pending = true);
+            tell(hwnd, text, Tone::Warn);
+        }
+    }
+}
+
+/// Sets whether the game's process runs, in `AppState` and the model
+/// together (R38); the controller is not read while it does, and the Tools
+/// rows say so.
+fn set_running(hwnd: HWND, on: bool) {
+    with_state(|s| s.running = on);
+    with_ui(|ui| ui.model.running = on);
+    let in_front = unsafe { GetForegroundWindow() == hwnd && !IsIconic(hwnd).as_bool() };
+    update_pad_polling(hwnd, in_front);
+    refresh_tools(hwnd);
+}
+
+/// Brings the window back from the taskbar and to the front.
+fn come_back(hwnd: HWND) {
+    // Both send the window messages: nothing is borrowed.
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+/// The game started: the window goes down to the taskbar.
+fn game_started(hwnd: HWND) {
+    with_state(|s| s.phase = Phase::Playing);
+    set_running(hwnd, true);
+    with_ui(|ui| ui.model.status = PLAYING.to_owned());
+    repaint(hwnd);
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_MINIMIZE);
+    }
+}
+
+/// The game's process ended: the window comes back, shows settings.ini as
+/// the F10 menu left it, and says when the saves are being backed up.
+fn game_exited(hwnd: HWND) {
+    let backing_up = with_state(|s| {
+        s.phase = Phase::Ending;
+        s.busy.backup
+    })
+    .unwrap_or(false);
+    set_running(hwnd, false);
+    with_ui(|ui| {
+        if backing_up {
+            ui.model.status = BACKING_UP.to_owned();
+        }
+        read_settings(ui);
+        refresh_upscaler(ui);
+        show_focus(hwnd, ui);
+    });
+    repaint(hwnd);
+    come_back(hwnd);
+}
+
+/// The launch thread is done: the Last session card, or why nothing was
+/// started; the cache as the game left it.
+fn launch_done(hwnd: HWND) {
+    let (finished, game_dir) = with_state(|s| {
+        s.phase = Phase::Idle;
+        (s.finished.take(), s.game_dir.clone())
+    })
+    .unwrap_or_default();
+    // Normally set when the game exited; also after a launch that stopped
+    // before it could say so.
+    set_running(hwnd, false);
+    let refused = matches!(finished, Some(Finished::Refused(_)));
+    with_ui(|ui| {
+        match finished {
+            Some(Finished::Refused(text)) => ui.model.status = text,
+            Some(Finished::Played(summary)) => {
+                ui.model.last_session = Some(summary);
+                ui.model.status = play_status(game_dir.as_deref()).to_owned();
+            }
+            None => {}
+        }
+        take_cache(ui);
+        refresh_upscaler(ui);
+        show_focus(hwnd, ui);
+    });
+    refresh_tools(hwnd);
+    repaint(hwnd);
+    if refused {
+        // Closed while the build was checked: the refusal is shown.
+        come_back(hwnd);
+    }
+    close_if_pending(hwnd);
 }
 
 /// The interactive widget at client point (`x`, `y`), in device pixels.
@@ -1115,6 +1426,14 @@ fn open_in_explorer(path: &Path) {
     }
 }
 
+/// Opens `file` in the app Windows has for its kind.
+fn open_file(file: &Path) {
+    let wide = to_wide(&file.to_string_lossy());
+    unsafe {
+        ShellExecuteW(None, w!("open"), PCWSTR(wide.as_ptr()), None, None, SW_SHOW);
+    }
+}
+
 fn open_url(url: &str) {
     let wide = to_wide(url);
     unsafe {
@@ -1144,21 +1463,20 @@ fn window_rect(width: i32, height: i32, draw_dpi: u32, frame_dpi: u32) -> RECT {
     bounds
 }
 
-/// Runs the game to its exit and backs the save folder up after a clean one. Returns the status line.
-fn run_and_back_up(
+/// The runtime's command for one launch: `run <game> --execute --console
+/// <preset>` from Darp's folder, with every `LARP_*` value the launcher has
+/// always given the game. The child inherits the launcher's environment
+/// (nothing is removed or cleared). `inherited_mfg` is the launcher's own
+/// `LARP_MFG_UNLOCKER`.
+fn launch_command(
     root: &Path,
     layout: &logic::Layout,
     runtime_exe: &Path,
     game_dir: &Path,
     preset: &str,
     input_mode: &str,
-) -> String {
-    for dir in [&layout.cache_dir, &layout.data_dir, &layout.logs_dir] {
-        let _ = fs::create_dir_all(dir);
-    }
-    logic::prune_logs_and_dumps(&layout.logs_dir);
-
-    let log_path = layout.logs_dir.join(format!("play-{}.log", logic::timestamp_slug()));
+    inherited_mfg: Option<&OsStr>,
+) -> Command {
     let game_exe = logic::game_exe_path(game_dir);
 
     let mut cmd = Command::new(runtime_exe);
@@ -1180,9 +1498,7 @@ fn run_and_back_up(
 
     // An MFG Unlocker DLL in Darp's folder is not loaded unasked (INTAKE-001); a
     // variable the user set, or the F10 menu's option, still decides.
-    if let Some(off) =
-        logic::mfg_unlocker_env(std::env::var_os("LARP_MFG_UNLOCKER").as_deref(), &layout.data_dir)
-    {
+    if let Some(off) = logic::mfg_unlocker_env(inherited_mfg, &layout.data_dir) {
         cmd.env("LARP_MFG_UNLOCKER", off);
     }
 
@@ -1190,35 +1506,86 @@ fn run_and_back_up(
     if controls_ini.is_file() {
         cmd.env("LARP_CONTROLS_INI", controls_ini);
     }
+    cmd
+}
 
+/// Runs the game to its exit and backs the save folder up after a clean one.
+/// `events` hears when its process started and when it ended (before the
+/// backup). Returns the Last session card's summary.
+fn run_and_back_up(
+    root: &Path,
+    layout: &logic::Layout,
+    runtime_exe: &Path,
+    game_dir: &Path,
+    preset: &str,
+    input_mode: &str,
+    events: &dyn Fn(GameEvent),
+) -> session::Summary {
+    for dir in [&layout.cache_dir, &layout.data_dir, &layout.logs_dir] {
+        let _ = fs::create_dir_all(dir);
+    }
+    logic::prune_logs_and_dumps(&layout.logs_dir);
+
+    let log_path = layout.logs_dir.join(format!("play-{}.log", logic::timestamp_slug()));
+
+    let mut cmd = launch_command(
+        root,
+        layout,
+        runtime_exe,
+        game_dir,
+        preset,
+        input_mode,
+        std::env::var_os("LARP_MFG_UNLOCKER").as_deref(),
+    );
+
+    // The log is read for the summary only when the game's output went there.
+    let mut logged = false;
     if let Ok(log_file) = File::create(&log_path)
         && let Ok(err_file) = log_file.try_clone()
     {
         cmd.stdout(Stdio::from(log_file)).stderr(Stdio::from(err_file));
+        logged = true;
     }
 
-    match cmd.status() {
-        Ok(status) => {
-            let code = status.code().unwrap_or(-1);
-            if code == 0 {
-                let report = logic::backup_saves(
-                    &layout.data_dir,
-                    &layout.backups_dir,
-                    logic::DEFAULT_KEEP_SNAPSHOTS,
-                );
-                format!("Exited cleanly (0) — {}", report.summary())
-            } else {
-                format!("Exited with code {code} — click Open Logs to inspect.")
-            }
-        }
-        Err(e) => format!("Failed to launch Darp runtime: {e}"),
-    }
+    let (pid, exit, played) = session::run_child_then(&mut cmd, |_| events(GameEvent::Started));
+    finish_session(
+        layout,
+        logged.then_some(log_path.as_path()),
+        pid,
+        exit,
+        played,
+        events,
+    )
 }
 
-#[allow(
-    dead_code,
-    reason = "Task 13 wires it to the Direct2D Play button; Play is inert until then"
-)]
+/// After the game's process ended: the summary at once (R23: a dump counts
+/// from `played` before now), then `events` hears of the end, then the saves
+/// are backed up after a clean exit (`Exit::Clean`, exit code 0).
+fn finish_session(
+    layout: &logic::Layout,
+    log: Option<&Path>,
+    pid: Option<u32>,
+    exit: session::Exit,
+    played: Duration,
+    events: &dyn Fn(GameEvent),
+) -> session::Summary {
+    let clean = exit == session::Exit::Clean;
+    let mut summary =
+        session::summarize(&layout.logs_dir, log, pid.unwrap_or(0), exit, played, None);
+    events(GameEvent::Exited { clean });
+    if clean {
+        let report = logic::backup_saves(
+            &layout.data_dir,
+            &layout.backups_dir,
+            logic::DEFAULT_KEEP_SNAPSHOTS,
+        );
+        summary.backup = Some(report.summary());
+    }
+    summary
+}
+
+/// Play: checks the build, starts the game and, while it runs, keeps out of
+/// the way; the work runs on a thread of its own (`run_and_back_up`).
 fn launch_game(hwnd: HWND) {
     let Some((preset, controls)) = with_ui(|ui| (ui.model.setup.preset, ui.model.setup.controls))
     else {
@@ -1230,7 +1597,9 @@ fn launch_game(hwnd: HWND) {
     };
     let setup = {
         let mut s = STATE.get().unwrap().lock().unwrap();
-        if s.running {
+        if let Some(refusal) = play_refusal(s.phase, s.busy) {
+            drop(s);
+            status(refusal);
             return;
         }
         let Some(gd) = s.game_dir.clone() else {
@@ -1253,7 +1622,7 @@ fn launch_game(hwnd: HWND) {
             .gpu
             .as_ref()
             .map_or("series-s", |g| logic::recommended_preset(g.vram_mib));
-        s.running = true;
+        s.phase = Phase::Checking;
         (
             s.root.clone(),
             s.layout.clone(),
@@ -1265,35 +1634,58 @@ fn launch_game(hwnd: HWND) {
     let (root, layout, runtime_exe, game_dir, auto_preset) = setup;
     let preset = preset.arg(auto_preset).to_owned();
     let input_mode = controls.arg().to_owned();
-    status(&format!("Running Darp ({preset})..."));
+    // Play after a close that waited for work: the user stays.
+    with_ui(|ui| ui.close_pending = false);
+    status(CHECKING);
+    refresh_tools(hwnd);
 
     let main_hwnd = hwnd.0 as isize;
     std::thread::spawn(move || {
-        // The pin is checked before anything is created or pruned for this launch.
-        let msg = match logic::check_runtime_pin(&root, &runtime_exe) {
-            Err(blocked) => blocked,
-            Ok(()) => run_and_back_up(
-                &root,
-                &layout,
-                &runtime_exe,
-                &game_dir,
-                &preset,
-                &input_mode,
-            ),
+        let post = |msg: u32| unsafe {
+            let _ = PostMessageW(Some(HWND(main_hwnd as _)), msg, WPARAM(0), LPARAM(0));
         };
-
-        if let Ok(mut s) = STATE.get().unwrap().lock() {
-            s.running = false;
-            s.last_status = msg;
-        }
-        unsafe {
-            let _ = PostMessageW(
-                Some(HWND(main_hwnd as _)),
-                WM_LAUNCH_DONE,
-                WPARAM(0),
-                LPARAM(0),
-            );
-        }
+        // The backup after the game is this launch's: Back up saves and Play
+        // wait for it (`Busy::backup`).
+        let backing_up = std::cell::Cell::new(false);
+        let events = |event: GameEvent| match event {
+            GameEvent::Started => post(WM_GAME_STARTED),
+            GameEvent::Exited { clean } => {
+                if clean {
+                    with_state(|s| s.busy.backup = true);
+                    backing_up.set(true);
+                }
+                post(WM_GAME_EXITED);
+            }
+        };
+        let finished = catch_unwind(AssertUnwindSafe(|| {
+            // The pin is checked before anything is created or pruned for this launch.
+            match logic::check_runtime_pin(&root, &runtime_exe) {
+                Err(blocked) => Finished::Refused(blocked),
+                Ok(()) => Finished::Played(run_and_back_up(
+                    &root,
+                    &layout,
+                    &runtime_exe,
+                    &game_dir,
+                    &preset,
+                    &input_mode,
+                    &events,
+                )),
+            }
+        }))
+        .unwrap_or_else(|_| {
+            Finished::Refused("The launch stopped unexpectedly; see the logs folder.".to_owned())
+        });
+        // The cache as the game left it, counted here rather than on the
+        // window's thread (R43).
+        let cache = logic::CacheStatus::detect(&layout.cache_dir);
+        with_state(|s| {
+            if backing_up.get() {
+                s.busy.backup = false;
+            }
+            s.finished = Some(finished);
+            s.cache = Some(cache);
+        });
+        post(WM_LAUNCH_DONE);
     });
 }
 
@@ -1394,8 +1786,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if (wparam.0 & 0xFFFF) != 0 {
                 // Back from elsewhere: FSR 4 may have been installed, or the
                 // F10 menu may have changed settings.ini.
+                // The cache is not counted here (R43): that lists every
+                // pipeline file.
                 with_ui(|ui| {
-                    refresh_status(ui);
+                    refresh_upscaler(ui);
                     if ui.model.page == PageId::GameSettings {
                         read_settings(ui);
                     }
@@ -1534,11 +1928,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             settings_closed(hwnd, wparam.0 != 0);
             LRESULT(0)
         }
+        WM_GAME_STARTED => {
+            game_started(hwnd);
+            LRESULT(0)
+        }
+        WM_GAME_EXITED => {
+            game_exited(hwnd);
+            LRESULT(0)
+        }
         WM_LAUNCH_DONE => {
-            let text = with_state(|s| s.last_status.clone()).unwrap_or_default();
-            with_ui(|ui| ui.model.status = text);
-            refresh_tools(hwnd);
-            repaint(hwnd);
+            launch_done(hwnd);
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            close_window(hwnd);
             LRESULT(0)
         }
         WM_DESTROY => {
@@ -1660,6 +2063,11 @@ fn main() {
         settings: None,
         clear_plan: None,
         fsr_ready: false,
+        cache: logic::CacheStatus {
+            pipeline_blobs: 0,
+            dstorage_mb: 0,
+        },
+        close_pending: false,
         cpu: hardware::processor_name(),
         gpu: gpu.clone(),
         ram: hardware::memory_label(),
@@ -1675,7 +2083,9 @@ fn main() {
         gpu,
         game_dir,
         running: false,
-        last_status: String::new(),
+        phase: Phase::Idle,
+        finished: None,
+        cache: None,
         busy: Busy::default(),
         done: Vec::new(),
         brush_bg: brush_bg.0 as isize,
@@ -1748,5 +2158,357 @@ fn main() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::ffi::OsString;
+    use std::time::Duration;
+
+    use session::Exit;
+
+    /// An empty folder of its own for one test.
+    fn scratch(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("darp-launcher-main-{tag}-{}", std::process::id()));
+        if dir.exists() {
+            fs::remove_dir_all(&dir).unwrap();
+        }
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// The variables a command sets, by name.
+    fn envs(cmd: &Command) -> BTreeMap<String, Option<OsString>> {
+        cmd.get_envs()
+            .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(OsStr::to_os_string)))
+            .collect()
+    }
+
+    /// `launch_command` for a release layout at `root`.
+    fn command(root: &Path, inherited_mfg: Option<&str>) -> Command {
+        let layout = logic::Layout::detect(root);
+        launch_command(
+            root,
+            &layout,
+            &layout.bin_dir.join("larp.exe"),
+            &root.join("game"),
+            "series-x",
+            "gamepad",
+            inherited_mfg.map(OsStr::new),
+        )
+    }
+
+    #[test]
+    fn launch_env_is_unchanged() {
+        let root = scratch("env");
+        let layout = logic::Layout::detect(&root);
+        let cmd = command(&root, Some("1"));
+        let path = |p: PathBuf| Some(p.into_os_string());
+        let text = |v: &str| Some(OsString::from(v));
+        // `run_and_back_up` at 39c62046, value for value.
+        let want: BTreeMap<String, Option<OsString>> = [
+            ("LARP_CACHE_DIR", path(layout.cache_dir.clone())),
+            ("LARP_DATA_DIR", path(layout.data_dir.clone())),
+            ("LARP_DLSS_PATH", path(layout.bin_dir.join("dlss"))),
+            ("LARP_FSR_PATH", path(layout.bin_dir.join("fsr"))),
+            (
+                "LARP_SHADER_REPLACE",
+                path(layout.bin_dir.join("shader-replace")),
+            ),
+            ("LARP_CONTROLS", text("gamepad")),
+            ("LARP_NO_MODS", text("1")),
+            ("LARP_DISPLAY_MODE", text("borderless")),
+            ("LARP_PIPELINE_WAIT_MS", text("8")),
+            ("LARP_LOG", text("info")),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v))
+        .collect();
+        assert_eq!(envs(&cmd), want);
+        // Nothing removed: no `env_remove` (a `None` value) ...
+        assert!(cmd.get_envs().all(|(_, v)| v.is_some()));
+        // ... and the program, arguments and folder as before.
+        assert_eq!(
+            cmd.get_program(),
+            layout.bin_dir.join("larp.exe").as_os_str()
+        );
+        let game_exe = logic::game_exe_path(&root.join("game"));
+        let args: Vec<&OsStr> = cmd.get_args().collect();
+        assert_eq!(
+            args,
+            [
+                OsStr::new("run"),
+                game_exe.as_os_str(),
+                OsStr::new("--execute"),
+                OsStr::new("--console"),
+                OsStr::new("series-x"),
+            ]
+        );
+        assert_eq!(cmd.get_current_dir(), Some(root.as_path()));
+
+        // LARP_MFG_UNLOCKER per `mfg_unlocker_env`: "0" unless the user set
+        // it (not blank) or the F10 menu's option is on.
+        let mfg = |inherited: Option<&str>| {
+            envs(&command(&root, inherited))
+                .get("LARP_MFG_UNLOCKER")
+                .cloned()
+        };
+        assert_eq!(mfg(None), Some(text("0")));
+        assert_eq!(mfg(Some("  ")), Some(text("0")));
+        assert_eq!(mfg(Some("1")), None);
+        assert_eq!(mfg(Some("0")), None);
+        let title = layout.data_dir.join("7952987A");
+        fs::create_dir_all(&title).unwrap();
+        fs::write(title.join("menu_style.ini"), "mfg_unlocker = 1\n").unwrap();
+        assert_eq!(mfg(None), None);
+
+        // LARP_CONTROLS_INI only with `<root>\controls.ini`.
+        assert_eq!(envs(&command(&root, None)).get("LARP_CONTROLS_INI"), None);
+        fs::write(root.join("controls.ini"), "").unwrap();
+        assert_eq!(
+            envs(&command(&root, None)).get("LARP_CONTROLS_INI"),
+            Some(&path(root.join("controls.ini")))
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn set_by_launcher_is_what_launch_command_always_sets() {
+        let root = scratch("always");
+        let mut always: Option<BTreeSet<String>> = None;
+        let mut any = BTreeSet::new();
+        for inherited in [None, Some("1")] {
+            for controls_ini in [false, true] {
+                let ini = root.join("controls.ini");
+                if controls_ini {
+                    fs::write(&ini, "").unwrap();
+                } else {
+                    let _ = fs::remove_file(&ini);
+                }
+                let names: BTreeSet<String> =
+                    envs(&command(&root, inherited)).into_keys().collect();
+                any.extend(names.iter().cloned());
+                always = Some(match always {
+                    None => names,
+                    Some(a) => a.intersection(&names).cloned().collect(),
+                });
+            }
+        }
+        let listed: BTreeSet<String> = ui::SET_BY_LAUNCHER.iter().map(|s| s.to_string()).collect();
+        assert_eq!(listed.len(), ui::SET_BY_LAUNCHER.len(), "no name twice");
+        assert_eq!(always.unwrap(), listed);
+        // The two it sets only sometimes, which the notice treats on their own.
+        let sometimes: Vec<&String> = any.difference(&listed).collect();
+        assert_eq!(sometimes, ["LARP_CONTROLS_INI", "LARP_MFG_UNLOCKER"]);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn window_messages_are_distinct() {
+        let ids = [
+            WM_LAUNCH_DONE,
+            WM_JOB_DONE,
+            ui::gfx_window::WM_SETTINGS_SAVED,
+            ui::gfx_window::WM_SETTINGS_CLOSED,
+            WM_GAME_STARTED,
+            WM_GAME_EXITED,
+        ];
+        let set: BTreeSet<u32> = ids.into_iter().collect();
+        assert_eq!(set.len(), ids.len(), "{ids:?}");
+    }
+
+    #[test]
+    fn close_while_running_does_not_exit() {
+        let idle = Busy::default();
+        // The game is starting or running: the window goes down, Darp stays.
+        assert_eq!(on_close(Phase::Playing, idle), CloseAction::Minimise);
+        assert_eq!(on_close(Phase::Checking, idle), CloseAction::Minimise);
+        let clear = Busy {
+            clear: true,
+            ..idle
+        };
+        assert_eq!(on_close(Phase::Playing, clear), CloseAction::Minimise);
+        // A backup or Clear cache runs: Darp waits for it, then closes.
+        let backup = Busy {
+            backup: true,
+            ..idle
+        };
+        for phase in [Phase::Idle, Phase::Ending] {
+            assert_eq!(
+                on_close(phase, backup),
+                CloseAction::Wait(
+                    "Darp is still working (backing up your saves); it will close when that finishes."
+                )
+            );
+        }
+        assert_eq!(
+            on_close(Phase::Idle, clear),
+            CloseAction::Wait(
+                "Darp is still working (clearing the shader cache); it will close when that finishes."
+            )
+        );
+        // Nothing to wait for: it closes. A game that ended badly has no backup.
+        assert_eq!(on_close(Phase::Idle, idle), CloseAction::Exit);
+        assert_eq!(on_close(Phase::Ending, idle), CloseAction::Exit);
+        let other = Busy {
+            zip: true,
+            fsr: true,
+            update: true,
+            ..idle
+        };
+        assert_eq!(on_close(Phase::Idle, other), CloseAction::Exit);
+    }
+
+    #[test]
+    fn play_waits_for_a_backup_or_clear_cache() {
+        let idle = Busy::default();
+        assert_eq!(play_refusal(Phase::Idle, idle), None);
+        let backup = Busy {
+            backup: true,
+            ..idle
+        };
+        let clear = Busy {
+            clear: true,
+            ..idle
+        };
+        assert_eq!(
+            play_refusal(Phase::Idle, backup),
+            Some("Wait for the backup to finish")
+        );
+        assert_eq!(
+            play_refusal(Phase::Ending, backup),
+            Some("Wait for the backup to finish")
+        );
+        assert_eq!(
+            play_refusal(Phase::Idle, clear),
+            Some("Wait for Clear cache to finish")
+        );
+        // One game at a time.
+        assert_eq!(play_refusal(Phase::Checking, idle), Some("Checking build…"));
+        assert_eq!(
+            play_refusal(Phase::Playing, idle),
+            Some("Playing — Darp will come back when the game closes")
+        );
+        assert!(play_refusal(Phase::Ending, idle).is_some());
+        // Other work does not hold Play back.
+        let other = Busy {
+            zip: true,
+            fsr: true,
+            update: true,
+            ..idle
+        };
+        assert_eq!(play_refusal(Phase::Idle, other), None);
+    }
+
+    /// A release layout at `root` with one save file.
+    fn with_saves(root: &Path) -> logic::Layout {
+        let layout = logic::Layout::detect(root);
+        let saves = layout.data_dir.join("7952987A").join("saves");
+        fs::create_dir_all(&saves).unwrap();
+        fs::write(saves.join("slot0.sav"), b"save").unwrap();
+        layout
+    }
+
+    #[test]
+    fn saves_are_backed_up_after_a_clean_exit_only() {
+        let root = scratch("finish");
+        let layout = with_saves(&root);
+        let log = layout.logs_dir.join("play-1.log");
+        fs::create_dir_all(&layout.logs_dir).unwrap();
+        fs::write(&log, "2026 ERROR a\n2026  INFO b\n").unwrap();
+        let events = RefCell::new(Vec::new());
+        let tell = |e: GameEvent| events.borrow_mut().push(e);
+
+        let s = finish_session(
+            &layout,
+            Some(&log),
+            Some(4242),
+            Exit::Clean,
+            Duration::from_secs(90),
+            &tell,
+        );
+        assert_eq!(s.exit, Exit::Clean);
+        assert_eq!((s.errors, s.log.as_deref()), (Some(1), Some(log.as_path())));
+        assert_eq!(s.played, Duration::from_secs(90));
+        let backup = s.backup.expect("a backup line");
+        assert!(backup.starts_with("Saves backed up to "), "{backup}");
+        assert_eq!(logic::completed_snapshots(&layout.backups_dir).len(), 1);
+        assert_eq!(*events.borrow(), [GameEvent::Exited { clean: true }]);
+
+        for exit in [Exit::Code(3), Exit::FailedToStart("nope".into())] {
+            events.borrow_mut().clear();
+            let s = finish_session(
+                &layout,
+                Some(&log),
+                Some(4242),
+                exit.clone(),
+                Duration::from_secs(1),
+                &tell,
+            );
+            assert_eq!((s.exit, s.backup), (exit, None));
+            assert_eq!(*events.borrow(), [GameEvent::Exited { clean: false }]);
+        }
+        // No other backup was made.
+        assert_eq!(logic::completed_snapshots(&layout.backups_dir).len(), 1);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// `where.exe` refuses the launch's arguments with an error and exit code 2.
+    fn where_exe() -> PathBuf {
+        let windows = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+        PathBuf::from(windows).join("System32").join("where.exe")
+    }
+
+    #[test]
+    fn run_and_back_up_starts_the_runtime_and_reads_its_log() {
+        let root = scratch("run");
+        let layout = with_saves(&root);
+        let events = RefCell::new(Vec::new());
+        let tell = |e: GameEvent| events.borrow_mut().push(e);
+        let s = run_and_back_up(
+            &root,
+            &layout,
+            &where_exe(),
+            &root.join("game"),
+            "series-s",
+            "auto",
+            &tell,
+        );
+        assert_eq!(s.exit, Exit::Code(2));
+        assert_eq!(
+            *events.borrow(),
+            [GameEvent::Started, GameEvent::Exited { clean: false }]
+        );
+        // The play log holds what the child wrote.
+        let log = s.log.expect("the play log");
+        assert!(log.starts_with(&layout.logs_dir), "{log:?}");
+        assert!(fs::metadata(&log).unwrap().len() > 0);
+        assert_eq!(s.errors, Some(0));
+        for dir in [&layout.cache_dir, &layout.data_dir, &layout.logs_dir] {
+            assert!(dir.is_dir(), "{dir:?}");
+        }
+        // A bad exit: no backup.
+        assert_eq!(s.backup, None);
+        assert!(logic::completed_snapshots(&layout.backups_dir).is_empty());
+
+        // A runtime that does not start: no Started, and the reason.
+        events.borrow_mut().clear();
+        let s = run_and_back_up(
+            &root,
+            &layout,
+            &root.join("missing.exe"),
+            &root.join("game"),
+            "series-s",
+            "auto",
+            &tell,
+        );
+        assert!(matches!(s.exit, Exit::FailedToStart(_)), "{:?}", s.exit);
+        assert_eq!(*events.borrow(), [GameEvent::Exited { clean: false }]);
+        fs::remove_dir_all(&root).unwrap();
     }
 }

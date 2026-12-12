@@ -611,7 +611,7 @@ mod tests {
                 stalls: 0,
                 recovered: 0,
                 crash: Some(PathBuf::from("larp-1-2-3-0-crash.dmp")),
-                log: None,
+                log: Some(PathBuf::from("play-1.log")),
                 backup: Some("Backup FAILED: disk full".to_owned()),
             }),
             quick: quick(),
@@ -778,7 +778,11 @@ mod tests {
                     if page == PageId::Play {
                         // The bad session's card buttons.
                         let card = find(&widgets, WidgetId::LastSession).rect;
-                        for id in [ButtonId::OpenLog, ButtonId::ZipLogs] {
+                        for id in [
+                            ButtonId::OpenLog,
+                            ButtonId::ZipLogs,
+                            ButtonId::OpenDumpFolder,
+                        ] {
                             let b = find(&widgets, WidgetId::Button(id)).rect;
                             assert!(card.contains(&b), "{id:?} {b:?} outside {card:?}");
                         }

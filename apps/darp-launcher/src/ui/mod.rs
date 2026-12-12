@@ -251,7 +251,7 @@ impl Message {
 }
 
 /// The variables the launcher always sets on the game itself
-/// (`run_and_back_up`). The notice leaves them out: a value of the user's for
+/// (`launch_command` in `main.rs`; a test there keeps the two the same). The notice leaves them out: a value of the user's for
 /// one of them never reaches the game, so it is not a test switch the game
 /// runs with.
 pub const SET_BY_LAUNCHER: [&str; 10] = [
@@ -403,7 +403,8 @@ pub fn played_text(played: Duration) -> String {
 }
 
 /// The Last session card. Before any game this run: a muted "No game played
-/// yet this time".
+/// yet this time". Unless it closed normally, its buttons: Open log (when
+/// there is one), Zip logs, and Open dump folder when the game wrote a dump.
 pub fn session_card(summary: Option<&Summary>) -> CardContent {
     let Some(s) = summary else {
         return CardContent {
@@ -435,11 +436,17 @@ pub fn session_card(summary: Option<&Summary>) -> CardContent {
         format!("{} · {headline} · {errors}", played_text(s.played))
     };
     let mut lines = vec![(first, Tone::Body)];
-    if let Some(dump) = s.crash.as_ref().and_then(|p| p.file_name()) {
-        lines.push((
-            format!("Dump saved: {}", dump.to_string_lossy()),
-            Tone::Muted,
-        ));
+    if let Some(path) = &s.crash
+        && let Some(dump) = path.file_name()
+    {
+        // A panic dump with a bad exit: the runtime writes two at most, so
+        // the panic that ended the run may have none of its own.
+        let what = if session::is_panic_dump(path) {
+            "Last error report"
+        } else {
+            "Dump saved"
+        };
+        lines.push((format!("{what}: {}", dump.to_string_lossy()), Tone::Muted));
     }
     if let Some(backup) = &s.backup {
         let backup_tone = if backup.starts_with("Saves backed up") {
@@ -451,11 +458,17 @@ pub fn session_card(summary: Option<&Summary>) -> CardContent {
         };
         lines.push((backup.clone(), backup_tone));
     }
-    let buttons = if tone == session::Tone::Bad {
-        vec![ButtonId::OpenLog, ButtonId::ZipLogs]
-    } else {
-        Vec::new()
-    };
+    let mut buttons = Vec::new();
+    if tone != session::Tone::Good {
+        if s.log.is_some() {
+            buttons.push(ButtonId::OpenLog);
+        }
+        buttons.push(ButtonId::ZipLogs);
+        // Every dump the summary counted is in the logs folder.
+        if s.crash.is_some() || s.stalls > 0 || s.recovered > 0 {
+            buttons.push(ButtonId::OpenDumpFolder);
+        }
+    }
     CardContent {
         title: title.to_owned(),
         title_tone,
@@ -714,12 +727,90 @@ mod tests {
         assert_eq!(card.title_tone, Tone::Bad);
         assert_eq!(card.lines[0].0, "7 min · crashed · log unavailable");
         assert_eq!(card.lines[1].0, "Dump saved: larp-1-2-3-0-crash.dmp");
-        assert_eq!(card.buttons, [ButtonId::OpenLog, ButtonId::ZipLogs]);
+        // No log to open; the dump is in the logs folder.
+        assert_eq!(card.buttons, [ButtonId::ZipLogs, ButtonId::OpenDumpFolder]);
         assert_eq!(
             card.buttons.iter().map(|b| b.label()).collect::<Vec<_>>(),
-            ["Open log", "Zip logs"]
+            ["Zip logs", "Open dump folder"]
         );
         assert_eq!(played_text(Duration::from_secs(59)), "under a minute");
+    }
+
+    #[test]
+    fn session_card_buttons_follow_the_tone_and_what_is_there() {
+        let base = Summary {
+            played: Duration::from_secs(60),
+            exit: Exit::Clean,
+            errors: Some(0),
+            stalls: 0,
+            recovered: 0,
+            crash: None,
+            log: Some(PathBuf::from(r"logs\play-1.log")),
+            backup: None,
+        };
+        let buttons = |s: &Summary| session_card(Some(s)).buttons;
+        // Closed normally: nothing to look at.
+        assert!(buttons(&base).is_empty());
+        // Stalled or recovered: its dumps are in the logs folder.
+        for warn in [
+            Summary {
+                stalls: 1,
+                ..base.clone()
+            },
+            Summary {
+                recovered: 1,
+                ..base.clone()
+            },
+        ] {
+            assert_eq!(
+                buttons(&warn),
+                [
+                    ButtonId::OpenLog,
+                    ButtonId::ZipLogs,
+                    ButtonId::OpenDumpFolder
+                ]
+            );
+        }
+        // A bad exit and no dump: the log and Zip logs.
+        let code = Summary {
+            exit: Exit::Code(3),
+            ..base.clone()
+        };
+        assert_eq!(buttons(&code), [ButtonId::OpenLog, ButtonId::ZipLogs]);
+        // A crash dump, and no log.
+        let crash = Summary {
+            exit: Exit::Code(3),
+            crash: Some(PathBuf::from(r"logs\larp-1765500000-9428-100-0-crash.dmp")),
+            log: None,
+            ..base.clone()
+        };
+        let card = session_card(Some(&crash));
+        assert_eq!(card.buttons, [ButtonId::ZipLogs, ButtonId::OpenDumpFolder]);
+        assert_eq!(
+            card.lines[1].0,
+            "Dump saved: larp-1765500000-9428-100-0-crash.dmp"
+        );
+        // A bad exit that points at a panic dump: the runtime writes two at
+        // most, so it is the last error report, not the crash's own dump.
+        let panic = Summary {
+            exit: Exit::Code(3),
+            recovered: 2,
+            crash: Some(PathBuf::from(r"logs\larp-1765500000-9428-100-1-panic.dmp")),
+            ..base
+        };
+        let card = session_card(Some(&panic));
+        assert_eq!(
+            card.lines[1].0,
+            "Last error report: larp-1765500000-9428-100-1-panic.dmp"
+        );
+        assert_eq!(
+            card.buttons,
+            [
+                ButtonId::OpenLog,
+                ButtonId::ZipLogs,
+                ButtonId::OpenDumpFolder
+            ]
+        );
     }
 
     #[cfg(debug_assertions)]

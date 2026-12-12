@@ -75,15 +75,20 @@ pub fn setting_row(
             note: Some((format!("Set by {var}"), Tone::Muted)),
             editable: false,
         },
-        EnvFix::Ignored { var } if pick.is_some() => QuickRow {
+        EnvFix::Ignored { var } => QuickRow {
             key: s.key,
             label: s.label,
             value: in_file(),
             note: Some((
-                format!("{var} is set but not a valid value; the file is used"),
+                if pick.is_some() {
+                    format!("{var} is set but not a valid value; the file is used")
+                } else {
+                    // No settings.ini yet: still say the variable does nothing.
+                    format!("{var} is set but not a valid value; it is ignored")
+                },
                 Tone::Warn,
             )),
-            editable: true,
+            editable: pick.is_some(),
         },
         _ => QuickRow {
             key: s.key,
@@ -260,10 +265,11 @@ pub fn clear_confirm(plan: &ClearPlan) -> CardContent {
         (folder, Tone::Body),
         (format!("Size: {}", size_text(plan.size_bytes)), Tone::Body),
         (
-            format!(
-                "It is moved aside to {} (kept until the next clear).",
-                name(&plan.aside)
-            ),
+            format!("It is moved aside to {}.", name(&plan.aside)),
+            Tone::Muted,
+        ),
+        (
+            "It is kept until the next clear or until you delete it.".to_owned(),
             Tone::Muted,
         ),
     ];
@@ -492,6 +498,22 @@ mod tests {
     }
 
     #[test]
+    fn an_ignored_variable_is_noted_without_a_settings_file() {
+        let rows = quick_rows(None, vars(&[("LARP_UPSCALER", "turbo")]));
+        let up = &rows[2];
+        assert_eq!(up.key, "upscaler");
+        assert_eq!(up.value, "—");
+        assert!(!up.editable);
+        assert_eq!(
+            up.note,
+            Some((
+                "LARP_UPSCALER is set but not a valid value; it is ignored".to_owned(),
+                Tone::Warn
+            ))
+        );
+    }
+
+    #[test]
     fn stepping_a_row_cycles_choices_and_default() {
         let rate = find("frame_rate").unwrap(); // 30 40 60 120 240
         assert_eq!(step_text(rate, &Pick::Default, 1), "30");
@@ -614,12 +636,13 @@ mod tests {
             [
                 r"Folder: pipelines, in D:\Darp\cache",
                 "Size: 5.7 GB",
-                "It is moved aside to pipelines-cleared-20261212-1430 (kept until the next clear).",
+                "It is moved aside to pipelines-cleared-20261212-1430.",
+                "It is kept until the next clear or until you delete it.",
                 "Deletes the copy set aside before: pipelines-cleared-20261201-0900",
                 "The next start rebuilds shaders and takes longer",
             ]
         );
-        assert_eq!(card.lines[3].1, Tone::Warn);
+        assert_eq!(card.lines[4].1, Tone::Warn);
         assert_eq!(
             card.buttons,
             [ButtonId::ClearConfirm, ButtonId::ClearCancel]
@@ -630,7 +653,7 @@ mod tests {
             previous: Vec::new(),
             ..plan.clone()
         });
-        assert_eq!(none.lines.len(), 4);
+        assert_eq!(none.lines.len(), 5);
         let two = clear_confirm(&ClearPlan {
             previous: vec![
                 PathBuf::from(r"D:\a-cleared-1"),
@@ -639,7 +662,7 @@ mod tests {
             ..plan
         });
         assert_eq!(
-            two.lines[3].0,
+            two.lines[4].0,
             "Deletes the copies set aside before: a-cleared-1, a-cleared-2"
         );
 

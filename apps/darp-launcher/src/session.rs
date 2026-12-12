@@ -1,7 +1,7 @@
 //! Last session: how the game the launcher started went.
 //!
 //! Only the process this launcher started is looked at. Its id comes from the spawn
-//! ([`run_child`]), and a minidump belongs to it only when its name carries that id: other
+//! ([`run_child_then`]), and a minidump belongs to it only when its name carries that id: other
 //! builds and sessions write dumps into the same logs folder, so a time window alone could
 //! attach another run's dump. Windows reuses process ids, so the dump must also have been
 //! written during this session.
@@ -133,6 +133,16 @@ fn parse_dump_name(name: &str) -> Option<DumpName<'_>> {
     })
 }
 
+/// Whether `path` names a dump the panic hook wrote (reason `panic`): with a bad exit,
+/// [`Summary::crash`] may be one, and as the runtime writes two at most it may not be
+/// the panic that ended the run.
+pub fn is_panic_dump(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .and_then(parse_dump_name)
+        .is_some_and(|name| name.reason == "panic")
+}
+
 fn number<T: std::str::FromStr>(text: &str) -> Option<T> {
     if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -257,26 +267,48 @@ fn summarize_at(
     }
 }
 
+/// Hang dumps the runtime writes per process at most (`larp-loader` `MAX_HANG_DUMPS`).
+const HANG_DUMP_CAP: usize = 3;
+/// Panic dumps it writes per process at most (`larp-loader` `MAX_PANIC_DUMPS`).
+const PANIC_DUMP_CAP: usize = 2;
+
+/// `n` dumps as the headline counts them: at the runtime's cap there may have been more,
+/// so `3+`.
+fn dump_count(n: usize, cap: usize) -> String {
+    if n >= cap {
+        format!("{cap}+")
+    } else {
+        n.to_string()
+    }
+}
+
 /// The card's headline and its colour. A crash dump means "Crashed" whatever the exit
-/// code was; after a clean exit, stalls and recovered errors make it a warning.
+/// code was; after a clean exit, stalls and recovered errors make it a warning. Counts at
+/// the runtime's caps read `3+` (stalls) and `2+` (errors).
 pub fn headline(s: &Summary) -> (Tone, String) {
+    let (stalls, errors) = (
+        dump_count(s.stalls, HANG_DUMP_CAP),
+        dump_count(s.recovered, PANIC_DUMP_CAP),
+    );
     match &s.exit {
         Exit::FailedToStart(e) => (Tone::Bad, format!("Could not start: {e}")),
         _ if s.crash.is_some() => (Tone::Bad, "Crashed".to_string()),
         Exit::Code(n) => (Tone::Bad, format!("Closed with code {n}")),
         Exit::Clean => match (s.stalls, s.recovered) {
             (0, 0) => (Tone::Good, "Closed normally".to_string()),
-            (h, 0) => (
+            (_, 0) => (
                 Tone::Warn,
-                format!("Stalled and recovered ({h}), then closed normally"),
+                format!("Stalled and recovered ({stalls}), then closed normally"),
             ),
-            (0, p) => (
+            (0, _) => (
                 Tone::Warn,
-                format!("Recovered from an error ({p}), then closed normally"),
+                format!("Recovered from an error ({errors}), then closed normally"),
             ),
-            (h, p) => (
+            (_, _) => (
                 Tone::Warn,
-                format!("Stalled ({h}) and recovered from an error ({p}), then closed normally"),
+                format!(
+                    "Stalled ({stalls}) and recovered from an error ({errors}), then closed normally"
+                ),
             ),
         },
     }
@@ -286,13 +318,20 @@ pub fn headline(s: &Summary) -> (Tone, String) {
 /// (wall time from just before the start). A start that fails gives no id and
 /// [`Exit::FailedToStart`]; exit code 0 is [`Exit::Clean`]; a failed wait or no exit code
 /// gives `Exit::Code(-1)`.
-pub fn run_child(cmd: &mut Command) -> (Option<u32>, Exit, Duration) {
+///
+/// `spawned` is called with the process id once it started and before the wait (not at
+/// all when it did not start).
+pub fn run_child_then(
+    cmd: &mut Command,
+    spawned: impl FnOnce(u32),
+) -> (Option<u32>, Exit, Duration) {
     let start = Instant::now();
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(e) => return (None, Exit::FailedToStart(e.to_string()), start.elapsed()),
     };
     let pid = child.id();
+    spawned(pid);
     let exit = match child.wait().ok().and_then(|status| status.code()) {
         Some(0) => Exit::Clean,
         Some(n) => Exit::Code(n),
@@ -483,7 +522,7 @@ mod tests {
             headline(&s),
             (
                 Tone::Warn,
-                "Stalled (1) and recovered from an error (2), then closed normally".to_string()
+                "Stalled (1) and recovered from an error (2+), then closed normally".to_string()
             )
         );
         fs::remove_dir_all(&dir).unwrap();
@@ -676,17 +715,17 @@ mod tests {
             (
                 summary(Exit::Clean, 3, 0, None),
                 Tone::Warn,
-                "Stalled and recovered (3), then closed normally",
+                "Stalled and recovered (3+), then closed normally",
             ),
             (
                 summary(Exit::Clean, 0, 2, None),
                 Tone::Warn,
-                "Recovered from an error (2), then closed normally",
+                "Recovered from an error (2+), then closed normally",
             ),
             (
                 summary(Exit::Clean, 3, 2, None),
                 Tone::Warn,
-                "Stalled (3) and recovered from an error (2), then closed normally",
+                "Stalled (3+) and recovered from an error (2+), then closed normally",
             ),
             (
                 summary(Exit::Code(3), 0, 0, None),
@@ -721,10 +760,11 @@ mod tests {
 
     #[test]
     fn run_child_reports_pid_and_code() {
-        let (pid, exit, _) = run_child(Command::new("cmd").args(["/c", "exit 3"]));
+        let (pid, exit, _) = run_child_then(Command::new("cmd").args(["/c", "exit 3"]), |_| {});
         assert!(pid.is_some());
         assert_eq!(exit, Exit::Code(3));
-        let (pid, exit, played) = run_child(Command::new("cmd").args(["/c", "exit 0"]));
+        let (pid, exit, played) =
+            run_child_then(Command::new("cmd").args(["/c", "exit 0"]), |_| {});
         assert!(pid.is_some_and(|p| p != 0));
         assert_eq!(exit, Exit::Clean);
         assert!(played < Duration::from_secs(60));
@@ -733,12 +773,76 @@ mod tests {
     #[test]
     fn run_child_reports_failure_to_start() {
         let dir = scratch("nostart");
-        let (pid, exit, _) = run_child(&mut Command::new(dir.join("no-such-program.exe")));
+        let (pid, exit, _) =
+            run_child_then(&mut Command::new(dir.join("no-such-program.exe")), |_| {});
         assert_eq!(pid, None);
         assert!(
             matches!(exit, Exit::FailedToStart(ref e) if !e.is_empty()),
             "{exit:?}"
         );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn counts_at_the_runtime_caps_read_as_lower_bounds() {
+        // The runtime writes at most 3 hang dumps and 2 panic dumps per process.
+        let line = |stalls, recovered| headline(&summary(Exit::Clean, stalls, recovered, None)).1;
+        assert_eq!(
+            line(2, 0),
+            "Stalled and recovered (2), then closed normally"
+        );
+        assert_eq!(
+            line(3, 0),
+            "Stalled and recovered (3+), then closed normally"
+        );
+        assert_eq!(
+            line(0, 1),
+            "Recovered from an error (1), then closed normally"
+        );
+        assert_eq!(
+            line(0, 2),
+            "Recovered from an error (2+), then closed normally"
+        );
+        assert_eq!(
+            line(3, 2),
+            "Stalled (3+) and recovered from an error (2+), then closed normally"
+        );
+        assert_eq!(
+            line(2, 1),
+            "Stalled (2) and recovered from an error (1), then closed normally"
+        );
+    }
+
+    #[test]
+    fn a_panic_dump_is_told_from_a_crash_dump_by_its_name() {
+        assert!(is_panic_dump(Path::new(
+            r"logs\larp-1765500000-9428-100-1-panic.dmp"
+        )));
+        assert!(!is_panic_dump(Path::new(
+            "larp-1765500000-9428-100-1-crash.dmp"
+        )));
+        assert!(!is_panic_dump(Path::new(
+            "larp-1765500000-9428-100-1-hang.dmp"
+        )));
+        assert!(!is_panic_dump(Path::new("larp-x-9428-100-1-panic.dmp")));
+        assert!(!is_panic_dump(Path::new("")));
+    }
+
+    #[test]
+    fn run_child_then_tells_the_spawn_before_the_wait() {
+        let seen = std::cell::Cell::new(None);
+        let (pid, exit, _) = run_child_then(Command::new("cmd").args(["/c", "exit 4"]), |id| {
+            seen.set(Some(id))
+        });
+        assert_eq!(exit, Exit::Code(4));
+        assert_eq!(seen.get(), pid);
+        // No start, no call.
+        let seen = std::cell::Cell::new(false);
+        let dir = scratch("nospawn");
+        let (pid, _, _) = run_child_then(&mut Command::new(dir.join("missing.exe")), |_| {
+            seen.set(true)
+        });
+        assert_eq!((pid, seen.get()), (None, false));
         fs::remove_dir_all(&dir).unwrap();
     }
 }
