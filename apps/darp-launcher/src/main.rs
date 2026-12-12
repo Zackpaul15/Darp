@@ -8,6 +8,8 @@ mod layout;
 mod logic;
 #[allow(dead_code, reason = "read by the settings file and pages of later tasks")]
 mod settings_table;
+#[allow(dead_code, reason = "read and written by the settings pages of later tasks")]
+mod settings_file;
 
 use std::ffi::OsStr;
 use std::fs::{self, File};

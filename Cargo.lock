@@ -168,6 +168,7 @@ name = "darp-launcher"
 version = "0.1.0"
 dependencies = [
  "larp-game",
+ "larp-hle",
  "windows",
 ]
 
