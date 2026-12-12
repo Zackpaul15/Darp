@@ -631,6 +631,7 @@ impl Spans {
 }
 
 mod copy_stream;
+pub(crate) mod queue_waits;
 
 /// The copies `copies` in the order they were taken, as the copy
 /// queue's runs: indices into `copies`, in order. The same bytes are the
@@ -8716,6 +8717,7 @@ impl Host {
         if let Err(e) = unsafe { self.queues[queue].Wait(&self.copy_fence, value) } {
             fail(format_args!("a host queue could not be told to wait for the copy queue ({e})"));
         }
+        queue_waits::noted(self, queue_waits::Waiter::host(queue), &self.copy_fence, "the copy queue's fence", value);
         COPY_WAITS[1].fetch_add(1, Ordering::Relaxed);
         crate::cardzones::behind(queue, crate::cardzones::WAIT_COPY);
     }
@@ -10418,6 +10420,8 @@ impl Host {
         if let Err(e) = unsafe { self.queues[queue].Wait(&self.fences[crate::queues::other(queue)], value) } {
             fail(format_args!("a host queue could not be told to wait for the other ({e})"));
         }
+        let what = if queue == crate::queues::GRAPHICS { "the compute queue's fence" } else { "the graphics queue's fence" };
+        queue_waits::noted(self, queue_waits::Waiter::host(queue), &self.fences[crate::queues::other(queue)], what, value);
         waited[queue] = value;
         crate::queues::waited(queue, why);
         crate::cardzones::behind(queue, crate::cardzones::WAIT_OTHER);
@@ -10750,6 +10754,7 @@ impl Host {
         if let Err(e) = unsafe { self.copy_queue.Wait(&self.tiles_fence, value) } {
             fail(format_args!("the copy queue could not be told to wait for the tile mappings ({e})"));
         }
+        queue_waits::noted(self, queue_waits::Waiter::Copy, &self.tiles_fence, "the tile mappings' fence", value);
         crate::pieces::copies_waited();
     }
 
@@ -10877,6 +10882,7 @@ impl Host {
         if let Err(e) = unsafe { self.queues[crate::queues::COMPUTE].Wait(&fence, value) } {
             fail(format_args!("the compute queue could not be told to wait for the relay's fetch ({e})"));
         }
+        queue_waits::noted(self, queue_waits::Waiter::Compute, &fence, "the relay's fetch fence", value);
         crate::queues::waited(crate::queues::COMPUTE, crate::queues::WHY_FETCH);
         crate::cardzones::behind(crate::queues::COMPUTE, crate::cardzones::WAIT_FETCH);
     }
@@ -10986,15 +10992,16 @@ impl Host {
     pub(crate) fn run_present(
         &self,
         list: &ID3D12GraphicsCommandList,
-        wait_fences: &[(&ID3D12Fence, u64)],
+        wait_fences: &[(&ID3D12Fence, u64, &'static str)],
         signal_fence: &ID3D12Fence,
         signal_value: u64,
     ) -> windows::core::Result<()> {
         // SAFETY: a closed list, our present queue and caller fences.
         unsafe {
-            for &(wf, wv) in wait_fences {
+            for &(wf, wv, what) in wait_fences {
                 if wv > 0 {
                     self.present_queue.Wait(wf, wv)?;
+                    queue_waits::noted(self, queue_waits::Waiter::Present, wf, what, wv);
                 }
             }
             self.present_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
@@ -11019,6 +11026,7 @@ impl Host {
                 && wv > 0
             {
                 self.fg_compute_queue.Wait(wf, wv)?;
+                queue_waits::noted(self, queue_waits::Waiter::FgCompute, wf, "frame generation's graphics fence", wv);
             }
             self.fg_compute_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
             self.fg_compute_queue.Signal(signal_fence, signal_value)?;
@@ -11029,12 +11037,13 @@ impl Host {
     /// Orders `queues[GRAPHICS]` behind `fence >= value` on the GPU so
     /// graphics work never overwrites shared FG textures still being read on
     /// `present_queue`.
-    pub(crate) fn wait_graphics_on(&self, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
+    pub(crate) fn wait_graphics_on(&self, fence: &ID3D12Fence, value: u64, what: &'static str) -> windows::core::Result<()> {
         if value > 0 {
             // SAFETY: our graphics queue and caller fence.
             unsafe {
                 self.queues[crate::queues::GRAPHICS].Wait(fence, value)?;
             }
+            queue_waits::noted(self, queue_waits::Waiter::Graphics, fence, what, value);
         }
         Ok(())
     }
@@ -11050,14 +11059,18 @@ impl Host {
         let v2 = self.present_fence_value.fetch_add(1, Ordering::AcqRel) + 1;
         // SAFETY: closed list, our graphics and present queues, and internal fence.
         unsafe {
-            if self.queues[crate::queues::GRAPHICS].Signal(&self.present_fence, v1).is_ok() {
-                let _ = self.present_queue.Wait(&self.present_fence, v1);
+            if self.queues[crate::queues::GRAPHICS].Signal(&self.present_fence, v1).is_ok()
+                && self.present_queue.Wait(&self.present_fence, v1).is_ok()
+            {
+                queue_waits::noted(self, queue_waits::Waiter::Present, &self.present_fence, "the graphics queue's signal before the present copy", v1);
             }
             if let Ok(cmd) = copy.list.cast() {
                 self.present_queue.ExecuteCommandLists(&[Some(cmd)]);
             }
-            if self.present_queue.Signal(&self.present_fence, v2).is_ok() {
-                let _ = self.queues[crate::queues::GRAPHICS].Wait(&self.present_fence, v2);
+            if self.present_queue.Signal(&self.present_fence, v2).is_ok()
+                && self.queues[crate::queues::GRAPHICS].Wait(&self.present_fence, v2).is_ok()
+            {
+                queue_waits::noted(self, queue_waits::Waiter::Graphics, &self.present_fence, "the present copy's fence", v2);
             }
         }
         if wait_done {

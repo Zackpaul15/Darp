@@ -382,7 +382,10 @@ pub(crate) fn say(why: &str) {
     }
     // What waiting queues hold: a title thread may wait for a fence whose
     // signal a queue holds behind a wait (`crate::queue::held_report`).
-    let queues = crate::queue::held_report();
+    let mut queues = crate::queue::held_report();
+    // What the card's queues stand at: a wait for another queue's fence
+    // that has not come, or work of their own (`crate::host::queue_waits`).
+    queues.extend(crate::host::queue_waits::report());
     let locks = crate::watch::locks_state();
     let taker = |w: usize| {
         let (t, at) = (TAKER[w][0].load(Relaxed), TAKER[w][1].load(Relaxed));

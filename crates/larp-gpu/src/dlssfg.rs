@@ -1570,8 +1570,8 @@ impl Presenting {
                 // Ensure `queues[GRAPHICS]` never overwrites `pictures.kept` or
                 // `pictures.generated` while `present_queue` or `fg_compute_queue`
                 // is still reading them.
-                host.wait_graphics_on(&self.present_fence, self.present_sent)?;
-                host.wait_graphics_on(&self.compute_fence, self.compute_sent)?;
+                host.wait_graphics_on(&self.present_fence, self.present_sent, "frame generation's present fence")?;
+                host.wait_graphics_on(&self.compute_fence, self.compute_sent, "frame generation's compute fence")?;
                 host.run_own(&own.list, &self.fence, self.sent + 1)
             })()
         };
@@ -1728,7 +1728,10 @@ impl Presenting {
                 own.list.Close()?;
                 host.run_present(
                     &own.list,
-                    &[(&self.fence, self.sent), (&self.compute_fence, self.compute_sent)],
+                    &[
+                        (&self.fence, self.sent, "frame generation's graphics fence"),
+                        (&self.compute_fence, self.compute_sent, "frame generation's compute fence"),
+                    ],
                     &self.present_fence,
                     self.present_sent + 1,
                 )
