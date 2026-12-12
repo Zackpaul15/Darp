@@ -1274,9 +1274,10 @@ fn main() {
         font_ui: 0,
     }));
 
-    // Debug builds only: `--scale <percent>` and `--demo-session clean|bad`.
+    // Debug builds only: `--scale <percent>`, `--demo-session clean|bad` and
+    // `--no-picture` (the picture's file cut short, so it fails to decode).
     #[cfg(debug_assertions)]
-    let (forced_dpi, demo_session) = {
+    let (forced_dpi, demo_session, picture) = {
         let args = ui::parse_debug_args(
             std::env::args_os()
                 .skip(1)
@@ -1285,10 +1286,16 @@ fn main() {
         (
             args.scale_percent.map(|p| p * 96 / 100),
             args.demo_session.map(ui::demo_summary),
+            if args.no_picture {
+                &ui::picture::JPEG[..64]
+            } else {
+                ui::picture::JPEG
+            },
         )
     };
     #[cfg(not(debug_assertions))]
-    let (forced_dpi, demo_session): (Option<u32>, Option<session::Summary>) = (None, None);
+    let (forced_dpi, demo_session, picture): (Option<u32>, Option<session::Summary>, &[u8]) =
+        (None, None, ui::picture::JPEG);
 
     // The user's own LARP_* variables, read without `env::vars` (it panics on
     // a variable that is not Unicode).
@@ -1314,7 +1321,7 @@ fn main() {
     let system_dpi = unsafe { GetDpiForSystem() }.max(96);
     UI.with(|cell| {
         *cell.borrow_mut() = Some(Ui {
-            renderer: ui::d2d::Renderer::new().ok(),
+            renderer: ui::d2d::Renderer::new(picture).ok(),
             model,
             dpi: forced_dpi.unwrap_or(system_dpi),
             forced_dpi,

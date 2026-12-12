@@ -1,61 +1,102 @@
-//! Direct2D and DirectWrite: the window's render target, the embedded Barlow
-//! faces as an in-memory font collection, and the drawing calls widgets use.
+//! Direct2D and DirectWrite: the window's render target, the embedded faces
+//! (Squada One, Barlow) as an in-memory font collection, the DARP and PLAY
+//! letters as path geometry, and the drawing calls widgets use.
 //!
 //! The render target works at 96 DPI, so one Direct2D unit is one device pixel
 //! and the widgets' pixel rectangles are drawn as they are; sizes come scaled
 //! from `pages::unit`. Glows and soft shadows need Direct2D effects, which
 //! need `ID2D1DeviceContext` (Windows 8 and later); without it they are left
 //! out and the rest draws the same.
+//!
+//! What stays the same from one paint to the next is drawn once into a
+//! backdrop bitmap per window size and layout: the picture (or the fallback
+//! gradient), its tint, the left column, and the soft shadows and glows.
+//! Solid brushes are kept per render target, text formats per face, size and
+//! alignment.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
 
 use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_COMPOSITE_MODE_SOURCE_OVER,
-    D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED,
-    D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
+    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F,
+    D2D1_COMPOSITE_MODE_SOURCE_OVER, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW,
+    D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_FILL_MODE_ALTERNATE, D2D1_GRADIENT_STOP,
+    D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
     CLSID_D2D1Shadow, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-    D2D1_BITMAP_PROPERTIES, D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE,
-    D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT, D2D1_GAMMA_2_2,
-    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_INTERPOLATION_MODE_LINEAR,
-    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE, D2D1_PROPERTY_TYPE_FLOAT,
-    D2D1_PROPERTY_TYPE_VECTOR4, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
+    D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_BITMAP_PROPERTIES,
+    D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE,
+    D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT,
+    D2D1_GAMMA_2_2, D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LINE_JOIN_ROUND, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_PRESENT_OPTIONS_NONE, D2D1_PROPERTY_TYPE_FLOAT, D2D1_PROPERTY_TYPE_VECTOR4,
+    D2D1_QUADRATIC_BEZIER_SEGMENT, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
     D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT, D2D1_SHADOW_PROP_BLUR_STANDARD_DEVIATION,
-    D2D1_SHADOW_PROP_COLOR, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory, ID2D1Bitmap,
-    ID2D1Brush, ID2D1DeviceContext, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1RenderTarget,
+    D2D1_SHADOW_PROP_COLOR, D2D1_STROKE_STYLE_PROPERTIES, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+    D2D1CreateFactory, ID2D1Bitmap, ID2D1Brush, ID2D1DeviceContext, ID2D1Factory,
+    ID2D1HwndRenderTarget, ID2D1PathGeometry, ID2D1RenderTarget, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH, DWRITE_FONT_STRETCH_CONDENSED,
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STRETCH_SEMI_CONDENSED, DWRITE_FONT_STYLE_NORMAL,
-    DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_MEDIUM,
+    DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL,
     DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_GRID_FIT_MODE_DISABLED, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
     DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC, DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER,
     DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
     DWRITE_TEXT_RANGE, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
     DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteFactory2,
     IDWriteFactory5, IDWriteFontCollection, IDWriteInMemoryFontFileLoader, IDWriteRenderingParams,
-    IDWriteRenderingParams1, IDWriteTextLayout, IDWriteTextLayout1,
+    IDWriteRenderingParams1, IDWriteTextFormat, IDWriteTextLayout, IDWriteTextLayout1,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 use windows::core::{IUnknown, Interface, PCWSTR, Result, w};
 
-use super::theme::Rgba;
-use super::{Model, RectF, background, pages, widgets};
+use super::picture::{self, Image};
+use super::theme::{self as t, Rgba};
+use super::{Model, RectF, background, logo, pages, widgets};
 use crate::fonts::FONT_FILES;
 
-/// A value of the point type the `windows` crate gives Direct2D
-/// (`windows_numerics::Vector2`, the API's `D2D_POINT_2F`).
+/// `N` floats as `T`, a value type of the `windows` crate made only of
+/// `f32`s (`windows_numerics::Vector2`, `Matrix3x2`).
 ///
-/// That type lives in a crate this launcher does not depend on directly, so
-/// it is never named here: `T` is inferred where the point is passed, and the
-/// size check below makes anything but two `f32`s a build error.
-fn pt<T: Copy>(x: f32, y: f32) -> T {
-    const { assert!(size_of::<T>() == size_of::<[f32; 2]>()) };
-    // SAFETY: `T` is `D2D_POINT_2F` (two `f32`s, `repr(C)`), checked by size
-    // above; `transmute_copy` reads it unaligned.
-    unsafe { std::mem::transmute_copy(&[x, y]) }
+/// Those types live in a crate this launcher does not depend on directly, so
+/// they are never named here: `T` is inferred where the value is passed. The
+/// size check makes a `T` of any other size a build error.
+///
+/// # Safety
+///
+/// `T` must be a `repr(C)` struct of exactly `N` `f32` fields, in the order
+/// of `v`.
+unsafe fn floats<T: Copy, const N: usize>(v: [f32; N]) -> T {
+    const { assert!(size_of::<T>() == size_of::<[f32; N]>()) };
+    // SAFETY: the caller promises `T` is `N` `f32`s (`repr(C)`), and the size
+    // is checked above; `transmute_copy` reads it unaligned.
+    unsafe { std::mem::transmute_copy(&v) }
+}
+
+/// A Direct2D point (`D2D_POINT_2F`: `windows_numerics::Vector2`).
+///
+/// # Safety
+///
+/// `T` must be the point type, `{ X: f32, Y: f32 }` (see [`floats`]).
+unsafe fn pt<T: Copy>(x: f32, y: f32) -> T {
+    // SAFETY: the caller's promise, passed on.
+    unsafe { floats([x, y]) }
+}
+
+/// A Direct2D transform (`D2D_MATRIX_3X2_F`: `windows_numerics::Matrix3x2`)
+/// that scales by `scale` and then moves by `(dx, dy)`.
+///
+/// # Safety
+///
+/// `T` must be the matrix type, `{ M11, M12, M21, M22, M31, M32: f32 }` (see
+/// [`floats`]).
+unsafe fn scale_then_move<T: Copy>(scale: f32, dx: f32, dy: f32) -> T {
+    // SAFETY: the caller's promise, passed on.
+    unsafe { floats([scale, 0.0, 0.0, scale, dx, dy]) }
 }
 
 fn color(c: Rgba) -> D2D1_COLOR_F {
@@ -76,18 +117,18 @@ fn d2d_rect(r: RectF) -> D2D_RECT_F {
     }
 }
 
-/// The three faces of the design.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The two faces of the design (ruling R31). DARP and PLAY are not set in a
+/// face: they are drawn letters ([`logo`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Font {
-    /// Barlow Condensed Bold: DARP and PLAY.
+    /// Squada One: display text (tab names, box headings, row labels, button
+    /// labels, the notice's title).
     Display,
-    /// Barlow Semi Condensed SemiBold: headings and row labels.
-    Heading,
-    /// Barlow Semi Condensed Medium: everything else.
+    /// Barlow Semi Condensed Medium: sentences and values.
     Body,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Align {
     Start,
     Center,
@@ -128,138 +169,140 @@ impl Style {
     }
 }
 
-/// A family name and the face of it a role asks for.
+/// A family name and the face of it a role asks for, in the collection that
+/// has it.
 struct Face {
     family: Vec<u16>,
     weight: DWRITE_FONT_WEIGHT,
     stretch: DWRITE_FONT_STRETCH,
+    /// `None`: the system's fonts (the Bahnschrift fallback).
+    collection: Option<IDWriteFontCollection>,
 }
 
 impl Face {
-    fn new(family: &str, weight: DWRITE_FONT_WEIGHT, stretch: DWRITE_FONT_STRETCH) -> Self {
+    fn new(
+        family: &str,
+        weight: DWRITE_FONT_WEIGHT,
+        stretch: DWRITE_FONT_STRETCH,
+        collection: Option<IDWriteFontCollection>,
+    ) -> Self {
         Self {
             family: family.encode_utf16().chain(Some(0)).collect(),
             weight,
             stretch,
+            collection,
         }
     }
 }
 
-/// DirectWrite with the design's faces: the embedded Barlow files as an
-/// in-memory collection, or Bahnschrift from the system when that fails.
+/// Text formats kept at most. Sizes follow the window above the reference
+/// size, so the cache is emptied when it grows past this.
+const MAX_FORMATS: usize = 64;
+
+/// DirectWrite with the design's faces: the embedded files as an in-memory
+/// collection; a face not found there is Bahnschrift from the system.
 pub struct Text {
     factory: IDWriteFactory,
     /// The system's text settings without vertical grid fitting (see
     /// [`rendering_params`]); `None` keeps Direct2D's default.
     params: Option<IDWriteRenderingParams>,
-    /// `None`: the system collection (the Bahnschrift fallback).
-    collection: Option<IDWriteFontCollection>,
-    /// Kept registered while the collection is in use.
+    /// Kept registered while a face uses the embedded collection.
     loader: Option<(IDWriteFactory5, IDWriteInMemoryFontFileLoader)>,
-    faces: [Face; 3],
+    /// [`Font::Display`], [`Font::Body`].
+    faces: [Face; 2],
+    /// Text formats by face, size (its bits) and alignment.
+    formats: RefCell<HashMap<(Font, u32, Align), IDWriteTextFormat>>,
 }
 
 impl Text {
     pub fn new() -> Result<Self> {
         let factory: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
         let params = rendering_params(&factory);
-        if let Ok((factory5, loader, collection)) = embedded_collection(&factory) {
-            // A font set's collection groups faces by typographic family: all
-            // three files are "Barlow", told apart by width and weight. The
-            // files' own family names are the second choice.
-            let faces = [
+        let embedded = embedded_collection(&factory).ok();
+        let collection = embedded.as_ref().map(|(_, _, c)| c);
+        // Squada One has one face, Regular (400); no bold is made up for it.
+        let display = collection
+            .and_then(|c| {
                 resolve(
-                    &collection,
-                    &[
-                        ("Barlow", DWRITE_FONT_STRETCH_CONDENSED),
-                        ("Barlow Condensed", DWRITE_FONT_STRETCH_NORMAL),
-                    ],
-                    DWRITE_FONT_WEIGHT_BOLD,
-                ),
-                resolve(
-                    &collection,
-                    &[
-                        ("Barlow", DWRITE_FONT_STRETCH_SEMI_CONDENSED),
-                        ("Barlow Semi Condensed SemiBold", DWRITE_FONT_STRETCH_NORMAL),
-                    ],
+                    c,
+                    &[("Squada One", DWRITE_FONT_STRETCH_NORMAL)],
+                    DWRITE_FONT_WEIGHT_NORMAL,
+                )
+            })
+            .unwrap_or_else(|| {
+                Face::new(
+                    "Bahnschrift",
                     DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                ),
+                    DWRITE_FONT_STRETCH_CONDENSED,
+                    None,
+                )
+            });
+        // A font set's collection groups faces by typographic family: the
+        // Barlow files are all "Barlow", told apart by width and weight. The
+        // file's own family name is the second choice.
+        let body = collection
+            .and_then(|c| {
                 resolve(
-                    &collection,
+                    c,
                     &[
                         ("Barlow", DWRITE_FONT_STRETCH_SEMI_CONDENSED),
                         ("Barlow Semi Condensed Medium", DWRITE_FONT_STRETCH_NORMAL),
                     ],
                     DWRITE_FONT_WEIGHT_MEDIUM,
-                ),
-            ];
-            if let [Some(display), Some(heading), Some(body)] = faces {
-                return Ok(Self {
-                    factory,
-                    params,
-                    collection: Some(collection),
-                    loader: Some((factory5, loader)),
-                    faces: [display, heading, body],
-                });
-            }
-            unsafe {
-                let _ = factory5.UnregisterFontFileLoader(&loader);
-            }
-        }
-        Ok(Self {
-            factory,
-            params,
-            collection: None,
-            loader: None,
-            faces: [
-                Face::new(
-                    "Bahnschrift",
-                    DWRITE_FONT_WEIGHT_BOLD,
-                    DWRITE_FONT_STRETCH_CONDENSED,
-                ),
-                Face::new(
-                    "Bahnschrift",
-                    DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                    DWRITE_FONT_STRETCH_SEMI_CONDENSED,
-                ),
+                )
+            })
+            .unwrap_or_else(|| {
                 Face::new(
                     "Bahnschrift",
                     DWRITE_FONT_WEIGHT_MEDIUM,
                     DWRITE_FONT_STRETCH_SEMI_CONDENSED,
-                ),
-            ],
+                    None,
+                )
+            });
+        let faces = [display, body];
+        let loader = match embedded {
+            Some((factory5, loader, _)) => {
+                if faces.iter().any(|f| f.collection.is_some()) {
+                    Some((factory5, loader))
+                } else {
+                    unsafe {
+                        let _ = factory5.UnregisterFontFileLoader(&loader);
+                    }
+                    None
+                }
+            }
+            None => None,
+        };
+        Ok(Self {
+            factory,
+            params,
+            loader,
+            faces,
+            formats: RefCell::new(HashMap::new()),
         })
-    }
-
-    /// The embedded faces are in use (not the Bahnschrift fallback).
-    #[cfg(test)]
-    pub fn embedded(&self) -> bool {
-        self.collection.is_some()
     }
 
     fn face(&self, font: Font) -> &Face {
         &self.faces[font as usize]
     }
 
-    /// One line of `s` in a `max_w`×`max_h` box, set in `style`: centred
-    /// vertically, cut with an ellipsis when too long.
-    fn layout(&self, s: &str, style: Style, max_w: f32, max_h: f32) -> Result<IDWriteTextLayout> {
-        let Style {
-            font,
-            size,
-            align,
-            spacing,
-        } = style;
+    /// The text format for `font` at `size`, aligned by `align`: one line,
+    /// centred vertically, cut with an ellipsis. Made once and kept.
+    fn format(&self, font: Font, size: f32, align: Align) -> Result<IDWriteTextFormat> {
+        let size = size.max(0.1);
+        let key = (font, size.to_bits(), align);
+        if let Some(format) = self.formats.borrow().get(&key) {
+            return Ok(format.clone());
+        }
         let face = self.face(font);
-        let wide: Vec<u16> = s.encode_utf16().collect();
-        unsafe {
+        let format = unsafe {
             let format = self.factory.CreateTextFormat(
                 PCWSTR(face.family.as_ptr()),
-                self.collection.as_ref(),
+                face.collection.as_ref(),
                 face.weight,
                 DWRITE_FONT_STYLE_NORMAL,
                 face.stretch,
-                size.max(0.1),
+                size,
                 w!("en-us"),
             )?;
             format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
@@ -272,6 +315,28 @@ impl Text {
                 delimiterCount: 0,
             };
             format.SetTrimming(&trimming, &sign)?;
+            format
+        };
+        let mut formats = self.formats.borrow_mut();
+        if formats.len() >= MAX_FORMATS {
+            formats.clear();
+        }
+        formats.insert(key, format.clone());
+        Ok(format)
+    }
+
+    /// One line of `s` in a `max_w`×`max_h` box, set in `style`: centred
+    /// vertically, cut with an ellipsis when too long.
+    fn layout(&self, s: &str, style: Style, max_w: f32, max_h: f32) -> Result<IDWriteTextLayout> {
+        let Style {
+            font,
+            size,
+            align,
+            spacing,
+        } = style;
+        let format = self.format(font, size, align)?;
+        let wide: Vec<u16> = s.encode_utf16().collect();
+        unsafe {
             let layout =
                 self.factory
                     .CreateTextLayout(&wide, &format, max_w.max(0.0), max_h.max(0.0))?;
@@ -309,7 +374,11 @@ impl Text {
 
 impl Drop for Text {
     fn drop(&mut self) {
-        self.collection = None;
+        // Everything that can use the loader goes first.
+        self.formats.get_mut().clear();
+        for face in &mut self.faces {
+            face.collection = None;
+        }
         if let Some((factory, loader)) = &self.loader {
             unsafe {
                 let _ = factory.UnregisterFontFileLoader(loader);
@@ -403,7 +472,7 @@ fn resolve(
     weight: DWRITE_FONT_WEIGHT,
 ) -> Option<Face> {
     candidates.iter().find_map(|&(family, stretch)| {
-        let face = Face::new(family, weight, stretch);
+        let face = Face::new(family, weight, stretch, Some(collection.clone()));
         let mut index = 0;
         let mut exists = Default::default();
         unsafe {
@@ -426,12 +495,90 @@ fn resolve(
     })
 }
 
-/// Draws on a render target: the window's, or a glow's off-screen one.
+/// A word in the drawn letters ([`logo`]), as Direct2D geometry in glyph
+/// units.
+struct Logo {
+    text: &'static str,
+    geometry: ID2D1PathGeometry,
+    /// Width in glyph units.
+    width: f32,
+}
+
+/// DARP and PLAY as geometry, and the round-joined stroke of their outline.
+/// Device-independent: made once with the factory.
+pub struct Logos {
+    words: Vec<Logo>,
+    round: ID2D1StrokeStyle,
+}
+
+impl Logos {
+    fn new(factory: &ID2D1Factory) -> Result<Self> {
+        let words = ["DARP", "PLAY"]
+            .into_iter()
+            .map(|text| {
+                let word = logo::word(text).ok_or_else(windows::core::Error::empty)?;
+                Ok(Logo {
+                    text,
+                    geometry: geometry(factory, &word)?,
+                    width: word.width,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let props = D2D1_STROKE_STYLE_PROPERTIES {
+            lineJoin: D2D1_LINE_JOIN_ROUND,
+            miterLimit: 10.0,
+            ..Default::default()
+        };
+        let round = unsafe { factory.CreateStrokeStyle(&props, None)? };
+        Ok(Self { words, round })
+    }
+}
+
+/// `word`'s figures as one path geometry, filled with the alternate rule so
+/// the inner figures are the letters' counters.
+fn geometry(factory: &ID2D1Factory, word: &logo::Word) -> Result<ID2D1PathGeometry> {
+    unsafe {
+        let geometry = factory.CreatePathGeometry()?;
+        let sink = geometry.Open()?;
+        sink.SetFillMode(D2D1_FILL_MODE_ALTERNATE);
+        for figure in &word.figures {
+            sink.BeginFigure(pt(figure.start.0, figure.start.1), D2D1_FIGURE_BEGIN_FILLED);
+            for segment in &figure.segments {
+                match *segment {
+                    logo::Segment::Line { x, y } => sink.AddLine(pt(x, y)),
+                    logo::Segment::Quad { cx, cy, x, y } => {
+                        sink.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT {
+                            point1: pt(cx, cy),
+                            point2: pt(x, y),
+                        });
+                    }
+                }
+            }
+            sink.EndFigure(if figure.closed {
+                D2D1_FIGURE_END_CLOSED
+            } else {
+                D2D1_FIGURE_END_OPEN
+            });
+        }
+        sink.Close()?;
+        Ok(geometry)
+    }
+}
+
+/// Solid brushes of one render target, by colour (its bits).
+type Brushes = RefCell<HashMap<[u32; 4], ID2D1Brush>>;
+
+/// Draws on a render target: the window's, or an off-screen one.
 pub struct Painter<'a> {
     rt: &'a ID2D1RenderTarget,
     /// The same target as a device context, for effects; `None` without one.
     dc: Option<&'a ID2D1DeviceContext>,
     pub text: &'a Text,
+    /// `rt`'s solid brushes.
+    brushes: &'a Brushes,
+    /// `None` when the letters could not be made: DARP and PLAY are then set
+    /// in the display face.
+    logos: Option<&'a Logos>,
     /// Device pixels per reference unit (`pages::unit`).
     pub u: f32,
     /// One device pixel, for hairlines.
@@ -439,10 +586,17 @@ pub struct Painter<'a> {
 }
 
 impl Painter<'_> {
+    /// A solid brush of colour `c`, made once per target.
     fn brush(&self, c: Rgba) -> Option<ID2D1Brush> {
-        unsafe { self.rt.CreateSolidColorBrush(&color(c), None) }
-            .ok()
-            .map(Into::into)
+        let key = [c.r, c.g, c.b, c.a].map(f32::to_bits);
+        if let Some(brush) = self.brushes.borrow().get(&key) {
+            return Some(brush.clone());
+        }
+        let brush: ID2D1Brush = unsafe { self.rt.CreateSolidColorBrush(&color(c), None) }
+            .ok()?
+            .into();
+        self.brushes.borrow_mut().insert(key, brush.clone());
+        Some(brush)
     }
 
     pub fn fill_rect(&self, r: RectF, c: Rgba) {
@@ -483,19 +637,42 @@ impl Painter<'_> {
 
     /// `r` filled with a CSS-style 135° gradient from `from` (top left) to `to`.
     pub fn gradient_round(&self, r: RectF, radius: f32, from: Rgba, to: Rgba) {
-        let stops = [
-            D2D1_GRADIENT_STOP {
-                position: 0.0,
-                color: color(from),
-            },
-            D2D1_GRADIENT_STOP {
-                position: 1.0,
-                color: color(to),
-            },
-        ];
         let half = (r.w + r.h) * std::f32::consts::FRAC_1_SQRT_2 / 2.0;
         let d = half * std::f32::consts::FRAC_1_SQRT_2;
         let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+        self.gradient(
+            &[(0.0, from), (1.0, to)],
+            (cx - d, cy - d),
+            (cx + d, cy + d),
+            |rt, brush| unsafe { rt.FillRoundedRectangle(&Self::rounded(r, radius), brush) },
+        );
+    }
+
+    /// `r` filled with a gradient running left to right through `stops`
+    /// (position 0..=1, colour), as CSS `linear-gradient(90deg, …)`.
+    pub fn gradient_across(&self, r: RectF, stops: &[(f32, Rgba)]) {
+        let mid = r.y + r.h / 2.0;
+        self.gradient(stops, (r.x, mid), (r.right(), mid), |rt, brush| unsafe {
+            rt.FillRectangle(&d2d_rect(r), brush)
+        });
+    }
+
+    /// A linear gradient brush through `stops` from `start` to `end`,
+    /// handed to `fill` (interpolated in sRGB, like CSS).
+    fn gradient(
+        &self,
+        stops: &[(f32, Rgba)],
+        start: (f32, f32),
+        end: (f32, f32),
+        fill: impl FnOnce(&ID2D1RenderTarget, &ID2D1Brush),
+    ) {
+        let stops: Vec<D2D1_GRADIENT_STOP> = stops
+            .iter()
+            .map(|&(position, c)| D2D1_GRADIENT_STOP {
+                position,
+                color: color(c),
+            })
+            .collect();
         unsafe {
             let Ok(collection) = self.rt.CreateGradientStopCollection(
                 &stops,
@@ -505,12 +682,11 @@ impl Painter<'_> {
                 return;
             };
             let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                startPoint: pt(cx - d, cy - d),
-                endPoint: pt(cx + d, cy + d),
+                startPoint: pt(start.0, start.1),
+                endPoint: pt(end.0, end.1),
             };
             if let Ok(brush) = self.rt.CreateLinearGradientBrush(&props, None, &collection) {
-                self.rt
-                    .FillRoundedRectangle(&Self::rounded(r, radius), &brush);
+                fill(self.rt, &brush.into());
             }
         }
     }
@@ -526,12 +702,14 @@ impl Painter<'_> {
 
     pub fn circle(&self, centre: (f32, f32), radius: f32, c: Rgba, width: f32) {
         if let Some(b) = self.brush(c) {
-            let ellipse = D2D1_ELLIPSE {
-                point: pt(centre.0, centre.1),
-                radiusX: radius,
-                radiusY: radius,
+            unsafe {
+                let ellipse = D2D1_ELLIPSE {
+                    point: pt(centre.0, centre.1),
+                    radiusX: radius,
+                    radiusY: radius,
+                };
+                self.rt.DrawEllipse(&ellipse, &b, width, None)
             };
-            unsafe { self.rt.DrawEllipse(&ellipse, &b, width, None) };
         }
     }
 
@@ -587,8 +765,59 @@ impl Painter<'_> {
         };
     }
 
+    /// As [`Painter::text`], over a copy of it in `shadow` one pixel lower:
+    /// readable over the bright parts of the picture.
+    pub fn text_shadowed(&self, s: &str, r: RectF, style: Style, c: Rgba, shadow: Rgba) {
+        self.text(
+            s,
+            RectF {
+                y: r.y + self.px,
+                ..r
+            },
+            style,
+            shadow,
+        );
+        self.text(s, r, style, c);
+    }
+
     pub fn measure(&self, s: &str, style: Style) -> f32 {
         self.text.measure(s, style)
+    }
+
+    /// The drawn word `text` (DARP or PLAY, [`logo`]) as large as fits in
+    /// `r`, centred vertically, and horizontally when `centre`, else at the
+    /// left: a hard shadow, the dark outline, then the letters in `fill`.
+    /// Returns false when the letters are not available (nothing drawn).
+    pub fn logo(&self, text: &str, r: RectF, centre: bool, fill: Rgba) -> bool {
+        let Some(logos) = self.logos else {
+            return false;
+        };
+        let Some(word) = logos.words.iter().find(|w| w.text == text) else {
+            return false;
+        };
+        let (Some(ink), Some(face)) = (self.brush(t::rgb(logo::INK)), self.brush(fill)) else {
+            return false;
+        };
+        let f = logo::fit(word.width, r, centre);
+        let g = &word.geometry;
+        let width = logo::OUTLINE_WIDTH;
+        let (sx, sy) = logo::SHADOW;
+        unsafe {
+            // The transform scales the stroke too: the widths stay in glyph
+            // units.
+            self.rt.SetTransform(&scale_then_move(
+                f.scale,
+                f.x + sx * f.scale,
+                f.y + sy * f.scale,
+            ));
+            self.rt.FillGeometry(g, &ink, None);
+            self.rt.DrawGeometry(g, &ink, width, &logos.round);
+            self.rt.SetTransform(&scale_then_move(f.scale, f.x, f.y));
+            self.rt.DrawGeometry(g, &ink, width, &logos.round);
+            self.rt.FillGeometry(g, &face, None);
+            self.rt.SetTransform(&scale_then_move(1.0, 0.0, 0.0));
+        }
+        true
     }
 
     pub fn clip(&self, r: RectF) {
@@ -602,10 +831,37 @@ impl Painter<'_> {
         unsafe { self.rt.PopAxisAlignedClip() };
     }
 
+    /// `bitmap` drawn into `dest`, smoothly scaled (high-quality cubic with
+    /// a device context, else linear).
+    fn bitmap(&self, bitmap: &ID2D1Bitmap, dest: RectF) {
+        unsafe {
+            match self.dc {
+                Some(dc) => dc.DrawBitmap(
+                    bitmap,
+                    Some(&d2d_rect(dest)),
+                    1.0,
+                    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                    None,
+                    None,
+                ),
+                None => self.rt.DrawBitmap(
+                    bitmap,
+                    Some(&d2d_rect(dest)),
+                    1.0,
+                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                    None,
+                ),
+            }
+        }
+    }
+
     /// A soft glow or shadow of what `shape` draws: `shape` is drawn into an
     /// off-screen bitmap the size of the target, and each pass is a Direct2D
     /// shadow effect of it (blur `sigma` pixels, `colour`), moved down `drop`.
     /// Only the passes are drawn here, not the shape itself.
+    ///
+    /// Drawn into the backdrop, so it runs when the size or layout changes,
+    /// not on every paint.
     pub fn glow(&self, passes: &[(f32, Rgba)], drop: f32, shape: impl Fn(&Painter)) {
         let Some(dc) = self.dc else {
             return;
@@ -621,16 +877,14 @@ impl Painter<'_> {
             };
             layer.BeginDraw();
             layer.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-            layer.Clear(Some(&color(Rgba {
-                r: 0.0,
-                g: 0.0,
-                b: 0.0,
-                a: 0.0,
-            })));
+            layer.Clear(Some(&color(t::rgba(0, 0.0))));
+            let brushes = Brushes::default();
             shape(&Painter {
                 rt: &layer,
                 dc: None,
                 text: self.text,
+                brushes: &brushes,
+                logos: self.logos,
                 u: self.u,
                 px: self.px,
             });
@@ -687,28 +941,49 @@ pub enum Painted {
     Again,
 }
 
+/// What a backdrop was drawn for: the client size, the unit, and the parts
+/// of the layout it shows (`widgets::backdrop_parts`).
+#[derive(Clone, Debug, PartialEq)]
+struct BackdropKey {
+    w: u32,
+    h: u32,
+    u: f32,
+    parts: Vec<(widgets::WidgetId, RectF)>,
+}
+
 /// The window's render target and what is made for it.
 struct Target {
     rt: ID2D1HwndRenderTarget,
     dc: Option<ID2D1DeviceContext>,
-    /// The background for `(width, height)`.
-    background: Option<(u32, u32, ID2D1Bitmap)>,
+    brushes: Brushes,
+    /// The picture as a bitmap of this target: `None` until first needed,
+    /// `Some(None)` when it could not be made (the fallback is drawn).
+    picture: Option<Option<ID2D1Bitmap>>,
+    /// Everything under the widgets, drawn once for its key.
+    backdrop: Option<(BackdropKey, ID2D1Bitmap)>,
 }
 
 /// Draws the launcher window.
 pub struct Renderer {
     factory: ID2D1Factory,
     text: Text,
+    logos: Option<Logos>,
+    /// The decoded background picture; `None` when it did not decode.
+    picture: Option<Image>,
     target: Option<Target>,
 }
 
 impl Renderer {
-    pub fn new() -> Result<Self> {
+    /// `picture` is the background picture's file (`picture::JPEG`); when it
+    /// does not decode, the purple gradient of `background` is drawn instead.
+    pub fn new(picture: &[u8]) -> Result<Self> {
         let factory: ID2D1Factory =
             unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
         Ok(Self {
+            logos: Logos::new(&factory).ok(),
             factory,
             text: Text::new()?,
+            picture: picture::decode(picture).ok(),
             target: None,
         })
     }
@@ -745,38 +1020,70 @@ impl Renderer {
         let Some(target) = self.target.as_mut() else {
             return Painted::Done;
         };
-        if target
-            .background
-            .as_ref()
-            .is_none_or(|(bw, bh, _)| (*bw, *bh) != (w, h))
-        {
-            target.background = make_background(&target.rt, w, h)
-                .ok()
-                .map(|bitmap| (w, h, bitmap));
+        if target.picture.is_none() {
+            target.picture = Some(
+                self.picture
+                    .as_ref()
+                    .and_then(|image| picture_bitmap(&target.rt, image).ok()),
+            );
         }
 
         let client = RectF::new(0.0, 0.0, w as f32, h as f32);
+        let u = pages::unit(client, dpi);
         let widgets = pages::layout_page(model.page, client, dpi, model);
+        let key = BackdropKey {
+            w,
+            h,
+            u,
+            parts: widgets::backdrop_parts(&widgets),
+        };
+        if target.backdrop.as_ref().is_none_or(|(k, _)| *k != key) {
+            target.backdrop = None;
+            let image = self.picture.as_ref().map(|i| (i.width, i.height));
+            let painter = Painter {
+                rt: &target.rt,
+                dc: target.dc.as_ref(),
+                text: &self.text,
+                brushes: &target.brushes,
+                logos: self.logos.as_ref(),
+                u,
+                px: 1.0,
+            };
+            let picture = target.picture.as_ref().and_then(|p| p.as_ref());
+            if let Some(bitmap) = backdrop(&painter, picture.zip(image), &widgets, client) {
+                target.backdrop = Some((key, bitmap));
+            }
+        }
+
         let rt: &ID2D1RenderTarget = &target.rt;
         let result = unsafe {
             rt.BeginDraw();
-            rt.Clear(Some(&color(super::theme::rgb(super::theme::BG_END))));
-            if let Some((_, _, bitmap)) = &target.background {
-                rt.DrawBitmap(
-                    bitmap,
-                    Some(&d2d_rect(client)),
-                    1.0,
-                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                    None,
-                );
-            }
+            rt.Clear(Some(&color(t::rgb(t::BG_END))));
             let painter = Painter {
                 rt,
                 dc: target.dc.as_ref(),
                 text: &self.text,
-                u: pages::unit(client, dpi),
+                brushes: &target.brushes,
+                logos: self.logos.as_ref(),
+                u,
                 px: 1.0,
             };
+            match &target.backdrop {
+                Some((_, bitmap)) => rt.DrawBitmap(
+                    bitmap,
+                    Some(&d2d_rect(client)),
+                    1.0,
+                    D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                    None,
+                ),
+                // No off-screen bitmap: the same drawing, straight on the
+                // window, every paint.
+                None => {
+                    let picture = target.picture.as_ref().and_then(|p| p.as_ref());
+                    let image = self.picture.as_ref().map(|i| (i.width, i.height));
+                    draw_backdrop(&painter, picture.zip(image), &widgets, client);
+                }
+            }
             widgets::draw_all(&painter, &widgets);
             rt.EndDraw(None, None)
         };
@@ -818,13 +1125,89 @@ impl Renderer {
         Ok(Target {
             rt,
             dc,
-            background: None,
+            brushes: Brushes::default(),
+            picture: None,
+            backdrop: None,
         })
     }
 }
 
-/// The background bitmap for a `w`×`h` client area.
-fn make_background(rt: &ID2D1HwndRenderTarget, w: u32, h: u32) -> Result<ID2D1Bitmap> {
+/// The backdrop drawn into an off-screen bitmap of the window's size, made
+/// with (and usable on) the window's target; `None` when that fails.
+fn backdrop(
+    window: &Painter,
+    picture: Option<(&ID2D1Bitmap, (u32, u32))>,
+    widgets: &[widgets::Widget],
+    client: RectF,
+) -> Option<ID2D1Bitmap> {
+    unsafe {
+        let layer = window
+            .rt
+            .CreateCompatibleRenderTarget(
+                None,
+                None,
+                None,
+                D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE,
+            )
+            .ok()?;
+        let dc = layer.cast::<ID2D1DeviceContext>().ok();
+        let brushes = Brushes::default();
+        layer.BeginDraw();
+        layer.Clear(Some(&color(t::rgb(t::BG_END))));
+        draw_backdrop(
+            &Painter {
+                rt: &layer,
+                dc: dc.as_ref(),
+                text: window.text,
+                brushes: &brushes,
+                logos: window.logos,
+                u: window.u,
+                px: window.px,
+            },
+            picture,
+            widgets,
+            client,
+        );
+        layer.EndDraw(None, None).ok()?;
+        layer.GetBitmap().ok()
+    }
+}
+
+/// What lies under the widgets: the picture covering the window under its
+/// tint, or without it the purple gradient; then the column, the glass
+/// boxes' shadows and Play's glow (`widgets::draw_backdrop`).
+fn draw_backdrop(
+    p: &Painter,
+    picture: Option<(&ID2D1Bitmap, (u32, u32))>,
+    widgets: &[widgets::Widget],
+    client: RectF,
+) {
+    match picture {
+        Some((bitmap, (iw, ih))) => {
+            p.bitmap(bitmap, picture::cover_rect(iw as f32, ih as f32, client));
+            let stops = t::TINT_STOPS.map(|(at, alpha)| (at, t::rgba(t::TINT, alpha)));
+            p.gradient_across(client, &stops);
+        }
+        None => {
+            let (w, h) = (client.w as u32, client.h as u32);
+            if let Ok(bitmap) = gradient_bitmap(p.rt, w, h) {
+                unsafe {
+                    p.rt.DrawBitmap(
+                        &bitmap,
+                        Some(&d2d_rect(client)),
+                        1.0,
+                        D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                        None,
+                    )
+                };
+            }
+        }
+    }
+    widgets::draw_backdrop(p, widgets);
+}
+
+/// The fallback background (`background::pixels`) for a `w`×`h` client area.
+fn gradient_bitmap(rt: &ID2D1RenderTarget, w: u32, h: u32) -> Result<ID2D1Bitmap> {
     let pixels = background::pixels(w, h);
     let props = D2D1_BITMAP_PROPERTIES {
         pixelFormat: D2D1_PIXEL_FORMAT {
@@ -847,36 +1230,62 @@ fn make_background(rt: &ID2D1HwndRenderTarget, w: u32, h: u32) -> Result<ID2D1Bi
     }
 }
 
+/// The decoded picture as a bitmap of `rt`.
+fn picture_bitmap(rt: &ID2D1RenderTarget, image: &Image) -> Result<ID2D1Bitmap> {
+    let props = D2D1_BITMAP_PROPERTIES {
+        pixelFormat: D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+        },
+        dpiX: 96.0,
+        dpiY: 96.0,
+    };
+    unsafe {
+        rt.CreateBitmap(
+            D2D_SIZE_U {
+                width: image.width,
+                height: image.height,
+            },
+            Some(image.pixels.as_ptr().cast()),
+            image.width * 4,
+            &props,
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The three embedded faces load into DirectWrite and each role finds the
-    /// face it asks for: Condensed Bold, Semi Condensed SemiBold and Semi
-    /// Condensed Medium, not a simulated weight.
+    /// The embedded faces load into DirectWrite and each role finds the face
+    /// it asks for: Squada One Regular and Barlow Semi Condensed Medium, not
+    /// a simulated weight.
     #[test]
     fn embedded_fonts_load_into_directwrite() {
         let text = Text::new().expect("DirectWrite");
-        assert!(text.embedded(), "fell back to Bahnschrift");
-        let collection = text.collection.as_ref().unwrap();
-        for (font, weight, stretch) in [
+        for (font, family, weight, stretch) in [
             (
                 Font::Display,
-                DWRITE_FONT_WEIGHT_BOLD,
-                DWRITE_FONT_STRETCH_CONDENSED,
-            ),
-            (
-                Font::Heading,
-                DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                DWRITE_FONT_STRETCH_SEMI_CONDENSED,
+                "Squada One",
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
             ),
             (
                 Font::Body,
+                "Barlow",
                 DWRITE_FONT_WEIGHT_MEDIUM,
                 DWRITE_FONT_STRETCH_SEMI_CONDENSED,
             ),
         ] {
             let face = text.face(font);
+            let collection = face
+                .collection
+                .as_ref()
+                .unwrap_or_else(|| panic!("{font:?} fell back to Bahnschrift"));
+            assert_eq!(
+                String::from_utf16_lossy(&face.family[..face.family.len() - 1]),
+                family
+            );
             let mut index = 0;
             let mut exists = Default::default();
             unsafe {
@@ -894,12 +1303,36 @@ mod tests {
                 assert_eq!(found.GetSimulations().0, 0, "{font:?} is simulated");
             }
         }
-        assert!(text.measure("PLAY", Style::new(Font::Display, 34.0).spaced(0.04)) > 40.0);
+        let style = Style::new(Font::Display, 15.0);
+        assert!(text.measure("Game settings", style) > 40.0);
+        // The format is made once and kept.
+        text.measure("Tools", style);
+        assert_eq!(text.formats.borrow().len(), 1);
     }
 
     #[test]
-    fn points_are_two_floats() {
-        let p: [f32; 2] = pt(1.5, -2.0);
+    fn points_and_transforms_are_floats() {
+        let p: [f32; 2] = unsafe { pt(1.5, -2.0) };
         assert_eq!(p, [1.5, -2.0]);
+        let m: [f32; 6] = unsafe { scale_then_move(2.0, 3.0, 4.0) };
+        assert_eq!(m, [2.0, 0.0, 0.0, 2.0, 3.0, 4.0]);
+    }
+
+    /// The two words become geometry whose bounds are the letters' box.
+    #[test]
+    fn logos_become_geometry_of_the_word_size() {
+        let factory: ID2D1Factory =
+            unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }.unwrap();
+        let logos = Logos::new(&factory).expect("letters");
+        for (text, width) in [("DARP", 372.0), ("PLAY", 360.0)] {
+            let word = logos.words.iter().find(|w| w.text == text).unwrap();
+            assert_eq!(word.width, width);
+            let bounds = unsafe { word.geometry.GetBounds(None) }.unwrap();
+            assert_eq!(
+                (bounds.left, bounds.top, bounds.right, bounds.bottom),
+                (0.0, 0.0, width, logo::CAP),
+                "{text}"
+            );
+        }
     }
 }

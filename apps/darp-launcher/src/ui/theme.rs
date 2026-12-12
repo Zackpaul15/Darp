@@ -1,6 +1,8 @@
 //! The agreed look in numbers: colours, the window's sizes, and the reference
 //! measurements the pages are laid out with (T2-UX-003 third pass, Global
-//! Constraints; `ops\docs\work\T2-UX-003-design-reference.html`).
+//! Constraints; `ops\docs\work\T2-UX-003-design-reference.html`; the owner's
+//! changes of 2026-12-12, rulings R31–R35: the background picture and its
+//! tint, the glass boxes, the drawn DARP and PLAY, Squada One).
 //!
 //! Measurements are in reference units: pixels of the 1080×604 reference at
 //! 100 % scaling. `pages::unit` turns one unit into device pixels for the
@@ -57,8 +59,10 @@ pub const BG_START: u32 = 0x2a1257;
 pub const BG_MID: u32 = 0x170a35;
 pub const BG_END: u32 = 0x0b0618;
 
-pub const GLASS_FILL: Rgba = rgba(0xffffff, 0.05);
-pub const GLASS_BORDER: Rgba = rgba(0xa855f7, 0.28);
+/// Glass boxes over the picture (R33): `rgba(20,8,42,.62)`, a 1 px
+/// `rgba(255,255,255,.14)` border.
+pub const GLASS_FILL: Rgba = rgba(0x14082a, 0.62);
+pub const GLASS_BORDER: Rgba = rgba(0xffffff, 0.14);
 pub const GLASS_RADIUS: f32 = 14.0;
 /// The glass panels' soft shadow: `0 10px 40px rgba(0,0,0,.35)`.
 pub const GLASS_SHADOW: Rgba = rgba(0x000000, 0.35);
@@ -71,9 +75,17 @@ pub const PLAY_BORDER: Rgba = rgba(0xf0abfc, 0.85);
 /// The Play button's soft outer glow: a close and a wide pass.
 pub const PLAY_GLOW_NEAR: (f32, Rgba) = (11.0, rgba(0xd946ef, 0.45));
 pub const PLAY_GLOW_FAR: (f32, Rgba) = (28.0, rgba(0x7c3aed, 0.35));
-/// The DARP title's glow: a pink and a violet pass.
-pub const TITLE_GLOW_NEAR: (f32, Rgba) = (6.0, rgba(0xff3fa4, 0.75));
-pub const TITLE_GLOW_FAR: (f32, Rgba) = (15.0, rgba(0xa855f7, 0.65));
+
+/// The tint over the picture (R33, "medium"): `#0E061F` at these alphas
+/// across the window, left to right (position 0..=1, alpha).
+pub const TINT: u32 = 0x0e061f;
+pub const TINT_STOPS: [(f32, f32); 3] = [(0.0, 0.60), (0.30, 0.35), (1.0, 0.245)];
+
+/// The fill of the drawn DARP and PLAY letters.
+pub const LOGO_FILL: Rgba = rgb(0xffffff);
+/// A dark copy one pixel under light text over the picture (status line,
+/// version).
+pub const TEXT_SHADOW: Rgba = rgba(0x000000, 0.7);
 
 pub const ACCENT: Rgba = rgb(0xc084fc);
 pub const BODY: Rgba = rgb(0xf5f3ff);
@@ -82,9 +94,10 @@ pub const GOOD: Rgba = rgb(0x4ade80);
 pub const WARN: Rgba = rgb(0xfbbf24);
 pub const BAD: Rgba = rgb(0xf87171);
 
-/// Left column: `rgba(10,5,22,.55)` with a violet line on its right.
-pub const COLUMN_FILL: Rgba = rgba(0x0a0516, 0.55);
-pub const COLUMN_EDGE: Rgba = rgba(0xa855f7, 0.25);
+/// Left column: an extra `#0E061F` at .35 over the tint (R33), with a faint
+/// line on its right (`rgba(255,255,255,.08)`, as in the approved mockup).
+pub const COLUMN_FILL: Rgba = rgba(TINT, 0.35);
+pub const COLUMN_EDGE: Rgba = rgba(0xffffff, 0.08);
 pub const TAB_ON_FILL: Rgba = rgba(0xa855f7, 0.22);
 pub const TAB_ON_EDGE: Rgba = rgba(0xd8b4fe, 0.4);
 /// Opacity of a tab that is not selected.
@@ -115,33 +128,46 @@ pub const COLUMN_PAD_X: f32 = 0.022;
 pub const COLUMN_PAD_TOP: f32 = 0.04;
 pub const COLUMN_PAD_TOP_MAX: f32 = 0.07;
 
+/// DARP's size in the display face, used only if the drawn letters cannot be
+/// made.
 pub const TITLE_SIZE: f32 = 40.0;
-pub const TITLE_H: f32 = 48.0;
+/// DARP's box: the drawn letters with their outline and shadow fill its
+/// height (cap height about a third less), as in the approved mockup.
+pub const TITLE_H: f32 = 42.0;
 pub const VERSION_SIZE: f32 = 12.0;
 pub const VERSION_H: f32 = 16.0;
-pub const VERSION_GAP: f32 = 2.0;
+pub const VERSION_GAP: f32 = 6.0;
 /// Between the version and the first tab.
 pub const NAV_GAP: f32 = 18.0;
-pub const TAB_SIZE: f32 = 14.0;
+pub const TAB_SIZE: f32 = 15.0;
 pub const TAB_H: f32 = 36.0;
 pub const TAB_GAP: f32 = 4.0;
 pub const TAB_RADIUS: f32 = 9.0;
 
 pub const NOTICE_SIZE: f32 = 11.5;
+/// "Test switch on:" in the display face.
+pub const NOTICE_TITLE_SIZE: f32 = 13.0;
 pub const NOTICE_H: f32 = 24.0;
 pub const GAP: f32 = 12.0;
 pub const COLUMN_GAP: f32 = 14.0;
 /// The Play side's share against the System side's 1.0.
 pub const PLAY_SIDE_FLEX: f32 = 1.15;
+/// PLAY's size in the display face, used only if the drawn letters cannot be
+/// made.
 pub const PLAY_SIZE: f32 = 34.0;
 pub const PLAY_H: f32 = 64.0;
+/// The drawn PLAY letters' box (outline and shadow included), centred in
+/// the button: as in the approved mockup, about half the button's height.
+pub const PLAY_LETTERS_H: f32 = 31.0;
 pub const STATUS_SIZE: f32 = 12.0;
 pub const STATUS_H: f32 = 18.0;
 pub const STATUS_GAP: f32 = 6.0;
 
 pub const CARD_PAD_X: f32 = 15.0;
 pub const CARD_PAD_Y: f32 = 12.0;
-pub const CARD_TITLE_SIZE: f32 = 10.5;
+pub const CARD_TITLE_SIZE: f32 = 12.0;
+/// Letter spacing of box headings, in em (the mockup's 1 px at 12 px).
+pub const CARD_TITLE_SPACING: f32 = 0.08;
 pub const CARD_TITLE_H: f32 = 14.0;
 pub const CARD_TITLE_GAP: f32 = 6.0;
 pub const CARD_TEXT_SIZE: f32 = 12.5;
@@ -150,7 +176,9 @@ pub const CHIP_SIZE: f32 = 12.0;
 pub const CHIP_H: f32 = 24.0;
 pub const CHIP_GAP: f32 = 8.0;
 
-pub const ROW_LABEL_SIZE: f32 = 10.5;
+pub const ROW_LABEL_SIZE: f32 = 11.5;
+/// Letter spacing of row labels, in em.
+pub const ROW_LABEL_SPACING: f32 = 0.08;
 pub const ROW_VALUE_SIZE: f32 = 13.0;
 pub const ROW_H: f32 = 31.0;
 /// Widest the Tools and Setup lists grow.

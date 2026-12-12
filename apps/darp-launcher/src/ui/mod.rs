@@ -2,11 +2,15 @@
 //!
 //! [`Model`] is everything the pages show. [`pages::layout_page`] turns it into
 //! positioned [`widgets::Widget`]s for the window's size and DPI (pure, tested);
-//! [`d2d`] draws them, over the background of [`background`].
+//! [`d2d`] draws them, over the background picture ([`picture`]), or the
+//! purple gradient of [`background`] when the picture cannot be decoded. DARP
+//! and PLAY are drawn letters ([`logo`]).
 
 pub mod background;
 pub mod d2d;
+pub mod logo;
 pub mod pages;
+pub mod picture;
 pub mod theme;
 pub mod widgets;
 
@@ -203,6 +207,16 @@ pub fn notice_text(switches: &[String], controls_ini_exists: bool) -> Option<Str
     (!shown.is_empty()).then(|| format!("Test switch on: {}", shown.join(", ")))
 }
 
+/// The notice split into its title, drawn in the display face, and the rest,
+/// in the body face: `("Test switch on:", "A=1, B=2")`. Without a `": "` it is
+/// all title.
+pub fn split_notice(text: &str) -> (&str, &str) {
+    match text.split_once(": ") {
+        Some((title, rest)) => (&text[..title.len() + 1], rest),
+        None => (text, ""),
+    }
+}
+
 /// `93978` as `93,978`.
 fn thousands(n: usize) -> String {
     let digits = n.to_string();
@@ -356,13 +370,16 @@ pub fn session_card(summary: Option<&Summary>) -> CardContent {
 }
 
 /// Debug-build command-line choices (ignored in release builds): `--scale
-/// <percent>` draws as if Windows were at that scaling, and `--demo-session
-/// clean|bad` fills the Last session card with a made-up summary.
+/// <percent>` draws as if Windows were at that scaling, `--demo-session
+/// clean|bad` fills the Last session card with a made-up summary, and
+/// `--no-picture` makes the background picture fail to decode, to show the
+/// fallback background.
 #[cfg(debug_assertions)]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DebugArgs {
     pub scale_percent: Option<u32>,
     pub demo_session: Option<DemoSession>,
+    pub no_picture: bool,
 }
 
 #[cfg(debug_assertions)]
@@ -386,6 +403,7 @@ pub fn parse_debug_args(args: impl IntoIterator<Item = String>) -> DebugArgs {
                     .and_then(|v| v.trim_end_matches('%').parse().ok())
                     .filter(|p| (50..=400).contains(p));
             }
+            "--no-picture" => out.no_picture = true,
             "--demo-session" => {
                 out.demo_session = match args.next().as_deref() {
                     Some("clean") => Some(DemoSession::Clean),
@@ -490,6 +508,15 @@ mod tests {
             notice_text(&with_other, false).as_deref(),
             Some("Test switch on: LARP_D3D12_DRED=1")
         );
+    }
+
+    #[test]
+    fn notice_title_is_split_from_the_switches() {
+        assert_eq!(
+            split_notice("Test switch on: LARP_D3D12_DRED=1, LARP_X=a: b"),
+            ("Test switch on:", "LARP_D3D12_DRED=1, LARP_X=a: b")
+        );
+        assert_eq!(split_notice("Something"), ("Something", ""));
     }
 
     #[test]
@@ -610,5 +637,12 @@ mod tests {
             Some(DemoSession::Bad)
         );
         assert_eq!(args(&["--demo-session", "maybe"]).demo_session, None);
+        assert!(!args(&["--scale", "150"]).no_picture);
+        assert!(args(&["--no-picture"]).no_picture);
+        assert!(args(&["--demo-session", "bad", "--no-picture"]).no_picture);
+        assert_eq!(
+            args(&["--demo-session", "bad", "--no-picture"]).demo_session,
+            Some(DemoSession::Bad)
+        );
     }
 }

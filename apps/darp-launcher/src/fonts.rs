@@ -1,11 +1,12 @@
-//! The Barlow faces, built into the program (`assets/fonts`, SIL Open Font
-//! License 1.1; `assets/README.md`), so no fonts folder has to sit beside it.
+//! The Barlow and Squada One faces, built into the program (`assets/fonts`,
+//! SIL Open Font License 1.1; `assets/README.md`), so no fonts folder has to
+//! sit beside it.
 
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Graphics::Gdi::{AddFontMemResourceEx, RemoveFontMemResourceEx};
 
 /// Each face's file name and its bytes.
-pub static FONT_FILES: [(&str, &[u8]); 3] = [
+pub static FONT_FILES: [(&str, &[u8]); 4] = [
     (
         "BarlowCondensed-Bold.ttf",
         include_bytes!("../assets/fonts/BarlowCondensed-Bold.ttf"),
@@ -17,6 +18,10 @@ pub static FONT_FILES: [(&str, &[u8]); 3] = [
     (
         "BarlowSemiCondensed-SemiBold.ttf",
         include_bytes!("../assets/fonts/BarlowSemiCondensed-SemiBold.ttf"),
+    ),
+    (
+        "SquadaOne-Regular.ttf",
+        include_bytes!("../assets/fonts/SquadaOne-Regular.ttf"),
     ),
 ];
 
@@ -64,6 +69,9 @@ mod tests {
 
     #[test]
     fn fonts_are_embedded_truetype() {
+        let names: Vec<&str> = FONT_FILES.iter().map(|f| f.0).collect();
+        assert!(names.contains(&"SquadaOne-Regular.ttf"), "{names:?}");
+        assert_eq!(FONT_FILES.len(), 4);
         for (name, bytes) in FONT_FILES {
             assert!(!bytes.is_empty(), "{name} is empty");
             assert_eq!(

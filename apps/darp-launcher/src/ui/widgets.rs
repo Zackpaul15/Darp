@@ -28,7 +28,7 @@ pub enum WidgetId {
 /// The styles of plain text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TextStyle {
-    /// DARP, with its glow.
+    /// DARP, in the drawn letters.
     Title,
     Version,
     /// The line under Play.
@@ -124,9 +124,30 @@ fn tone_color(tone: Tone) -> Rgba {
     }
 }
 
-/// Paints `widgets`: the column backdrop, the glass boxes' soft shadows and
-/// the glows of DARP and Play under everything else, then every widget.
-pub fn draw_all(p: &Painter, widgets: &[Widget]) {
+/// The widgets [`draw_backdrop`] paints something for, with their
+/// rectangles: the column, the glass boxes (their shadows) and an enabled
+/// Play button (its glow). The backdrop is drawn again only when these, the
+/// size or the unit change.
+pub fn backdrop_parts(widgets: &[Widget]) -> Vec<(WidgetId, RectF)> {
+    widgets
+        .iter()
+        .filter(|w| {
+            matches!(
+                w.kind,
+                WidgetKind::Panel
+                    | WidgetKind::Card(_)
+                    | WidgetKind::InfoList(_)
+                    | WidgetKind::PlayButton { enabled: true }
+            )
+        })
+        .map(|w| (w.id, w.rect))
+        .collect()
+}
+
+/// What lies under the widgets and changes only with the layout: the column
+/// backdrop, the glass boxes' soft shadows and Play's glow (DARP has no glow;
+/// its letters carry their own outline and shadow).
+pub fn draw_backdrop(p: &Painter, widgets: &[Widget]) {
     let u = p.u;
     for w in widgets.iter().filter(|w| w.kind == WidgetKind::Panel) {
         draw_panel(p, w.rect);
@@ -145,23 +166,17 @@ pub fn draw_all(p: &Painter, widgets: &[Widget]) {
         });
     }
     for w in widgets {
-        match &w.kind {
-            WidgetKind::Text {
-                text,
-                style: TextStyle::Title,
-            } => {
-                let passes = [t::TITLE_GLOW_NEAR, t::TITLE_GLOW_FAR].map(|(s, c)| (s * u, c));
-                p.glow(&passes, 0.0, |q| draw_title(q, w.rect, text));
-            }
-            WidgetKind::PlayButton { enabled: true } => {
-                let passes = [t::PLAY_GLOW_NEAR, t::PLAY_GLOW_FAR].map(|(s, c)| (s * u, c));
-                p.glow(&passes, 0.0, |q| {
-                    q.fill_round(w.rect, t::GLASS_RADIUS * u, t::BODY);
-                });
-            }
-            _ => {}
+        if w.kind == (WidgetKind::PlayButton { enabled: true }) {
+            let passes = [t::PLAY_GLOW_NEAR, t::PLAY_GLOW_FAR].map(|(s, c)| (s * u, c));
+            p.glow(&passes, 0.0, |q| {
+                q.fill_round(w.rect, t::GLASS_RADIUS * u, t::BODY);
+            });
         }
     }
+}
+
+/// Paints every widget, over what [`draw_backdrop`] drew.
+pub fn draw_all(p: &Painter, widgets: &[Widget]) {
     for w in widgets {
         draw(p, w);
     }
@@ -174,17 +189,19 @@ fn draw(p: &Painter, w: &Widget) {
         WidgetKind::Panel => {}
         WidgetKind::Text { text, style } => match style {
             TextStyle::Title => draw_title(p, r, text),
-            TextStyle::Version => p.text(
+            TextStyle::Version => p.text_shadowed(
                 text,
                 r,
                 Style::new(Font::Body, t::VERSION_SIZE * u),
                 t::MUTED,
+                t::TEXT_SHADOW,
             ),
-            TextStyle::Status => p.text(
+            TextStyle::Status => p.text_shadowed(
                 text,
                 r,
                 Style::new(Font::Body, t::STATUS_SIZE * u).align(Align::Center),
                 t::BODY,
+                t::TEXT_SHADOW,
             ),
         },
         WidgetKind::Tab { page, selected } => draw_tab(p, r, *page, *selected),
@@ -208,13 +225,17 @@ fn draw_panel(p: &Painter, r: RectF) {
     p.fill_rect(RectF::new(r.right() - p.px, r.y, p.px, r.h), t::COLUMN_EDGE);
 }
 
+/// DARP in the drawn letters at the left of `r`; in the display face if the
+/// letters could not be made.
 fn draw_title(p: &Painter, r: RectF, text: &str) {
-    p.text(
-        text,
-        r,
-        Style::new(Font::Display, t::TITLE_SIZE * p.u).spaced(0.04),
-        t::BODY,
-    );
+    if !p.logo(text, r, false, t::LOGO_FILL) {
+        p.text(
+            text,
+            r,
+            Style::new(Font::Display, t::TITLE_SIZE * p.u).spaced(0.04),
+            t::BODY,
+        );
+    }
 }
 
 fn draw_tab(p: &Painter, r: RectF, page: PageId, selected: bool) {
@@ -231,7 +252,7 @@ fn draw_tab(p: &Painter, r: RectF, page: PageId, selected: bool) {
     p.text(
         page.label(),
         RectF::new(x, r.y, (r.right() - pad - x).max(0.0), r.h),
-        Style::new(Font::Body, t::TAB_SIZE * u),
+        Style::new(Font::Display, t::TAB_SIZE * u),
         ink,
     );
 }
@@ -285,11 +306,17 @@ fn draw_icon(p: &Painter, page: PageId, b: RectF, c: Rgba) {
     }
 }
 
+/// The amber pill: a warning sign, the notice's title in the display face
+/// and the rest of it in the body face (`split_notice`).
 fn draw_notice(p: &Painter, r: RectF, text: &str) {
     let u = p.u;
-    let size = t::NOTICE_SIZE * u;
+    let (title, body) = super::split_notice(text);
+    let title_style = Style::new(Font::Display, t::NOTICE_TITLE_SIZE * u);
+    let body_style = Style::new(Font::Body, t::NOTICE_SIZE * u);
     let (pad, icon, gap) = (10.0 * u, 12.0 * u, 6.0 * u);
-    let text_w = p.measure(text, Style::new(Font::Body, size));
+    let title_w = p.measure(title, title_style);
+    let space = if body.is_empty() { 0.0 } else { 5.0 * u };
+    let text_w = title_w + space + p.measure(body, body_style);
     let pill = RectF::new(
         r.x,
         r.y,
@@ -311,10 +338,19 @@ fn draw_notice(p: &Painter, r: RectF, text: &str) {
     p.line(at(0.5, 0.36), at(0.5, 0.62), t::WARN, width);
     p.line(at(0.5, 0.72), at(0.5, 0.78), t::WARN, width);
     let x = b.right() + gap;
+    let end = (pill.right() - pad).max(x);
+    let title_w = title_w.min(end - x);
     p.text(
-        text,
-        RectF::new(x, pill.y, (pill.right() - pad - x).max(0.0), pill.h),
-        Style::new(Font::Body, size),
+        title,
+        RectF::new(x, pill.y, title_w + p.px, pill.h),
+        title_style,
+        t::WARN,
+    );
+    let x = x + title_w + space;
+    p.text(
+        body,
+        RectF::new(x, pill.y, (end - x).max(0.0), pill.h),
+        body_style,
         t::WARN,
     );
 }
@@ -328,15 +364,21 @@ fn draw_play(p: &Painter, r: RectF, enabled: bool) {
         p.fill_round(r, radius, t::MUTED.fade(0.2));
         p.stroke_round(r, radius, t::MUTED.fade(0.4), p.px);
     }
-    let ink = if enabled { t::BODY } else { t::MUTED };
-    p.text(
-        "PLAY",
-        r,
-        Style::new(Font::Display, t::PLAY_SIZE * p.u)
-            .align(Align::Center)
-            .spaced(0.04),
-        ink,
-    );
+    // The letters' box, centred in the button; the display face when the
+    // letters could not be made.
+    let h = (t::PLAY_LETTERS_H * p.u).min(r.h);
+    let letters = RectF::new(r.x, r.y + (r.h - h) / 2.0, r.w, h);
+    let ink = if enabled { t::LOGO_FILL } else { t::MUTED };
+    if !p.logo("PLAY", letters, true, ink) {
+        p.text(
+            "PLAY",
+            r,
+            Style::new(Font::Display, t::PLAY_SIZE * p.u)
+                .align(Align::Center)
+                .spaced(0.04),
+            ink,
+        );
+    }
 }
 
 fn draw_glass(p: &Painter, r: RectF) {
@@ -357,7 +399,7 @@ fn glass_title(p: &Painter, r: RectF, title: &str, tone: Tone) -> RectF {
     p.text(
         &title.to_uppercase(),
         RectF::new(inner.x, inner.y, inner.w, t::CARD_TITLE_H * u),
-        Style::new(Font::Heading, t::CARD_TITLE_SIZE * u).spaced(0.16),
+        Style::new(Font::Display, t::CARD_TITLE_SIZE * u).spaced(t::CARD_TITLE_SPACING),
         tone_color(tone),
     );
     inner
@@ -383,14 +425,14 @@ fn draw_card(p: &Painter, r: RectF, card: &CardContent) {
         y += t::CHIP_GAP * u;
         let mut x = inner.x;
         for label in &card.buttons {
-            let w = p.measure(label, Style::new(Font::Body, t::CHIP_SIZE * u)) + 20.0 * u;
+            let w = p.measure(label, Style::new(Font::Display, t::CHIP_SIZE * u)) + 20.0 * u;
             let chip = RectF::new(x, y, w, t::CHIP_H * u);
             p.fill_round(chip, chip.h / 2.0, t::CHIP_FILL);
             p.stroke_round(chip, chip.h / 2.0, t::CHIP_EDGE, p.px);
             p.text(
                 label,
                 chip,
-                Style::new(Font::Body, t::CHIP_SIZE * u).align(Align::Center),
+                Style::new(Font::Display, t::CHIP_SIZE * u).align(Align::Center),
                 t::BODY,
             );
             x = chip.right() + t::CHIP_GAP * u;
@@ -409,13 +451,12 @@ fn draw_list(p: &Painter, r: RectF, list: &InfoList) {
     for (i, row) in list.rows.iter().take(list.visible).enumerate() {
         let h = t::ROW_H * u;
         let label = row.label.to_uppercase();
-        let label_w = p
-            .measure(&label, Style::new(Font::Heading, label_size).spaced(0.1))
-            .min(inner.w * 0.5);
+        let label_style = Style::new(Font::Display, label_size).spaced(t::ROW_LABEL_SPACING);
+        let label_w = p.measure(&label, label_style).min(inner.w * 0.5);
         p.text(
             &label,
             RectF::new(inner.x, y, label_w + p.px, h),
-            Style::new(Font::Heading, label_size).spaced(0.1),
+            label_style,
             t::MUTED,
         );
         let x = inner.x + label_w + 14.0 * u;
