@@ -360,6 +360,9 @@ fn run_and_back_up(
         .env("LARP_SHADER_REPLACE", layout.bin_dir.join("shader-replace"))
         .env("LARP_CONTROLS", input_mode)
         .env("LARP_NO_MODS", "1")
+        // Upstream v1.3.x loads an MFG Unlocker DLL it finds beside the program
+        // without being asked; LARP_NO_MODS does not gate that. Off here (INTAKE-001).
+        .env("LARP_MFG_UNLOCKER", "0")
         .env("LARP_DISPLAY_MODE", "borderless")
         .env("LARP_PIPELINE_WAIT_MS", "8")
         .env("LARP_LOG", "info")
