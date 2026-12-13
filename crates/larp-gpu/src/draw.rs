@@ -2054,6 +2054,24 @@ fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Optio
     Some(gpu)
 }
 
+/// The host address of a root constant buffer view at `address` in an
+/// upload block whose copy holds it at `gpu`, with `left` bytes of the
+/// block from there: `gpu` if on 256 bytes, as a constant buffer view must
+/// be; else a copy of its own in the list's scratch memory (on 256 bytes),
+/// filled from the block when the list is submitted, as [`root_view`] does
+/// for title memory. Before, such a view was looked up as title memory,
+/// which could make a window of copies over the layer's own memory.
+/// shortcut: 64 KiB at most, cut at the block's end, as root views are.
+fn upload_cbv(list: &HostList, address: u64, gpu: u64, left: u64) -> Option<u64> {
+    if gpu % 256 == 0 {
+        return Some(gpu);
+    }
+    let len = left.min(1 << 16);
+    let (gpu, to) = list.scratch(len)?;
+    list.defer_fill(to, address as *const u8, len as usize, crate::host::StepFrom::FillRoot);
+    Some(gpu)
+}
+
 /// The user-data dword `USER_VIEW_BIAS` of the root view at `slot` of
 /// `roots`: the bytes it begins past 16 in the host copy `find` gives for
 /// its address (`State::root_uav`, `State::root_srv`), or in a block
@@ -3746,12 +3764,15 @@ impl State {
                         continue;
                     }
                     // A constant buffer view inside a block the list handed
-                    // out: the block's bytes (on 256 bytes of it only).
-                    let block = self
-                        .upload_view(list, address)
-                        .map(|(_, _, gpu, _)| gpu)
-                        .filter(|gpu| gpu % 256 == 0);
-                    let found = block.or_else(|| root_view(list, &mut self.memo, address, size));
+                    // out: the block's bytes ([`upload_cbv`]). The block is
+                    // ours, not title memory: no look-up of title memory
+                    // there (STAB-005 D-10).
+                    let in_block = self.upload_blocks.iter().any(|b| b.start <= address && address - b.start < b.len);
+                    let found = if in_block {
+                        self.upload_view(list, address).and_then(|(_, _, gpu, left)| upload_cbv(list, address, gpu, left))
+                    } else {
+                        root_view(list, &mut self.memo, address, size)
+                    };
                     if found.is_none() {
                         once!(
                             address = format_args!("{address:#x}"),
@@ -8331,6 +8352,18 @@ mod tests {
         );
         // A well-formed draw keeps passing: no behavior change in range.
         assert!(vertices_fit(100, 300, 16, 6400));
+    }
+
+    /// STAB-005 D-10: a root constant buffer view in an upload block on 256
+    /// bytes of the block's copy is bound there, with nothing recorded or
+    /// looked up (one off 256 bytes takes a scratch copy filled from the
+    /// block, which needs a host and is not run here).
+    #[test]
+    fn an_upload_block_cbv_on_256_bytes_is_bound_in_the_blocks_copy() {
+        let (list, log) = crate::host::pix_test_support::mock_host_list();
+        assert_eq!(upload_cbv(&list, 0x1234_5600, 0x8000_0100, 0x400), Some(0x8000_0100));
+        assert!(log.ops.lock().unwrap().is_empty(), "nothing recorded");
+        assert!(log.failures.lock().unwrap().is_empty());
     }
 
     /// STAB-005 D-6: a line loop is sent as a line strip (D3D 3), a
