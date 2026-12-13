@@ -11087,6 +11087,11 @@ impl Host {
     fn execute_on_present_queue(&self, copy: &HostList, wait_done: bool) -> u64 {
         let v1 = self.present_fence_value.fetch_add(1, Ordering::AcqRel) + 1;
         let v2 = self.present_fence_value.fetch_add(1, Ordering::AcqRel) + 1;
+        // No title submission between the graphics queue's signal of `v1`
+        // and its wait for `v2`: one sent there would run beside the copy,
+        // not after it (STAB-005 GP-B5). Nothing below blocks, so the lock
+        // is held only while the five calls are queued.
+        let submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: closed list, our graphics and present queues, and internal fence.
         unsafe {
             if self.queues[crate::queues::GRAPHICS].Signal(&self.present_fence, v1).is_ok()
@@ -11103,6 +11108,7 @@ impl Host {
                 queue_waits::noted(self, queue_waits::Waiter::Graphics, &self.present_fence, "the present copy's fence", v2);
             }
         }
+        drop(submitted);
         if wait_done {
             let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
             // SAFETY: our internal fence.
