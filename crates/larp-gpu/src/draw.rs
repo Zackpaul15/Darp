@@ -2063,7 +2063,7 @@ fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Optio
 /// which could make a window of copies over the layer's own memory.
 /// shortcut: 64 KiB at most, cut at the block's end, as root views are.
 fn upload_cbv(list: &HostList, address: u64, gpu: u64, left: u64) -> Option<u64> {
-    if gpu % 256 == 0 {
+    if gpu.is_multiple_of(256) {
         return Some(gpu);
     }
     let len = left.min(1 << 16);
