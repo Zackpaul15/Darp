@@ -17747,8 +17747,10 @@ impl Host {
             self.drain_present_queue();
             crate::slfg::resizing();
             // Not the window shown in any more: until a swap chain is made
-            // for another, the helpers that read it find none.
+            // for another, the helpers that read it find none, and how it
+            // was before it went borderless is no one's (STAB-005 H-9).
             SHOWN_IN.store(0, Ordering::Release);
+            *WINDOWED.lock().unwrap_or_else(|e| e.into_inner()) = None;
             *presenter = None;
         }
         if presenter.is_none() {
@@ -19386,14 +19388,9 @@ pub fn set_borderless(on: bool) -> bool {
 }
 
 pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
-    if message == WM_APP_BORDERLESS {
-        if WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
-            switch_borderless(HWND(hwnd));
-        }
-        return true;
-    }
-    if message == WM_APP_WINDOWED {
-        if WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+    if message == WM_APP_BORDERLESS || message == WM_APP_WINDOWED {
+        let kept = WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|w| w.hwnd);
+        if posted_switch_wanted(message == WM_APP_BORDERLESS, kept, hwnd as usize) {
             switch_borderless(HWND(hwnd));
         }
         return true;
@@ -19445,6 +19442,17 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
         report_key_switch(ON_ALT_ENTER.get());
     }
     true
+}
+
+/// Whether a posted switch (`borderless`: to borderless, else back to how
+/// the window was) has anything to do in window `hwnd`, which is borderless
+/// only if the kept record (`kept`, its window) is its own. A record of
+/// another window, one the title replaced (#1325), says nothing about this
+/// one (STAB-005 H-9: before, it blocked the switch to borderless and
+/// turned the way back into one).
+fn posted_switch_wanted(borderless: bool, kept: Option<usize>, hwnd: usize) -> bool {
+    let is_borderless = kept == Some(hwnd);
+    borderless != is_borderless
 }
 
 /// Gives `switched` what the window is after the key's switch: borderless
@@ -19613,6 +19621,22 @@ mod alt_enter_tests {
     /// The callback gets the mode the window ended in: borderless after a
     /// switch to it, windowed after the way back, the unchanged mode after a
     /// switch that could not be made, and nothing is called without one.
+    /// A posted switch acts on the window it is posted to, whatever record
+    /// another (replaced) window left.
+    #[test]
+    fn posted_switches_look_at_their_own_window() {
+        use super::posted_switch_wanted;
+        // No record: windowed; borderless is wanted, windowed is not.
+        assert!(posted_switch_wanted(true, None, 2));
+        assert!(!posted_switch_wanted(false, None, 2));
+        // This window's record: borderless; the way back is wanted.
+        assert!(!posted_switch_wanted(true, Some(2), 2));
+        assert!(posted_switch_wanted(false, Some(2), 2));
+        // A replaced window's record: this one is windowed.
+        assert!(posted_switch_wanted(true, Some(1), 2), "borderless is not blocked by another window's record");
+        assert!(!posted_switch_wanted(false, Some(1), 2), "windowed does not make this window borderless");
+    }
+
     #[test]
     fn the_key_switch_reports_the_resulting_mode() {
         let switched: fn(bool) = record;
