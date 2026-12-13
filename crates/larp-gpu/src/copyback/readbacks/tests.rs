@@ -586,3 +586,30 @@ fn a_landing_not_written_whole_is_not_taken_as_landed() {
     assert!(EVER[NOT_WRITTEN].load(Relaxed) > not_written);
     assert_eq!(rb.seq.load(Relaxed) % 2, 0, "the landing is ended either way");
 }
+
+#[test]
+fn a_release_waits_for_a_landing_without_holding_the_objects() {
+    let buf = vec![0x55u8; 256];
+    let start = buf.as_ptr() as usize;
+    created(start, buf.len(), true);
+    let rb = at(start).expect("the object just made");
+    // A landing under way holds `alive`.
+    let landing = rb.lock_alive();
+    let releasing = std::thread::spawn(move || released(start));
+    // The release has taken the object out of the map and waits for the
+    // landing; meanwhile the map must stay readable (every lock's `at`).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if let Ok(map) = OBJECTS.try_read()
+            && !map.contains_key(&start)
+        {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "the map stayed locked while the release waited");
+        std::thread::yield_now();
+    }
+    assert!(*landing, "not let go while the landing writes");
+    drop(landing);
+    assert!(releasing.join().unwrap());
+    assert!(!*rb.lock_alive());
+}

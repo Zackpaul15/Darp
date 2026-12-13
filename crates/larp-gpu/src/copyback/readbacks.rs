@@ -324,15 +324,15 @@ pub(crate) fn created(start: usize, len: usize, coherent: bool) {
     let end = start + len;
     let mut map = objects_mut();
     let over: Vec<usize> = map.range(..end).rev().take_while(|(s, r)| *s + r.len > start).map(|(s, _)| *s).collect();
-    for s in over {
-        if let Some(old) = map.remove(&s) {
-            *old.lock_alive() = false;
-            add(OVER, 1);
-        }
-    }
+    let over: Vec<Arc<Readback>> = over.into_iter().filter_map(|s| map.remove(&s)).collect();
     map.insert(start, rb);
     ANY.store(true, Ordering::Release);
     drop(map);
+    // Let go with the map's lock let go, as in [`released`].
+    for old in over {
+        *old.lock_alive() = false;
+        add(OVER, 1);
+    }
     add(MADE + usize::from(coherent), 1);
     add(MADE_BYTES + usize::from(coherent), len as u64);
     tracing::debug!(
@@ -363,8 +363,9 @@ pub(crate) fn released(start: usize) -> bool {
     if !ANY.load(Ordering::Acquire) {
         return false;
     }
-    let mut map = objects_mut();
-    let Some(rb) = map.remove(&start) else { return false };
+    let Some(rb) = objects_mut().remove(&start) else { return false };
+    // With the map's lock let go: a landing under way holds `alive` for
+    // its writes and hash, and every lock's `at` would wait behind it.
     *rb.lock_alive() = false;
     add(RELEASED, 1);
     true
