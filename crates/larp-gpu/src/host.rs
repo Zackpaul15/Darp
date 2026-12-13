@@ -4164,6 +4164,21 @@ fn record_plane_pass(
     }
 }
 
+/// Whether a barrier's range `sub` names every subresource: an index of all
+/// ones with no mip count, whatever the other fields hold, which D3D12 does
+/// not read then (as `crate::barriers` reads it; STAB-005 H-11).
+fn names_whole(sub: [u32; 6]) -> bool {
+    sub[1] == 0 && sub[0] == crate::barriers::WHOLE[0]
+}
+
+#[test]
+fn a_range_of_all_subresources_is_whole_whatever_else_it_holds() {
+    assert!(names_whole(crate::barriers::WHOLE));
+    assert!(names_whole([u32::MAX, 0, 3, 1, 0, 1]));
+    assert!(!names_whole([0, 0, 0, 0, 0, 0]), "subresource 0 alone");
+    assert!(!names_whole([u32::MAX, 1, 0, 1, 0, 1]), "a mip range");
+}
+
 /// Records into `list` the copy of the subresources `sub` (a barrier's
 /// range) of depth texture `depth` into its colour twin (`colour`) or of
 /// the twin's into the depth texture, each side where a copy may read or
@@ -4177,8 +4192,21 @@ fn record_twin_copy(
     sub: [u32; 6],
     colour: bool,
 ) {
-    let whole = sub == crate::barriers::WHOLE;
+    let whole = names_whole(sub);
     let [mips, slices, _] = depth.shape();
+    // A single subresource past the texture's names nothing to copy.
+    if !whole && sub[1] == 0 && sub[0] >= mips.saturating_mul(slices) {
+        static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !ONCE.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                index = sub[0],
+                mips,
+                slices,
+                "title barriers: one names a subresource past a depth texture's; its twin is not copied (said once)"
+            );
+        }
+        return;
+    }
     let depth = &depth.texture;
     let (from, to) = if colour {
         (depth, &twin.colour.texture)
@@ -4211,8 +4239,8 @@ fn record_twin_copy(
             } else if sub[1] == 0 {
                 list.CopyTextureRegion(&subresource(to, sub[0]), 0, 0, 0, &subresource(from, sub[0]), None);
             } else {
-                for slice in sub[2]..(sub[2] + sub[3]).min(slices) {
-                    for mip in sub[0]..(sub[0] + sub[1]).min(mips) {
+                for slice in sub[2]..sub[2].saturating_add(sub[3]).min(slices) {
+                    for mip in sub[0]..sub[0].saturating_add(sub[1]).min(mips) {
                         let index = mip + slice * mips;
                         list.CopyTextureRegion(&subresource(to, index), 0, 0, 0, &subresource(from, index), None);
                     }
@@ -12677,7 +12705,7 @@ impl HostList {
         const UNORDERED_ACCESS: u32 = 0x8;
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
-        if twin.through.is_some() && sub != crate::barriers::WHOLE {
+        if twin.through.is_some() && !names_whole(sub) {
             #[cfg(feature = "diagnostics")]
             crate::barriers::stats::add(crate::barriers::stats::TWINS_NOT, 1);
             static SAID: std::sync::Once = std::sync::Once::new();
