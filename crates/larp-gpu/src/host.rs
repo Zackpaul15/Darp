@@ -204,6 +204,30 @@ fn retire_gate_depth() -> usize {
     retire_gate_count(REGISTERING.load(Ordering::SeqCst)) as usize
 }
 
+/// Submitters spinning in [`enter_submit_guard`] because the idle retire gate is held. While it
+/// is non-zero, [`try_enter_idle_retire_gate`] admits no new holder (callers take the
+/// [`SUBMIT_WINDOW`] path instead), so the gate drains to 0 once the holders already inside
+/// finish their drops, and the waiting submitters get in. Without it, title threads whose idle
+/// drops overlap could keep the gate above 0 indefinitely and starve `submit` / `execute_own`.
+static SUBMIT_WAITING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Panic-safe RAII guard holding one unit of [`SUBMIT_WAITING`] while a submitter waits for the
+/// idle retire gate in [`enter_submit_guard`].
+struct SubmitWaitingGuard;
+
+impl SubmitWaitingGuard {
+    fn enter() -> Self {
+        SUBMIT_WAITING.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for SubmitWaitingGuard {
+    fn drop(&mut self) {
+        SUBMIT_WAITING.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Panic-safe RAII guard holding one unit of [`RETIRE_GATE_ONE`] in [`REGISTERING`]
 /// until the inline idle `drop(object)` has finished.
 struct IdleRetireGateGuard;
@@ -226,6 +250,11 @@ impl Drop for IdleRetireGateGuard {
 /// - While `retire_gate_count > 0`, no new submitter can pass [`enter_submit_guard`]'s gate CAS,
 ///   so [`STARTED`] cannot advance and no new submission can begin using host resources until
 ///   [`IdleRetireGateGuard`] drops strictly after `drop(object)` completes.
+///
+/// Liveness: once a submitter waiting on the gate has raised [`SUBMIT_WAITING`], every later
+/// call here returns `None` (including re-entrant calls from inside a holder's drop), so only
+/// calls that read [`SUBMIT_WAITING`] as 0 before that can still enter: at most one per thread
+/// already inside this function. The gate count then falls to 0 when their drops finish.
 #[inline]
 fn try_enter_idle_retire_gate() -> Option<IdleRetireGateGuard> {
     if STARTED.load(Ordering::SeqCst) > FINISHED.load(Ordering::SeqCst) {
@@ -234,6 +263,9 @@ fn try_enter_idle_retire_gate() -> Option<IdleRetireGateGuard> {
     let guard = loop {
         let cur = REGISTERING.load(Ordering::SeqCst);
         if reg_count(cur) != 0 || retire_gate_count(cur) >= RETIRE_GATE_MAX {
+            return None;
+        }
+        if SUBMIT_WAITING.load(Ordering::SeqCst) != 0 {
             return None;
         }
         #[cfg(test)]
@@ -418,9 +450,14 @@ fn run_retire_after_zero_reg_hook() {
 
 fn enter_submit_guard() -> ActiveGuard {
     let mut spins = 0u32;
+    // Raised only once the gate is seen held, so an uncontended entry costs nothing more.
+    let mut waiting: Option<SubmitWaitingGuard> = None;
     let token = loop {
         let cur = REGISTERING.load(Ordering::SeqCst);
         if retire_gate_count(cur) != 0 || reg_count(cur) >= REG_COUNT_MAX {
+            if retire_gate_count(cur) != 0 && waiting.is_none() {
+                waiting = Some(SubmitWaitingGuard::enter());
+            }
             #[cfg(test)]
             if retire_gate_count(cur) != 0 {
                 run_enter_submit_guard_hook(GuardHookStage::BlockedOnRetireGate);
@@ -442,6 +479,8 @@ fn enter_submit_guard() -> ActiveGuard {
         }
         std::hint::spin_loop();
     };
+    // Registered: `reg_count != 0` now keeps new gate holders out by itself.
+    drop(waiting);
     let guard = ActiveGuard { token: Some(token) };
     #[cfg(test)]
     run_enter_submit_guard_hook(GuardHookStage::BeforeLock);
@@ -14245,11 +14284,15 @@ impl Batch {
         if let Some(moved) = self.refreshes.get(at) {
             self.index.insert(std::sync::Arc::as_ptr(&moved.shadow) as usize, at);
         }
-        Self::update(gathered);
+        PREPARING[0].fetch_add(Self::update(gathered), Ordering::Relaxed);
     }
 
-    /// Brings what was gathered for a copy up to date, timed.
-    fn update(gathered: Gathered) {
+    /// Brings what was gathered for a copy up to date, timed: returns the
+    /// microseconds it took, for the caller to count in `PREPARING[0]` (the
+    /// wide run counts its wall time instead). The bytes copied are counted
+    /// here.
+    fn update(gathered: Gathered) -> u64 {
+        let mut took = 0u64;
         let Gathered { shadow, from, to, .. } = &gathered;
         // (Plain refreshes there were: `from` is their lowest address.)
         if from <= to {
@@ -14269,7 +14312,7 @@ impl Batch {
             }
             #[cfg(feature = "diagnostics")]
             crate::copystat::range(*from, to - from, us, 0);
-            PREPARING[0].fetch_add(us, Ordering::Relaxed);
+            took += us;
             PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
         }
         if !gathered.exact.is_empty() {
@@ -14286,9 +14329,10 @@ impl Batch {
                 let high = gathered.exact.iter().map(|r| r.1).max().unwrap_or(0);
                 crate::askwhy::end(shadow, low, high, &gathered.exact_members, crate::askwhy::Unit::Exact);
             }
-            PREPARING[0].fetch_add(us, Ordering::Relaxed);
+            took += us;
             PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
         }
+        took
     }
 
     /// Before a step that writes title memory: pending refreshes are done
@@ -14322,9 +14366,12 @@ impl Batch {
         if self.refreshes.len() >= WIDE_FROM {
             // Each copy on its own, several at a time: a copy's refresh
             // writes that copy and reads title memory, nothing of another's.
-            // The time counted is the time it took, not the threads' sum.
+            // The time counted is the time it took, not the threads' sum:
+            // the jobs' own times stay out of `PREPARING[0]`, and the wall
+            // time is added once after the run (no subtraction, so the
+            // `Meter`'s per-second `swap(0)` or another thread's adds
+            // cannot make it wrap).
             let started = std::time::Instant::now();
-            let before = PREPARING[0].load(Ordering::Relaxed);
             // Diagnostics ([`WIDE_REFRESH`]): each job's time, the longest,
             // and the submitting thread's own share.
             let me = std::thread::current().id();
@@ -14337,7 +14384,7 @@ impl Batch {
                     let times = times.clone();
                     Box::new(move || {
                         let at = std::time::Instant::now();
-                        Self::update(gathered);
+                        let _ = Self::update(gathered);
                         let us = at.elapsed().as_micros() as u64;
                         times[0].fetch_add(us, Ordering::Relaxed);
                         times[1].fetch_max(us, Ordering::Relaxed);
@@ -14355,11 +14402,10 @@ impl Batch {
             {
                 WIDE_REFRESH[i].fetch_add(v, Ordering::Relaxed);
             }
-            let summed = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before);
-            PREPARING[0].fetch_sub(summed.saturating_sub(started.elapsed().as_micros() as u64), Ordering::Relaxed);
+            PREPARING[0].fetch_add(wall, Ordering::Relaxed);
         } else {
             for gathered in self.refreshes.drain(..) {
-                Self::update(gathered);
+                PREPARING[0].fetch_add(Self::update(gathered), Ordering::Relaxed);
             }
         }
         if ahead {
@@ -16690,6 +16736,7 @@ mod execute_own_retirement_tests {
             let prev_started = STARTED.swap(started, Ordering::SeqCst);
             let prev_finished = FINISHED.swap(finished, Ordering::SeqCst);
             let prev_registering = REGISTERING.swap(0, Ordering::SeqCst);
+            SUBMIT_WAITING.store(0, Ordering::SeqCst);
             let retired_contiguous = {
                 let mut win = SUBMIT_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
                 let prev = win.retired_contiguous;
@@ -17640,6 +17687,179 @@ mod execute_own_retirement_tests {
         assert_eq!(guard.advance_started(), 341);
         FINISHED.store(341, Ordering::SeqCst);
         bury(341);
+        assert_eq!(retire_gate_depth(), 0);
+        assert_eq!(registering_count(), 0);
+    }
+
+    /// STAB-005 H-7: a submitter waiting on the idle retire gate stops new holders, so the gate
+    /// drains; refused retires (outside and re-entrant) take the window path and still drop.
+    #[test]
+    fn waiting_submitter_closes_idle_retire_gate_to_new_holders() {
+        struct HoldInDrop {
+            in_drop: Arc<Barrier>,
+            release: Arc<Barrier>,
+            nested: Arc<AtomicBool>,
+        }
+
+        impl Drop for HoldInDrop {
+            fn drop(&mut self) {
+                assert_eq!(retire_gate_depth(), 1);
+                self.in_drop.wait();
+                self.release.wait();
+                // The submitter still waits: a re-entrant retire is not let in to the gate.
+                retire(FlagOnDrop(Arc::clone(&self.nested)));
+                assert!(self.nested.load(Ordering::SeqCst));
+                assert_eq!(retire_gate_depth(), 1);
+            }
+        }
+
+        let _state = StateGuard::enter(350, 350);
+        let in_drop = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let nested = Arc::new(AtomicBool::new(false));
+        let blocked_on_gate = Arc::new(AtomicBool::new(false));
+
+        let retirer = {
+            let item = HoldInDrop {
+                in_drop: Arc::clone(&in_drop),
+                release: Arc::clone(&release),
+                nested: Arc::clone(&nested),
+            };
+            std::thread::spawn(move || retire(item))
+        };
+        in_drop.wait();
+        assert_eq!(retire_gate_depth(), 1);
+
+        let submitter = {
+            let blocked_on_gate = Arc::clone(&blocked_on_gate);
+            std::thread::spawn(move || {
+                ENTER_SUBMIT_GUARD_HOOK.with(|slot| {
+                    slot.set(Some((
+                        GuardHookStage::BlockedOnRetireGate,
+                        Box::new(move || blocked_on_gate.store(true, Ordering::SeqCst)),
+                    )));
+                });
+                let guard = enter_submit_guard();
+                assert_eq!(retire_gate_depth(), 0);
+                assert_eq!(guard.advance_started(), 351);
+            })
+        };
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !blocked_on_gate.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "timed out waiting for submitter to reach retire gate");
+            std::thread::yield_now();
+        }
+        assert_eq!(SUBMIT_WAITING.load(Ordering::SeqCst), 1);
+
+        // No new holder while the submitter waits.
+        assert!(try_enter_idle_retire_gate().is_none());
+        assert_eq!(retire_gate_depth(), 1);
+
+        // Refused retires still drop at once through the window path (nothing registered,
+        // `STARTED <= FINISHED`), without touching the gate.
+        let outside = Arc::new(AtomicBool::new(false));
+        retire(FlagOnDrop(Arc::clone(&outside)));
+        assert!(outside.load(Ordering::SeqCst));
+        let outside_release = Arc::new(AtomicBool::new(false));
+        retire_release(64, FlagOnDrop(Arc::clone(&outside_release)));
+        assert!(wait_for_flag(&outside_release));
+        assert_eq!(retire_gate_depth(), 1);
+        assert_eq!(registering_count(), 0);
+
+        release.wait();
+        retirer.join().unwrap();
+        submitter.join().unwrap();
+        assert!(nested.load(Ordering::SeqCst));
+
+        assert_eq!(SUBMIT_WAITING.load(Ordering::SeqCst), 0);
+        assert_eq!(retire_gate_depth(), 0);
+        assert_eq!(registering_count(), 0);
+        assert_eq!(STARTED.load(Ordering::SeqCst), 351);
+
+        // The gate is open again once nobody waits.
+        FINISHED.store(351, Ordering::SeqCst);
+        bury(351);
+        assert!(try_enter_idle_retire_gate().is_some());
+        assert_eq!(retire_gate_depth(), 0);
+        assert_eq!(retired_waiting(), 0);
+    }
+
+    /// STAB-005 H-7: retirers whose idle drops keep overlapping cannot hold a submitter off
+    /// indefinitely. A watchdog stops the retirers if the submitter starves, so the test fails
+    /// instead of hanging.
+    #[test]
+    fn overlapping_idle_retires_do_not_starve_submitter() {
+        struct Busy;
+        impl Drop for Busy {
+            fn drop(&mut self) {
+                let until = Instant::now() + Duration::from_micros(200);
+                while Instant::now() < until {
+                    std::hint::spin_loop();
+                }
+            }
+        }
+
+        const SUBMITS: u64 = 50;
+        let _state = StateGuard::enter(400, 400);
+        let stop = Arc::new(AtomicBool::new(false));
+        let gate_seen = Arc::new(AtomicBool::new(false));
+        let retirers: Vec<_> = (0..4u64)
+            .map(|i| {
+                let stop = Arc::clone(&stop);
+                let gate_seen = Arc::clone(&gate_seen);
+                std::thread::spawn(move || {
+                    let mut n = 0u64;
+                    while !stop.load(Ordering::SeqCst) {
+                        if retire_gate_depth() != 0 {
+                            gate_seen.store(true, Ordering::SeqCst);
+                        }
+                        if (n + i) & 1 == 0 {
+                            retire(Busy);
+                        } else {
+                            retire_release(32, Busy);
+                        }
+                        n += 1;
+                    }
+                })
+            })
+            .collect();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !gate_seen.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+
+        let done = Arc::new(AtomicBool::new(false));
+        let submitter = {
+            let done = Arc::clone(&done);
+            std::thread::spawn(move || {
+                for _ in 0..SUBMITS {
+                    let number = enter_submit_guard().advance_started();
+                    FINISHED.store(number, Ordering::SeqCst);
+                    bury(number);
+                }
+                done.store(true, Ordering::SeqCst);
+            })
+        };
+
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !done.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let starved = !done.load(Ordering::SeqCst);
+        stop.store(true, Ordering::SeqCst);
+        for r in retirers {
+            r.join().unwrap();
+        }
+        submitter.join().unwrap();
+        assert!(!starved, "submitter starved by overlapping idle retires");
+
+        let final_started = STARTED.load(Ordering::SeqCst);
+        assert_eq!(final_started, 400 + SUBMITS);
+        FINISHED.store(final_started, Ordering::SeqCst);
+        bury(final_started);
+        assert_eq!(SUBMIT_WAITING.load(Ordering::SeqCst), 0);
         assert_eq!(retire_gate_depth(), 0);
         assert_eq!(registering_count(), 0);
     }
