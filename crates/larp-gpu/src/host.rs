@@ -3661,8 +3661,9 @@ pub(crate) struct HostList {
     prelude: OnceLock<Option<ID3D12GraphicsCommandList>>,
     /// For `crate::copyback`: the list that runs behind the submission
     /// this list ends, copying the textures read through readback buffers
-    /// that it wrote, made when it is first needed.
-    behind: OnceLock<Option<ID3D12GraphicsCommandList>>,
+    /// that it wrote, made when it is first needed (kept once made,
+    /// [`made_once`]: a failure is tried again).
+    behind: OnceLock<ID3D12GraphicsCommandList>,
     /// The leases of the allocators the list, its prelude and its list
     /// behind were last recorded from ([`LEASE_LIST`], [`LEASE_PRELUDE`],
     /// [`LEASE_BEHIND`]), held until that recording is done with: the list
@@ -3674,7 +3675,8 @@ pub(crate) struct HostList {
     /// The work its indirect executions may still do (`indirect`): a
     /// shader-writable word, zeroed when the list is submitted, and after
     /// it what the clamp notes about mesh records. In memory the CPU maps.
-    budget: OnceLock<Option<(ID3D12Resource, usize)>>,
+    /// Kept once made ([`made_once`]: a failure is tried again).
+    budget: OnceLock<(ID3D12Resource, usize)>,
     /// The same words in the card's own memory ([`card_budget`]), which the
     /// clamp uses instead when there is one: zeroed in the list before its
     /// first clamp, its notes copied to `budget` when the list closes.
@@ -3730,8 +3732,9 @@ pub(crate) struct HostList {
     pix_depth: std::sync::atomic::AtomicU32,
     /// With `LARP_GPU_TIMING`: a GPU timestamp before each noted command
     /// and at the end, and where they are read back.
+    /// Kept once made ([`made_once`]: a failure is tried again).
     #[cfg(feature = "diagnostics")]
-    stamps: OnceLock<Option<(ID3D12QueryHeap, ID3D12Resource)>>,
+    stamps: OnceLock<(ID3D12QueryHeap, ID3D12Resource)>,
     /// What `crate::barriers` keeps of the list's draws and barrier calls
     /// (`crate::barriers::Marks`).
     #[cfg(feature = "diagnostics")]
@@ -7932,19 +7935,54 @@ fn read_backs(list: &HostList) {
     if !readback_backs.is_empty() {
         crate::copyback::readbacks::land(readback_backs);
     }
-    for (buffer, at, [row, rows, pitch]) in &list.deferred().backs {
+    // Taken out first: the writes below take the guards' lock, not with the
+    // list's held.
+    let backs = list.deferred().backs.clone();
+    for (buffer, at, [row, rows, pitch]) in &backs {
+        let (at, row, rows, pitch) = (*at, *row, *rows, *pitch);
+        if rows == 0 {
+            continue;
+        }
         let mut data = std::ptr::null_mut();
         // SAFETY: a read-back buffer of ours, written by the list that has
-        // run; the title's destination holds every row (checked when the
-        // copy was recorded).
-        unsafe {
-            if buffer.Map(0, None, Some(&mut data)).is_ok() && !data.is_null() {
-                let from = data.cast::<u8>().cast_const();
-                for line in 0..*rows {
-                    std::ptr::copy_nonoverlapping(from.add(line * row.next_multiple_of(256)), (*at as *mut u8).add(line * pitch), *row);
-                }
-                buffer.Unmap(0, None);
+        // run.
+        if unsafe { buffer.Map(0, None, Some(&mut data)) }.is_err() || data.is_null() {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    at = format_args!("{at:#x}"),
+                    "a texture read back: its read-back buffer could not be mapped, so title memory was not written \
+                     (said once)"
+                );
+            });
+            continue;
+        }
+        let from = data.cast::<u8>().cast_const();
+        // The title's destination holds every row (checked when the copy
+        // was recorded). Written as the layer's own write into title
+        // memory (`crate::watch::our_write`: what is final there ends, the
+        // consumers of the bytes are told), each row through the kernel
+        // (`write_mapped`: a page that cannot be written is left alone).
+        let whole = crate::watch::our_write(at, pitch * (rows - 1) + row, || {
+            let mut whole = true;
+            for line in 0..rows {
+                // SAFETY: the row lies in the mapped buffer, at the host's
+                // 256-byte row pitch.
+                let src = unsafe { from.add(line * row.next_multiple_of(256)) };
+                whole &= write_mapped((at + line * pitch) as *mut u8, src, row);
             }
+            whole
+        });
+        // SAFETY: mapped above.
+        unsafe { buffer.Unmap(0, None) };
+        if !whole {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    at = format_args!("{at:#x}"),
+                    "a texture read back: a piece of title memory it goes to could not be written (said once)"
+                );
+            });
         }
     }
 }
@@ -12217,6 +12255,35 @@ impl Host {
     }
 }
 
+/// What `cell` holds, made with `make` if it holds nothing yet. A failure
+/// (`None`) is not kept: the next ask makes it again, where `get_or_init`
+/// of an `Option` would keep the `None` for the cell's life (a host list's
+/// is pooled, so for the run). Made on two threads at once, the first kept
+/// stands and the other is dropped.
+fn made_once<T>(cell: &OnceLock<T>, make: impl FnOnce() -> Option<T>) -> Option<&T> {
+    if let Some(made) = cell.get() {
+        return Some(made);
+    }
+    let _ = cell.set(make()?);
+    cell.get()
+}
+
+#[cfg(test)]
+mod made_once_tests {
+    use super::made_once;
+    use std::sync::OnceLock;
+
+    #[test]
+    fn a_failure_is_tried_again_and_a_success_kept() {
+        let cell = OnceLock::new();
+        let mut asked = 0;
+        assert_eq!(made_once(&cell, || { asked += 1; None::<u32> }), None);
+        assert_eq!(made_once(&cell, || { asked += 1; Some(7) }), Some(&7), "a failure must not be kept");
+        assert_eq!(made_once(&cell, || { asked += 1; Some(9) }), Some(&7), "a success is kept");
+        assert_eq!(asked, 2);
+    }
+}
+
 impl HostList {
     /// The timestamp heap and its read-back buffer (diagnostics, timing on).
     #[cfg(feature = "diagnostics")]
@@ -12224,45 +12291,43 @@ impl HostList {
         if !timing_on() {
             return None;
         }
-        self.stamps
-            .get_or_init(|| {
-                let device = &host()?.device;
-                let mut heap: Option<ID3D12QueryHeap> = None;
-                let mut back: Option<ID3D12Resource> = None;
-                let readback = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
-                let desc = D3D12_RESOURCE_DESC {
-                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-                    Width: u64::from(STAMPS) * 8,
-                    Height: 1,
-                    DepthOrArraySize: 1,
-                    MipLevels: 1,
-                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-                    ..Default::default()
-                };
-                // SAFETY: plain object creation.
-                unsafe {
-                    device
-                        .CreateQueryHeap(
-                            &D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: STAMPS, NodeMask: 0 },
-                            &mut heap,
-                        )
-                        .ok()?;
-                    device
-                        .CreateCommittedResource(
-                            &readback,
-                            D3D12_HEAP_FLAG_NONE,
-                            &desc,
-                            D3D12_RESOURCE_STATE_COPY_DEST,
-                            None,
-                            &mut back,
-                        )
-                        .ok()?;
-                }
-                crate::hostmem::committed(Pool::Diagnostics, &readback, back.as_ref()?);
-                Some((heap?, back?))
-            })
-            .as_ref()
+        made_once(&self.stamps, || {
+            let device = &host()?.device;
+            let mut heap: Option<ID3D12QueryHeap> = None;
+            let mut back: Option<ID3D12Resource> = None;
+            let readback = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: u64::from(STAMPS) * 8,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            // SAFETY: plain object creation.
+            unsafe {
+                device
+                    .CreateQueryHeap(
+                        &D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: STAMPS, NodeMask: 0 },
+                        &mut heap,
+                    )
+                    .ok()?;
+                device
+                    .CreateCommittedResource(
+                        &readback,
+                        D3D12_HEAP_FLAG_NONE,
+                        &desc,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        None,
+                        &mut back,
+                    )
+                    .ok()?;
+            }
+            crate::hostmem::committed(Pool::Diagnostics, &readback, back.as_ref()?);
+            Some((heap?, back?))
+        })
     }
 
     /// The noted commands that took longest on the GPU, longest first, as
@@ -13258,7 +13323,7 @@ impl HostList {
     /// As for the prelude, the list is not executing: a host list is
     /// submitted again only once its last submission has run.
     pub(crate) fn record_behind(&self, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> Option<ID3D12CommandList> {
-        let list = self.behind.get_or_init(|| host().and_then(|h| h.prelude_list())).as_ref()?;
+        let list = made_once(&self.behind, || host().and_then(|h| h.prelude_list()))?;
         // SAFETY: as above; the caller records commands on live objects.
         let recorded = unsafe {
             self.open_side(LEASE_BEHIND, list).and_then(|()| {
@@ -13425,13 +13490,10 @@ impl HostList {
     /// The host address of the list's indirect-work budget, zeroed at each
     /// submission of the list from the first use after a reset on.
     pub(crate) fn budget(&self) -> Option<u64> {
-        let (buffer, data) = self
-            .budget
-            .get_or_init(|| {
-                let (b, d) = host()?.shared_buffer(Pool::Bind, 256)?;
-                Some((b, d as usize))
-            })
-            .as_ref()?;
+        let (buffer, data) = made_once(&self.budget, || {
+            let (b, d) = host()?.shared_buffer(Pool::Bind, 256)?;
+            Some((b, d as usize))
+        })?;
         let card = self.card_budget.get_or_init(|| self.make_card_budget()).as_ref();
         let mut deferred = self.deferred();
         if !deferred.budget_zeroed {
@@ -13527,7 +13589,7 @@ impl HostList {
         if !self.deferred().budget_zeroed {
             return;
         }
-        let (Some(Some(card)), Some(Some((mapped, _)))) =
+        let (Some(Some(card)), Some((mapped, _))) =
             (self.card_budget.get(), self.budget.get())
         else {
             return;
@@ -14400,12 +14462,66 @@ fn read_pieces(src: *const u8, dst: *mut u8, len: usize, in_place: bool) {
                 if !read_to(at as *const u8, to, n, in_place) {
                     #[cfg(feature = "diagnostics")]
                     crate::copystat::add(crate::copystat::C::Unmapped, n as u64);
-                    // SAFETY: inside the destination, which is mapped.
-                    unsafe { to.write_bytes(0, n) };
+                    if in_place {
+                        // SAFETY: inside the destination, memory of ours.
+                        unsafe { to.write_bytes(0, n) };
+                    } else {
+                        // Title memory, asked only whether it can be read
+                        // (`crate::texture::committed`): the zeros go through
+                        // the kernel, which leaves a page it cannot write
+                        // alone, where a store would fault.
+                        static ZEROS: [u8; 4 << 10] = [0; 4 << 10];
+                        debug_assert!(n <= ZEROS.len());
+                        write_mapped(to, ZEROS.as_ptr(), n.min(ZEROS.len()));
+                    }
                 }
             });
         }
     });
+}
+
+#[cfg(test)]
+mod read_pieces_tests {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, VirtualAlloc,
+        VirtualFree, VirtualProtect,
+    };
+
+    /// A page of `fill` bytes, then given `protect`.
+    fn page(fill: u8, protect: u32) -> *mut u8 {
+        // SAFETY: a fresh page of ours, written while writable, then
+        // protected.
+        unsafe {
+            let at = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE).cast::<u8>();
+            assert!(!at.is_null());
+            at.write_bytes(fill, 4096);
+            let mut old = 0;
+            assert_ne!(VirtualProtect(at.cast(), 4096, protect, &mut old), 0);
+            at
+        }
+    }
+
+    #[test]
+    fn an_unreadable_source_into_title_memory_that_cannot_be_written_stores_nothing() {
+        let src = page(0x11, PAGE_NOACCESS);
+        let dst = page(0x22, PAGE_READONLY);
+        // A store of zeros here would fault: the kernel's write leaves it.
+        super::read_pieces(src, dst, 4096, false);
+        // SAFETY: a readable page of ours.
+        assert!(unsafe { std::slice::from_raw_parts(dst, 4096) }.iter().all(|&b| b == 0x22));
+        // Title memory that can be written still gets zeros for what
+        // cannot be read.
+        let writable = page(0x33, PAGE_READWRITE);
+        super::read_pieces(src, writable, 4096, false);
+        // SAFETY: a readable page of ours.
+        assert!(unsafe { std::slice::from_raw_parts(writable, 4096) }.iter().all(|&b| b == 0));
+        // SAFETY: the pages made above.
+        unsafe {
+            VirtualFree(src.cast(), 0, MEM_RELEASE);
+            VirtualFree(dst.cast(), 0, MEM_RELEASE);
+            VirtualFree(writable.cast(), 0, MEM_RELEASE);
+        }
+    }
 }
 
 /// The flights in `line`, oldest first.
