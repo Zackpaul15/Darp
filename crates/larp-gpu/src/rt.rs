@@ -2076,9 +2076,11 @@ struct Job {
     /// A build's: the [`Block`] its destination lies in ([`placed`]). `None` for a rehydrate's
     /// (a prebuilt structure, in a [`Slab`]).
     block: Option<ID3D12Resource>,
-    /// A build's in a reserved block: the span of its destination's bytes, and the bytes it was
-    /// taken for ([`placed`]).
-    span: Option<(Arc<Span>, u64)>,
+    /// A build's in a reserved block: the span of its destination's bytes ([`placed`]).
+    span: Option<Arc<Span>>,
+    /// A build's: the bytes [`placed`] checked against the range the title gave it (and, in a
+    /// reserved block, took its span for). The build may write no more ([`record_jobs`]).
+    checked: Option<u64>,
     /// A build's: its range of the title's scratch buffer, the host address and the bytes
     /// ([`title_scratch`]). `None` for a rehydrate's: the title gives a rehydrate no scratch,
     /// and the layer's own is used.
@@ -2121,19 +2123,24 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             // memory requirement for the output acceleration structure is the same as in the
             // input"), not a full build's: the title updates a compacted structure in the range
             // it allocated at the compacted size. An update with no structure to update is made
-            // a full build ([`record_jobs`]) and needs a full build's.
+            // a full build ([`record_jobs`]) and needs a full build's; so does an update the
+            // structure there does not take ([`update_compatible`], the test `record_jobs` makes).
             let standing = (job.flags & 0x20 != 0)
-                .then(|| map_read().as_ref().and_then(|m| m.get(&dest)).filter(|s| s.top == job.top && s.updatable).map(|s| s.size))
+                .then(|| {
+                    map_read()
+                        .as_ref()
+                        .and_then(|m| m.get(&dest))
+                        .map(|s| ((s.top, s.updatable, s.build_flags, s.geom_sig), s.size))
+                })
                 .flatten();
-            let (need, what) = match standing {
-                Some(size) => (size, "an update"),
-                None if job.flags & 0x20 != 0 => (job.info.ResultDataMaxSizeInBytes, "an update with no structure, a full build"),
-                None => (job.info.ResultDataMaxSizeInBytes, "a build"),
-            };
+            let geom_sig = job_signature(&job);
+            let (need, what) =
+                build_need(job.top, job.flags, geom_sig, standing, job.info.ResultDataMaxSizeInBytes);
             let Some((block, span)) = placed(dest, need, what) else { continue };
             let Some(scratch) = title_scratch(dest, scratches[i as usize], &scratches) else { continue };
             job.block = Some(block);
-            job.span = span.map(|s| (s, need));
+            job.span = span;
+            job.checked = Some(need);
             job.scratch = Some(scratch);
             jobs.push(job);
         }
@@ -2449,6 +2456,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         info: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default(),
         block: None,
         span: None,
+        checked: None,
         scratch: None,
         posts: Vec::new(),
         #[cfg(feature = "diagnostics")]
@@ -3298,14 +3306,15 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 gone(m, job.dest);
                 continue;
             };
-            // In a reserved block the build writes only bytes its span was taken for at the call
-            // ([`built`]): an update the structure there no longer takes is a full build here,
-            // larger than the standing structure the span covers, and is refused as a structure
+            // In a block (whole or reserved) the build writes no more bytes than [`placed`] checked
+            // against the title's range, and a reserved block's span was taken for, at the call
+            // ([`built`]): should the map have changed since (an earlier build of the call at the
+            // same destination), what it writes now is checked again, and refused as a structure
             // larger than its range.
-            if let Some((_, spanned)) = &job.span {
+            if let Some(checked) = job.checked {
                 let full = info.ResultDataMaxSizeInBytes;
                 let writes = if updating { m.get(&job.dest).map_or(full, |s| s.size) } else { full };
-                if writes > *spanned {
+                if writes > checked {
                     C[C_LARGER].fetch_add(1, Ordering::Relaxed);
                     gone(m, job.dest);
                     continue;
@@ -3335,7 +3344,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             };
             scratch_at.push((scratch_pos, need.max(1), size.max(1)));
             l.keep(&resource);
-            let span = job.span.as_ref().map(|s| s.0.clone());
+            let span = job.span.clone();
             keep_span(l, &span);
             // (a prebuilt structure's range: not handed out again before this list has run,
             // should its memory be taken back first)
@@ -3844,6 +3853,41 @@ fn batch_needs_barrier(
 #[inline]
 fn update_compatible(existing: (bool, bool, u32, u64), top: bool, flags: u32, geom_sig: u64) -> bool {
     existing.0 == top && existing.1 && existing.2 == (flags & !0x20) && existing.3 == geom_sig
+}
+
+/// The bytes a build at a title's destination writes, for [`placed`] to check against the range
+/// the title gave it, and what it is (for the line): an update the structure standing there
+/// takes ([`update_compatible`]; `standing`: its `(top, updatable, build_flags, geom_sig)` and
+/// size) writes the standing structure's bytes; any other build, an update [`record_jobs`]
+/// makes a full build among them, writes a full build's (`full`).
+fn build_need(
+    top: bool,
+    flags: u32,
+    geom_sig: u64,
+    standing: Option<((bool, bool, u32, u64), u64)>,
+    full: u64,
+) -> (u64, &'static str) {
+    if flags & 0x20 == 0 {
+        return (full, "a build");
+    }
+    match standing {
+        Some((existing, size)) if update_compatible(existing, top, flags, geom_sig) => (size, "an update"),
+        Some(_) => (full, "an update the structure there does not take, a full build"),
+        None => (full, "an update with no structure, a full build"),
+    }
+}
+
+/// [`geom_signature`] of `job` as [`record_jobs`] takes it: with its transforms present (the
+/// descriptions get their `Transform3x4` only there, [`place_transforms`]).
+fn job_signature(job: &Job) -> u64 {
+    if job.transforms.is_empty() {
+        return geom_signature(job.top, job.count, &job.geometries);
+    }
+    let mut geometries = job.geometries.clone();
+    for &(g, ..) in &job.transforms {
+        geometries[g].Anonymous.Triangles.Transform3x4 = 1;
+    }
+    geom_signature(job.top, job.count, &geometries)
 }
 
 /// Stable signature of an RT structure's geometry/instance layout for validating in-place
@@ -5465,6 +5509,77 @@ mod live_parts_tests {
         let tlas_sig_11 = geom_signature(true, 11, &[]);
         assert!(update_compatible((true, true, 0x01, tlas_sig_10), true, 0x21, tlas_sig_10));
         assert!(!update_compatible((true, true, 0x01, tlas_sig_10), true, 0x21, tlas_sig_11));
+    }
+
+    #[test]
+    fn build_need_sizes_a_rejected_update_as_a_full_build() {
+        use super::build_need;
+
+        let (full, standing_size) = (0x8000, 0x3000);
+        let existing = (false, true, 0x05, 0xABCD); // ALLOW_UPDATE | PREFER_FAST_TRACE
+        // A plain build, or an update with nothing standing: a full build's bytes.
+        assert_eq!(build_need(false, 0x05, 0xABCD, Some((existing, standing_size)), full).0, full);
+        assert_eq!(build_need(false, 0x25, 0xABCD, None, full).0, full);
+        // An update the standing structure takes: its bytes (the title's range may be compacted).
+        assert_eq!(build_need(false, 0x25, 0xABCD, Some((existing, standing_size)), full).0, standing_size);
+        // An update `record_jobs` makes a full build (other flags, other geometry, other level,
+        // a structure built without ALLOW_UPDATE): a full build's bytes, checked against the range.
+        assert_eq!(build_need(false, 0x29, 0xABCD, Some((existing, standing_size)), full).0, full);
+        assert_eq!(build_need(false, 0x25, 0x1234, Some((existing, standing_size)), full).0, full);
+        assert_eq!(build_need(true, 0x25, 0xABCD, Some((existing, standing_size)), full).0, full);
+        assert_eq!(build_need(false, 0x25, 0xABCD, Some(((false, false, 0x05, 0xABCD), standing_size)), full).0, full);
+    }
+
+    #[test]
+    fn job_signature_counts_transforms_placed_later() {
+        use super::{
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO, D3D12_RAYTRACING_GEOMETRY_DESC,
+            D3D12_RAYTRACING_GEOMETRY_DESC_0, D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
+            D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC, D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+            DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R32G32B32_FLOAT, Job, geom_signature, job_signature,
+        };
+
+        let tri = |transform| D3D12_RAYTRACING_GEOMETRY_DESC {
+            Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+            Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
+            Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+                Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                    Transform3x4: transform,
+                    IndexFormat: DXGI_FORMAT_R16_UINT,
+                    VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+                    IndexCount: 300,
+                    VertexCount: 100,
+                    IndexBuffer: 0,
+                    VertexBuffer: Default::default(),
+                },
+            },
+        };
+        // As `job` makes it: the second geometry has a transform, its address not set yet.
+        let job = Job {
+            dest: 0x1000,
+            top: false,
+            flags: 0x25,
+            count: 2,
+            geometries: vec![tri(0), tri(0)],
+            decodes: Vec::new(),
+            positions: Vec::new(),
+            transforms: vec![(1, 0x2000, [0; 12])],
+            instances: None,
+            array: None,
+            info: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default(),
+            block: None,
+            span: None,
+            checked: None,
+            scratch: None,
+            posts: Vec::new(),
+            #[cfg(feature = "diagnostics")]
+            described: Vec::new(),
+            #[cfg(feature = "diagnostics")]
+            sources: Vec::new(),
+        };
+        // As `record_jobs` hashes it, after `place_transforms`.
+        assert_eq!(job_signature(&job), geom_signature(false, 2, &[tri(0), tri(0x9000)]));
+        assert_ne!(job_signature(&job), geom_signature(false, 2, &job.geometries));
     }
 
     #[test]
