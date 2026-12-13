@@ -3521,12 +3521,15 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     unsafe {
         // (the post-build buffer's GPU address: a live buffer)
         let post_gpu = post.as_ref().map_or(0, |p| p.resource.GetGPUVirtualAddress());
-        // Track scratch and destination intervals written since the last UAV barrier in this
-        // batch. When the title supplies overlapping scratch ranges (or two builds in one batch
-        // target overlapping destinations), insert a UAV barrier so back-to-back AS builds do not
-        // race on shared scratch or BVH memory. Disjoint builds emit zero extra barriers.
+        // Track scratch and destination intervals, and the levels, written since the last UAV
+        // barrier in this batch. When the title supplies overlapping scratch ranges (or two
+        // builds in one batch target overlapping destinations), or a top-level build follows a
+        // bottom-level one or the reverse, insert a UAV barrier so back-to-back AS builds do not
+        // race on shared scratch or BVH memory (a top level reads its bottom levels). Disjoint
+        // builds of one level emit zero extra barriers.
         let mut active_scratch: Vec<(u64, u64)> = Vec::new();
         let mut active_dest: Vec<(u64, u64)> = Vec::new();
+        let mut levels = [false; 2];
         for ((desc, _, slot), &(at, need, dest_size)) in descs.iter_mut().zip(&scratch_at) {
             let s_addr = match at {
                 Ok(title) => title,
@@ -3535,7 +3538,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             let s_range = (s_addr, s_addr.saturating_add(need));
             let d_addr = desc.DestAccelerationStructureData;
             let d_range = (d_addr, d_addr.saturating_add(dest_size));
-            if batch_needs_barrier(&mut active_scratch, &mut active_dest, s_range, d_range) {
+            let top = desc.Inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
+            if batch_needs_barrier(&mut active_scratch, &mut active_dest, &mut levels, s_range, d_range, top) {
                 l4.ResourceBarrier(&[uav_barrier()]);
             }
             desc.ScratchAccelerationStructureData = s_addr;
@@ -3824,22 +3828,30 @@ fn ranges_overlap((a0, a1): (u64, u64), (b0, b1): (u64, u64)) -> bool {
 }
 
 /// Returns `true` when the next acceleration-structure build in a batch overlaps any scratch or
-/// destination interval written since the previous UAV barrier, resetting the active sets to this
-/// build so callers emit a `uav_barrier()` before recording it.
+/// destination interval written since the previous UAV barrier, or is of the other level than a
+/// build since it (`levels`: a bottom level, a top level built since; a top-level build reads the
+/// bottom levels its instances name, which a bottom-level build of the batch may write, before or
+/// after it), resetting the active sets to this build so callers emit a `uav_barrier()` before
+/// recording it.
 fn batch_needs_barrier(
     active_scratch: &mut Vec<(u64, u64)>,
     active_dest: &mut Vec<(u64, u64)>,
+    levels: &mut [bool; 2],
     scratch: (u64, u64),
     dest: (u64, u64),
+    top: bool,
 ) -> bool {
-    let overlaps = active_scratch.iter().any(|&r| ranges_overlap(scratch, r))
+    let overlaps = levels[usize::from(!top)]
+        || active_scratch.iter().any(|&r| ranges_overlap(scratch, r))
         || active_dest.iter().any(|&r| ranges_overlap(dest, r));
     if overlaps {
         active_scratch.clear();
         active_dest.clear();
+        *levels = [false; 2];
     }
     active_scratch.push(scratch);
     active_dest.push(dest);
+    levels[usize::from(top)] = true;
     overlaps
 }
 
@@ -5434,25 +5446,45 @@ mod live_parts_tests {
 
         let mut scratch = Vec::new();
         let mut dest = Vec::new();
+        let mut levels = [false; 2];
 
         // Disjoint scratch and destination ranges emit zero barriers.
-        assert!(!batch_needs_barrier(&mut scratch, &mut dest, (0x1000, 0x2000), (0x10000, 0x11000)));
-        assert!(!batch_needs_barrier(&mut scratch, &mut dest, (0x2000, 0x3000), (0x11000, 0x12000)));
+        assert!(!batch_needs_barrier(&mut scratch, &mut dest, &mut levels, (0x1000, 0x2000), (0x10000, 0x11000), false));
+        assert!(!batch_needs_barrier(&mut scratch, &mut dest, &mut levels, (0x2000, 0x3000), (0x11000, 0x12000), false));
         assert_eq!(scratch.len(), 2);
         assert_eq!(dest.len(), 2);
 
         // Overlapping title-supplied scratch range triggers a barrier and resets active sets.
-        assert!(batch_needs_barrier(&mut scratch, &mut dest, (0x1800, 0x2800), (0x12000, 0x13000)));
+        assert!(batch_needs_barrier(&mut scratch, &mut dest, &mut levels, (0x1800, 0x2800), (0x12000, 0x13000), false));
         assert_eq!(scratch, vec![(0x1800, 0x2800)]);
         assert_eq!(dest, vec![(0x12000, 0x13000)]);
 
         // Previous ranges before the barrier no longer collide.
-        assert!(!batch_needs_barrier(&mut scratch, &mut dest, (0x1000, 0x1800), (0x10000, 0x11000)));
+        assert!(!batch_needs_barrier(&mut scratch, &mut dest, &mut levels, (0x1000, 0x1800), (0x10000, 0x11000), false));
 
         // Overlapping destination range (e.g. build + update on same AS) triggers a barrier.
-        assert!(batch_needs_barrier(&mut scratch, &mut dest, (0x4000, 0x5000), (0x12800, 0x13800)));
+        assert!(batch_needs_barrier(&mut scratch, &mut dest, &mut levels, (0x4000, 0x5000), (0x12800, 0x13800), false));
         assert_eq!(scratch, vec![(0x4000, 0x5000)]);
         assert_eq!(dest, vec![(0x12800, 0x13800)]);
+    }
+
+    #[test]
+    fn batch_needs_barrier_between_levels() {
+        use super::batch_needs_barrier;
+
+        let (mut scratch, mut dest, mut levels) = (Vec::new(), Vec::new(), [false; 2]);
+        // Two disjoint bottom levels: no barrier.
+        assert!(!batch_needs_barrier(&mut scratch, &mut dest, &mut levels, (0x0, 0x100), (0x10000, 0x11000), false));
+        assert!(!batch_needs_barrier(&mut scratch, &mut dest, &mut levels, (0x100, 0x200), (0x11000, 0x12000), false));
+        // A top level after them reads them: a barrier, and the sets hold the top level only.
+        assert!(batch_needs_barrier(&mut scratch, &mut dest, &mut levels, (0x200, 0x300), (0x20000, 0x21000), true));
+        assert_eq!(levels, [false, true]);
+        assert_eq!(dest, vec![(0x20000, 0x21000)]);
+        // Another disjoint top level: none.
+        assert!(!batch_needs_barrier(&mut scratch, &mut dest, &mut levels, (0x300, 0x400), (0x21000, 0x22000), true));
+        // A bottom level after a top level may write what it read: a barrier.
+        assert!(batch_needs_barrier(&mut scratch, &mut dest, &mut levels, (0x400, 0x500), (0x12000, 0x13000), false));
+        assert_eq!(levels, [true, false]);
     }
 
     #[test]
