@@ -5120,6 +5120,9 @@ enum Step {
     /// intervenes. With who asked (diagnostics, `crate::askwhy`).
     Refresh(std::sync::Arc<crate::shadow::Shadow>, usize, usize, Ask),
     /// Work that may write title memory.
+    // No caller since `list::copy_memory` became a deferred copy (STAB-005 H-4); the
+    // step and its settling are kept for work that may write title memory anywhere.
+    #[allow(dead_code)]
     Run(Box<dyn Fn() + Send>),
     /// Work that writes host memory only.
     Host(Box<dyn Fn() + Send>),
@@ -13897,6 +13900,7 @@ impl HostList {
 
     /// Runs `work` when the list is submitted, in order with its copies.
     /// `work` may write title memory (refreshes after it copy again).
+    #[allow(dead_code)] // no caller since STAB-005 H-4; kept with `Step::Run`
     pub(crate) fn defer(&self, work: impl Fn() + Send + 'static) {
         let mut deferred = self.deferred();
         deferred.copies.push(Step::Run(Box::new(work)));

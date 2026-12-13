@@ -2057,23 +2057,21 @@ extern "system" fn clear_dsv(
 }
 
 /// `CopyMemoryToMemoryX(destination, source, size, flags)`: GPU addresses
-/// are title memory, copied at submission like buffer copies (if mapped).
+/// are title memory, copied at submission as buffer copies are
+/// ([`copy_buffer_region`]: `Host::defer_copy`, run by `host::copy_mapped`,
+/// which reads the source through the kernel and leaves a destination it
+/// cannot write alone). It was a store of its own after a check that both
+/// ranges were only readable, which faulted on a destination that was not
+/// writable (STAB-005 H-4).
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
     let _zone = larp_tracy::zone_fine!("list: copy memory");
     if let Some(list) = host_list(this)
         && dst != 0
         && src != 0
+        && len != 0
         && !copy_owned(list, dst, src, len)
     {
-        let len = len as usize;
-        list.defer(move || {
-            if crate::texture::committed(src as *const u8, len)
-                && crate::texture::committed(dst as *const u8, len)
-            {
-                // SAFETY: both ranges are committed title memory.
-                unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, len) };
-            }
-        });
+        list.defer_copy(dst as *mut u8, src as *const u8, len as usize, crate::host::StepFrom::CopyRegion);
     }
 }
 
