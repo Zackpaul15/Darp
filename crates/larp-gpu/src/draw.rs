@@ -3031,12 +3031,16 @@ impl State {
     }
 
     fn cache_blend_factor(&mut self, factor: Option<&[f32; 4]>) -> bool {
-        if let (Some(prev), Some(next)) = (self.blend, factor)
-            && f32_array_eq(&prev, next)
+        // A null factor is {1, 1, 1, 1} (D3D12), kept as that: `None` is
+        // "never set", which `set_again` does not send again after a cut
+        // or a foreign recording (STAB-005 D-9).
+        let next = factor.copied().unwrap_or([1.0; 4]);
+        if let Some(prev) = self.blend
+            && f32_array_eq(&prev, &next)
         {
             return false;
         }
-        self.blend = factor.copied();
+        self.blend = Some(next);
         true
     }
 
@@ -8074,6 +8078,22 @@ mod fixed_state_tests {
         assert!(f32_array_eq(&[0.0, 1.0, -0.0, 2.5], &[0.0, 1.0, -0.0, 2.5]));
         assert!(!f32_array_eq(&[0.0, 1.0], &[-0.0, 1.0]));
         assert!(f32_array_eq(&[f32::NAN], &[f32::NAN]));
+    }
+
+    /// STAB-005 D-9: a null blend factor is kept as {1, 1, 1, 1}, so a cut
+    /// or a foreign recording sends it again (`set_again` sends only a
+    /// kept factor), and it matches an explicit {1, 1, 1, 1}.
+    #[test]
+    fn a_null_blend_factor_is_kept_as_ones() {
+        let mut state = State::default();
+        assert_eq!(state.blend, None);
+        assert!(state.cache_blend_factor(Some(&[0.5; 4])));
+        assert!(state.cache_blend_factor(None));
+        assert_eq!(state.blend, Some([1.0; 4]));
+        assert!(!state.cache_blend_factor(None));
+        assert!(!state.cache_blend_factor(Some(&[1.0; 4])));
+        assert!(state.cache_blend_factor(Some(&[0.5; 4])));
+        assert_eq!(state.blend, Some([0.5; 4]));
     }
 
     #[test]
