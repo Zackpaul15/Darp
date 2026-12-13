@@ -8013,19 +8013,33 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
 }
 
 fn emit_topology(list: &HostList, topology: u32) {
-    let host = match topology {
-        RECTANGLES => 4,
-        TRIANGLE_FAN | LINE_LOOP | QUADS | QUAD_STRIP => {
+    let host = host_topology(topology);
+    match topology {
+        TRIANGLE_FAN | QUADS | QUAD_STRIP => {
             once!(topology, "topology: a console topology is drawn as a triangle list");
-            4
         }
-        t => t,
-    };
+        LINE_LOOP => once!("topology: a line loop is drawn as a line strip, without its closing line"),
+        _ => {}
+    }
     // SAFETY: an open list.
     unsafe {
         list.list
             .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(host as i32))
     };
+}
+
+/// The host topology (`D3D_PRIMITIVE_TOPOLOGY`) a title topology is drawn
+/// in: the console's own as triangle lists (rectangles expanded or
+/// completed, `State::rectangles`; fans and quads with no expansion, the
+/// documented shortcut), but a line loop as a line strip (3), which matches
+/// the line type of its pipeline, where a triangle list does not
+/// (STAB-005 D-6).
+fn host_topology(topology: u32) -> u32 {
+    match topology {
+        RECTANGLES | TRIANGLE_FAN | QUADS | QUAD_STRIP => 4,
+        LINE_LOOP => 3,
+        t => t,
+    }
 }
 
 fn f32_array_eq<const N: usize>(a: &[f32; N], b: &[f32; N]) -> bool {
@@ -8297,6 +8311,20 @@ mod tests {
         );
         // A well-formed draw keeps passing: no behavior change in range.
         assert!(vertices_fit(100, 300, 16, 6400));
+    }
+
+    /// STAB-005 D-6: a line loop is sent as a line strip (D3D 3), a
+    /// line-type topology; the console's other own topologies stay
+    /// triangle lists, and the host's own pass through.
+    #[test]
+    fn line_loops_are_drawn_as_line_strips() {
+        assert_eq!(host_topology(LINE_LOOP), 3);
+        for t in [RECTANGLES, TRIANGLE_FAN, QUADS, QUAD_STRIP] {
+            assert_eq!(host_topology(t), 4, "topology {t}");
+        }
+        for t in [1, 2, 3, 4, 5, 33] {
+            assert_eq!(host_topology(t), t);
+        }
     }
 
     /// STAB-005 D-5: a direct rectangle draw that is not expanded (no
