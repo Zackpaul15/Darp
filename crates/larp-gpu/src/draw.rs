@@ -4438,9 +4438,19 @@ impl State {
         list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z}"), true));
         #[cfg(not(feature = "diagnostics"))]
         list.note_program(|| self.program_text("dispatch"));
+        let base = group_base(p);
+        let groups = [x, y, z];
+        let ([x, y, z], cut) = host_groups(groups, base.is_some());
+        if cut {
+            once!(
+                ?groups,
+                "dispatch: more than 65,535 groups in a dimension is undefined on the host (D3D12's limit); cut to \
+                 65,535 there (said once)"
+            );
+        }
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
-        match group_base(p) {
+        match base {
             Some((param, dword)) if x > crate::indirect::PART => {
                 // More than the host runs in one dimension: in parts.
                 // SAFETY: an open list with everything set; the parameter
@@ -7269,6 +7279,17 @@ fn groups_of(p: &HostPipeline, threads: [u32; 3]) -> [u32; 3] {
     std::array::from_fn(|d| threads[d].div_ceil(group[d]))
 }
 
+/// The thread groups a direct dispatch of `groups` runs on the host, and
+/// whether a dimension was cut: past [`crate::indirect::PART`] (65,535,
+/// D3D12's limit) a dimension is undefined on the host, so it is cut to
+/// that, as mesh and indirect dispatches are. Not x of a program that
+/// takes its first group's number (`split`): that one runs in parts.
+fn host_groups(groups: [u32; 3], split: bool) -> ([u32; 3], bool) {
+    let most = crate::indirect::PART;
+    let host: [u32; 3] = std::array::from_fn(|d| if d == 0 && split { groups[0] } else { groups[d].min(most) });
+    (host, host != groups)
+}
+
 /// Diagnostics: indirect dispatches of programs with a group base executed
 /// as made, by [`crate::indirect::Bound`], and those split, by program.
 #[cfg(feature = "diagnostics")]
@@ -8209,6 +8230,22 @@ mod tests {
         );
         // A well-formed draw keeps passing: no behavior change in range.
         assert!(vertices_fit(100, 300, 16, 6400));
+    }
+
+    /// STAB-005 D-1: a direct dispatch past D3D12's 65,535 groups in a
+    /// dimension is cut to it, but x of a program run in parts.
+    #[test]
+    fn direct_dispatch_groups_are_cut_to_the_host_limit() {
+        let part = crate::indirect::PART;
+        // In range: as asked, nothing cut.
+        assert_eq!(host_groups([part, part, part], false), ([part, part, part], false));
+        assert_eq!(host_groups([1, 1, 1], true), ([1, 1, 1], false));
+        // x of a program without a group base, and y and z of any.
+        assert_eq!(host_groups([115_200, 1, 1], false), ([part, 1, 1], true));
+        assert_eq!(host_groups([4, 70_000, u32::MAX], false), ([4, part, part], true));
+        assert_eq!(host_groups([4, 1, 70_000], true), ([4, 1, part], true));
+        // x of a program with a group base stays whole: it runs in parts.
+        assert_eq!(host_groups([115_200, 1, 1], true), ([115_200, 1, 1], false));
     }
 
     #[test]
