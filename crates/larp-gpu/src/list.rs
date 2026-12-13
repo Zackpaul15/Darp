@@ -1134,6 +1134,21 @@ fn record_priority_wanted(mode: u8, phase: bool) -> bool {
 }
 
 #[cfg(test)]
+mod mesh_groups_tests {
+    use super::state::mesh_groups;
+
+    /// STAB-005 D-8: a mesh dispatch with no groups in y or z runs none.
+    #[test]
+    fn a_mesh_dispatch_with_no_groups_in_y_or_z_runs_none() {
+        assert_eq!(mesh_groups(8, 1, 1), Some(8));
+        assert_eq!(mesh_groups(8, 0, 1), None);
+        assert_eq!(mesh_groups(8, 1, 0), None);
+        // y and z above 1 still run x only (said once by the caller).
+        assert_eq!(mesh_groups(8, u32::MAX, u32::MAX), Some(8));
+    }
+}
+
+#[cfg(test)]
 mod record_priority_tests {
     use super::record_priority_wanted;
 
@@ -2524,11 +2539,22 @@ mod state {
     pub(super) extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
         let _zone = larp_tracy::zone_fine!("list: mesh dispatch");
         super::count_draw();
-        if y * z != 1 {
+        // (compared, not multiplied: `y * z` can overflow)
+        if (y, z) != (1, 1) {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(x, y, z, "mesh dispatches: one with y or z groups; only x is run (said once)"));
         }
+        let Some(x) = mesh_groups(x, y, z) else {
+            return;
+        };
         with_state(this, |list, s| s.dispatch_mesh(list, x));
+    }
+
+    /// The groups in x a mesh dispatch of `x` by `y` by `z` runs on the
+    /// host (the title's mesh programs take `x` only): none with no groups
+    /// in y or z, where D3D12 and the console run nothing (STAB-005 D-8).
+    pub(super) fn mesh_groups(x: u32, y: u32, z: u32) -> Option<u32> {
+        (y != 0 && z != 0).then_some(x)
     }
     /// `DispatchMeshX(x, flags, indirect arguments, payload)`.
     /// shortcut: dispatches whose group count is in GPU memory (indirect)
