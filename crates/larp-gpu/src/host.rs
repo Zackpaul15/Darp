@@ -11110,11 +11110,8 @@ impl Host {
         }
         drop(submitted);
         if wait_done {
-            let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
             // SAFETY: our internal fence.
-            while unsafe { self.present_fence.GetCompletedValue() } < v2 && std::time::Instant::now() < until {
-                std::thread::sleep(std::time::Duration::from_micros(200));
-            }
+            self.wait_ran("the present's copy", || unsafe { self.present_fence.GetCompletedValue() } >= v2);
             0
         } else {
             v2
@@ -11122,18 +11119,43 @@ impl Host {
     }
 
     /// Drains pending work on `present_queue` before `ResizeBuffers` or swap
-    /// chain teardown (bounded so a removed device cannot hang).
+    /// chain teardown ([`Host::wait_ran`]: until it has run, or the device
+    /// is removed).
     fn drain_present_queue(&self) {
         let v = self.present_fence_value.fetch_add(1, Ordering::AcqRel) + 1;
         // SAFETY: our present queue and internal fence.
         if unsafe { self.present_queue.Signal(&self.present_fence, v) }.is_err() {
             return;
         }
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
         // SAFETY: our fence.
-        while unsafe { self.present_fence.GetCompletedValue() } < v && std::time::Instant::now() < until {
-            std::thread::sleep(std::time::Duration::from_micros(200));
-        }
+        self.wait_ran("the present queue's work", || unsafe { self.present_fence.GetCompletedValue() } >= v);
+    }
+
+    /// Waits until `ran` (the card has run `what`, read from a fence): true;
+    /// false if the device is removed first. A removed device's fences read
+    /// all ones, so `ran` usually holds at once then. Past [`LONG_WAIT`] the
+    /// wait is said once and goes on, with the device's state asked each
+    /// time: what the callers free, reset or resize next is in use until
+    /// the card has run it, and a stall the system does not end with a
+    /// removal (a long frame, a slow queue) ends by itself (STAB-005 H-6;
+    /// before, the wait gave up after 2 s and went on as if it had run).
+    pub(crate) fn wait_ran(&self, what: &'static str, ran: impl Fn() -> bool) -> bool {
+        poll_until(
+            ran,
+            // SAFETY: a plain query.
+            || unsafe { self.device.GetDeviceRemovedReason() }.is_err(),
+            LONG_WAIT,
+            || {
+                static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !SAID.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(
+                        "host GPU: {what} has not finished after {} s; still waiting, until it has or the device \
+                         is removed (said once)",
+                        LONG_WAIT.as_secs()
+                    );
+                }
+            },
+        )
     }
 
     /// Sends `list`, a closed list of ours (the present's copy), as a
@@ -14813,6 +14835,83 @@ impl Host {
                 None
             }
         }
+    }
+}
+
+/// How long [`Host::wait_ran`] waits before it says the card is slow.
+const LONG_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Polls `ran` every 200 µs until it holds: true. From `say_after` on,
+/// `long` is called once and `removed` asked at each poll: false once it
+/// holds.
+fn poll_until(
+    ran: impl Fn() -> bool,
+    removed: impl Fn() -> bool,
+    say_after: std::time::Duration,
+    long: impl FnOnce(),
+) -> bool {
+    let start = std::time::Instant::now();
+    let mut long = Some(long);
+    while !ran() {
+        if start.elapsed() >= say_after {
+            if let Some(say) = long.take() {
+                say();
+            }
+            if removed() {
+                return false;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_micros(200));
+    }
+    true
+}
+
+#[cfg(test)]
+mod poll_until_tests {
+    use std::cell::Cell;
+    use std::time::Duration;
+
+    use super::poll_until;
+
+    #[test]
+    fn returns_once_the_work_has_run_without_saying_so() {
+        let polls = Cell::new(0);
+        let said = Cell::new(false);
+        let ran = poll_until(
+            || {
+                polls.set(polls.get() + 1);
+                polls.get() > 3
+            },
+            || panic!("the device is asked about only after the long wait"),
+            Duration::from_secs(60),
+            || said.set(true),
+        );
+        assert!(ran);
+        assert!(!said.get());
+    }
+
+    #[test]
+    fn a_long_wait_is_said_once_and_goes_on_until_the_work_has_run() {
+        let polls = Cell::new(0);
+        let said = Cell::new(0);
+        let ran = poll_until(
+            || {
+                polls.set(polls.get() + 1);
+                polls.get() > 5
+            },
+            || false,
+            Duration::ZERO,
+            || said.set(said.get() + 1),
+        );
+        assert!(ran, "a slow card is waited for, not given up on");
+        assert_eq!(said.get(), 1);
+        assert_eq!(polls.get(), 6);
+    }
+
+    #[test]
+    fn a_removed_device_ends_the_wait() {
+        let ran = poll_until(|| false, || true, Duration::ZERO, || {});
+        assert!(!ran);
     }
 }
 
