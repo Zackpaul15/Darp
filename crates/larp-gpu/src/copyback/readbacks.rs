@@ -422,8 +422,9 @@ pub(crate) struct Back {
 }
 
 /// The ranges of readback objects the lists of `runs` declared written
-/// (`HostList::readback_writes`), joined per object generation, with one
-/// read-back buffer per object; with the check,
+/// (`HostList::readback_writes`), and those owed by a submission whose
+/// list behind was not recorded ([`not_recorded`]), joined per object
+/// generation, with one read-back buffer per object; with the check,
 /// the compares asked for at reads of objects this submission does not
 /// write.
 pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> {
@@ -450,6 +451,15 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> 
     }
     if !writes.is_empty() {
         add(WRITER_SUBMISSIONS, 1);
+    }
+    // The card copy holds the newest GPU write of each, so the ranges owed
+    // are copied from it now.
+    let now_owed = std::mem::take(&mut *owed());
+    for (rb, shadow, ranges) in now_owed {
+        match writes.iter_mut().find(|(object, _, _)| Arc::ptr_eq(object, &rb)) {
+            Some((_, _, merged)) => merged.extend(ranges),
+            None => writes.push((rb, shadow, ranges)),
+        }
     }
     let mut out = Vec::with_capacity(writes.len());
     for (rb, shadow, ranges) in writes {
@@ -508,9 +518,34 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
     }
 }
 
-/// The list holding `copies` could not be recorded.
+/// Ranges of readback objects whose copies' list behind could not be
+/// recorded ([`not_recorded`]): owed behind the next submission
+/// ([`copies`]), as `super::buffers` owes its own.
+static OWED: Mutex<Vec<(Arc<Readback>, Arc<Shadow>, Vec<(usize, usize)>)>> = Mutex::new(Vec::new());
+
+fn owed() -> std::sync::MutexGuard<'static, Vec<(Arc<Readback>, Arc<Shadow>, Vec<(usize, usize)>)>> {
+    OWED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The list holding `copies` could not be recorded: what they copy is
+/// owed behind the next submission (the check's compares are not).
 pub(super) fn not_recorded(copies: &[Copy]) {
+    if copies.is_empty() {
+        return;
+    }
     add(NO_LIST, copies.len() as u64);
+    once!(
+        "readback objects: the list behind a submission could not be recorded: their copies go behind the next (said \
+         once; counted)"
+    );
+    let mut owed = owed();
+    for c in copies {
+        #[cfg(feature = "diagnostics")]
+        if c.verify.is_some() {
+            continue;
+        }
+        owed.push((c.rb.clone(), c.shadow.clone(), c.ranges.clone()));
+    }
 }
 
 /// `copies` are recorded behind the submission `last` ends, sent in
