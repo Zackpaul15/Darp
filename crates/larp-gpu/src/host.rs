@@ -3725,7 +3725,7 @@ pub(crate) struct HostList {
     /// The texts of the markers `note_op` and `note_program` set, in order
     /// (for device-removed data without marker texts), with the host GPU
     /// range a copy reads.
-    notes: Mutex<Vec<Note>>,
+    notes: Notes,
     /// Open PIX `BeginEvent` depth currently recorded into `list` (for balanced `close`).
     pix_depth: std::sync::atomic::AtomicU32,
     /// With `LARP_GPU_TIMING`: a GPU timestamp before each noted command
@@ -3753,6 +3753,35 @@ pub(crate) const STAMPS: u32 = 4096;
 
 /// A marker's text and the host range its command reads.
 type Note = (String, Option<(u64, u64)>);
+
+/// A host list's notes, shared with [`NOTED`].
+type Notes = std::sync::Arc<Mutex<Vec<Note>>>;
+
+/// With device-removed data on: the notes of every live host list, by its
+/// D3D12 list's address. A removal first seen outside a submission (a list
+/// that does not reset, a buffer that is not made) has no lists at hand to
+/// pair the runtime's marker commands with: its report read "no marker" at
+/// every command (v1.3.0-arc-rc.1 on an Arc B580). Empty with the data off.
+static NOTED: Mutex<Vec<(usize, std::sync::Weak<Mutex<Vec<Note>>>)>> = Mutex::new(Vec::new());
+
+/// The notes of a new host list over `list`, kept in [`NOTED`] with
+/// device-removed data on.
+fn notes_of(list: &ID3D12GraphicsCommandList) -> Notes {
+    let notes = Notes::default();
+    if dred_on() {
+        let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
+        noted.retain(|(_, n)| n.strong_count() > 0);
+        noted.push((list.as_raw() as usize, std::sync::Arc::downgrade(&notes)));
+    }
+    notes
+}
+
+/// The notes of the live host list over the D3D12 list at `list`
+/// ([`NOTED`]): the newest, if the runtime gave the address out again.
+fn noted(list: usize) -> Option<Notes> {
+    let noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
+    noted.iter().rev().find(|(l, _)| *l == list).and_then(|(_, n)| n.upgrade())
+}
 
 /// What a title list submitted holds beside its host list
 /// (`crate::list`'s `taking`).
@@ -8131,6 +8160,7 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::passes::watch(&list);
             let list7 = list.cast::<ID3D12GraphicsCommandList7>()?;
+            let notes = notes_of(&list);
             Ok(HostList {
                 list,
                 list7,
@@ -8167,7 +8197,7 @@ impl Host {
                 _alive: Counted::new(),
                 queries: crate::query::OnList::default(),
                 zones: crate::cardzones::OnList::default(),
-                notes: Mutex::default(),
+                notes,
                 pix_depth: std::sync::atomic::AtomicU32::new(0),
                 #[cfg(feature = "diagnostics")]
                 stamps: OnceLock::new(),
@@ -12008,32 +12038,50 @@ impl Host {
                      lists (on NVIDIA check the shader heap: larp.exe nv-profile)",
                 );
             }
+            // The marker texts the runtime kept itself, where it did (its
+            // contexts, device-removed data 1.2): for lists that are not
+            // host lists of ours.
+            let contexts = runtime_contexts(&dred);
+            let mut waiting = 0;
             let mut plain = crumbs.pHeadAutoBreadcrumbNode;
             while let Some(p) = plain.as_ref() {
                 let done = p.pLastBreadcrumbValue.as_ref().copied().unwrap_or(0);
                 if done < p.BreadcrumbCount && !p.pCommandHistory.is_null() {
                     let history =
                         std::slice::from_raw_parts(p.pCommandHistory, p.BreadcrumbCount as usize);
-                    text.push_str(&format!(
-                        "; a list stopped at command {done} of {} (op {})",
-                        p.BreadcrumbCount, history[done as usize].0
-                    ));
                     let list = p.pCommandList.as_ref().map(|l| l.as_raw());
                     let run = runs.iter().find(|r| Some(r.list.as_raw()) == list);
-                    // The k-th marker command is the k-th note.
-                    let markers: Vec<(u32, String)> = run.map_or_else(Vec::new, |r| {
-                        let notes = r.notes.lock().unwrap_or_else(|e| e.into_inner());
-                        history
+                    if done == 0 && run.is_none() {
+                        // Behind the list the card stood in: said as a count.
+                        waiting += 1;
+                        plain = p.pNext;
+                        continue;
+                    }
+                    text.push_str(&format!(
+                        "; a list stopped at command {done} of {} ({})",
+                        p.BreadcrumbCount,
+                        op_name(history[done as usize])
+                    ));
+                    for (what, name) in [("list", p.pCommandListDebugNameW), ("queue", p.pCommandQueueDebugNameW)] {
+                        if !name.is_null() {
+                            text.push_str(&format!(", {what} {:?}", name.to_string().unwrap_or_default()));
+                        }
+                    }
+                    // The k-th marker command is the k-th note: of the lists
+                    // at hand, else of the live host list at that address.
+                    let notes = run.map(|r| r.notes.clone()).or_else(|| list.and_then(|l| noted(l as usize)));
+                    let markers = match &notes {
+                        Some(notes) => {
+                            let notes = notes.lock().unwrap_or_else(|e| e.into_inner());
+                            text.push_str(&notes_against(history, notes.len()));
+                            marker_texts(history, &notes, fault_va)
+                        }
+                        None => contexts
                             .iter()
-                            .enumerate()
-                            .filter(|(_, op)| **op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER)
-                            .zip(notes.iter())
-                            .map(|((at, _), (note, range))| {
-                                let place = fault_va.zip(*range).map(|(va, r)| fault_in(va, r));
-                                (at as u32, format!("{note}{}", place.unwrap_or_default()))
-                            })
-                            .collect()
-                    });
+                            .find(|(l, count, _)| Some(*l) == list.map(|l| l as usize) && *count == p.BreadcrumbCount)
+                            .map(|(_, _, texts)| texts.clone())
+                            .unwrap_or_default(),
+                    };
                     if done > 0 {
                         text.push_str(&in_flight(history, &markers, done as usize));
                     } else if let Some(r) = run {
@@ -12042,6 +12090,9 @@ impl Host {
                     }
                 }
                 plain = p.pNext;
+            }
+            if waiting > 0 {
+                text.push_str(&format!("; {waiting} more lists had not started (none of their commands done)"));
             }
         }
         text
@@ -12778,6 +12829,19 @@ impl HostList {
     pub(crate) fn note_program(&self, what: impl FnOnce() -> String) {
         if dred_on() {
             self.marker(what(), None);
+        }
+    }
+
+    /// With device-removed data on: notes a command of the layer's own
+    /// about to be recorded (a ray-tracing structure build, a pass of the
+    /// layer's compute), in every build, so the report names it as it
+    /// names the title's. Nothing with the data off.
+    pub(crate) fn note_own(&self, what: &'static str) {
+        if dred_on() {
+            #[cfg(feature = "diagnostics")]
+            self.note(|| what.to_owned(), None);
+            #[cfg(not(feature = "diagnostics"))]
+            self.marker(what.to_owned(), None);
         }
     }
 
@@ -18713,13 +18777,126 @@ fn fault_in(va: u64, (start, bytes): (u64, u64)) -> String {
     }
 }
 
+/// The marker texts the runtime kept itself (the contexts of
+/// device-removed data 1.2: the text of each marker command, by its place
+/// in the list's history), per list: its address, its command count, the
+/// texts. Empty where the runtime has none.
+///
+/// # Safety
+/// `dred` is the device's; its output is the runtime's, valid while the
+/// device lives.
+unsafe fn runtime_contexts(dred: &ID3D12DeviceRemovedExtendedData1) -> Vec<(usize, u32, Vec<(u32, String)>)> {
+    let mut lists = Vec::new();
+    // SAFETY: nodes are walked as linked; contexts have their count.
+    unsafe {
+        let Ok(output) = dred.GetAutoBreadcrumbsOutput1() else {
+            return lists;
+        };
+        let mut node = output.pHeadAutoBreadcrumbNode;
+        while let Some(n) = node.as_ref()
+            && lists.len() < 4096
+        {
+            let list = n.pCommandList.as_ref().map_or(0, |l| l.as_raw() as usize);
+            if list != 0 && n.BreadcrumbContextsCount > 0 && !n.pBreadcrumbContexts.is_null() {
+                let contexts = std::slice::from_raw_parts(n.pBreadcrumbContexts, n.BreadcrumbContextsCount.min(65536) as usize);
+                let texts = contexts
+                    .iter()
+                    .filter(|c| !c.pContextString.is_null())
+                    .map(|c| {
+                        let text: String = c.pContextString.to_string().unwrap_or_default().chars().take(400).collect();
+                        (c.BreadcrumbIndex, text)
+                    })
+                    .collect();
+                lists.push((list, n.BreadcrumbCount, texts));
+            }
+            node = n.pNext;
+        }
+    }
+    lists
+}
+
+/// The marker commands of a list's `history` with the texts noted for
+/// them, by place in the history: the k-th marker command is the k-th
+/// note (`HostList::marker`). A note of a copy says where the faulting
+/// address `fault_va` lies against the range it reads.
+fn marker_texts(history: &[D3D12_AUTO_BREADCRUMB_OP], notes: &[Note], fault_va: Option<u64>) -> Vec<(u32, String)> {
+    history
+        .iter()
+        .enumerate()
+        .filter(|(_, op)| **op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER)
+        .zip(notes)
+        .map(|((at, _), (note, range))| {
+            let place = fault_va.zip(*range).map(|(va, r)| fault_in(va, r));
+            (at as u32, format!("{note}{}", place.unwrap_or_default()))
+        })
+        .collect()
+}
+
+/// Says when a list's `history` has another number of marker commands
+/// than the `notes` kept for it: the host list was reset or recorded again
+/// since, and the texts paired with its commands may be another
+/// recording's. Nothing when they agree.
+fn notes_against(history: &[D3D12_AUTO_BREADCRUMB_OP], notes: usize) -> String {
+    let markers = history.iter().filter(|op| **op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER).count();
+    if markers == notes {
+        String::new()
+    } else {
+        format!(
+            " (its {markers} marker commands against {notes} texts kept: the list was recorded again since, the \
+             texts may not be these commands')"
+        )
+    }
+}
+
+/// A breadcrumb command's kind by name, with its number
+/// (`D3D12_AUTO_BREADCRUMB_OP`): the kinds our lists record.
+fn op_name(op: D3D12_AUTO_BREADCRUMB_OP) -> String {
+    let name = match op.0 {
+        0 => "SetMarker",
+        1 => "BeginEvent",
+        2 => "EndEvent",
+        3 => "DrawInstanced",
+        4 => "DrawIndexedInstanced",
+        5 => "ExecuteIndirect",
+        6 => "Dispatch",
+        7 => "CopyBufferRegion",
+        8 => "CopyTextureRegion",
+        9 => "CopyResource",
+        10 => "CopyTiles",
+        11 => "ResolveSubresource",
+        12 => "ClearRenderTargetView",
+        13 => "ClearUnorderedAccessView",
+        14 => "ClearDepthStencilView",
+        15 => "ResourceBarrier",
+        17 => "Present",
+        18 => "ResolveQueryData",
+        19 => "BeginSubmission",
+        20 => "EndSubmission",
+        25 => "ResolveSubresourceRegion",
+        26 => "WriteBufferImmediate",
+        31 => "BuildRaytracingAccelerationStructure",
+        32 => "EmitRaytracingAccelerationStructurePostbuildInfo",
+        33 => "CopyRaytracingAccelerationStructure",
+        34 => "DispatchRays",
+        42 => "DispatchMesh",
+        45 => "Barrier",
+        46 => "BeginCommandList",
+        _ => return format!("op {}", op.0),
+    };
+    format!("op {} {name}", op.0)
+}
+
 /// The commands that may have been running where a list stopped at
 /// command `done`: those between the barriers around it (work between
-/// barriers overlaps on the GPU), by kind, and what the markers just
-/// before them say (`HostList::note_op`, `HostList::note_program`: with
-/// device-removed data on).
+/// barriers overlaps on the GPU; a barrier is either kind, the enhanced
+/// ones the host lists record too), by kind, and what the markers just
+/// before them say (`HostList::note_op`, `HostList::note_program`,
+/// `HostList::note_own`: with device-removed data on). `done` is the
+/// first command the card had not finished.
 fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], done: usize) -> String {
-    let barrier = |op: &D3D12_AUTO_BREADCRUMB_OP| *op == D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER;
+    let barrier = |op: &D3D12_AUTO_BREADCRUMB_OP| {
+        *op == D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER || *op == D3D12_AUTO_BREADCRUMB_OP_BARRIER
+    };
     let from = history[..done].iter().rposition(barrier).map_or(0, |b| b + 1);
     let to = history[done..]
         .iter()
@@ -18729,8 +18906,9 @@ fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], do
     let mut shown = 0;
     // From just before the command the GPU had not finished: the first
     // twelve after the barrier named draws long done when a list of 79
-    // mesh draws stopped at its 45th.
-    for i in from.max(done.saturating_sub(4))..to {
+    // mesh draws stopped at its 45th. And past the barrier after it, to
+    // twelve in all: the card runs ahead of what it has marked done.
+    for i in from.max(done.saturating_sub(4))..history.len() {
         let op = history[i];
         if op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER || shown == 12 {
             continue;
@@ -18740,10 +18918,119 @@ fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], do
             .checked_sub(1)
             .filter(|&m| history[m] == D3D12_AUTO_BREADCRUMB_OP_SETMARKER)
             .and_then(|m| markers.iter().find(|(at, _)| *at as usize == m))
-            .map_or("no marker", |(_, s)| s.as_str());
-        text.push_str(&format!("; command {i} (op {}): {marker}", op.0));
+            .map_or("no marker (a command of the layer's own, not noted)", |(_, s)| s.as_str());
+        let here = if i == done { ", the first not finished" } else { "" };
+        text.push_str(&format!("; command {i} ({}{here}): {marker}", op_name(op)));
     }
     text
+}
+
+#[cfg(test)]
+mod removal_report_tests {
+    use super::*;
+
+    const M: D3D12_AUTO_BREADCRUMB_OP = D3D12_AUTO_BREADCRUMB_OP_SETMARKER;
+    const EI: D3D12_AUTO_BREADCRUMB_OP = D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT;
+    const D: D3D12_AUTO_BREADCRUMB_OP = D3D12_AUTO_BREADCRUMB_OP_DISPATCH;
+    const B: D3D12_AUTO_BREADCRUMB_OP = D3D12_AUTO_BREADCRUMB_OP_BARRIER;
+    const C: D3D12_AUTO_BREADCRUMB_OP = D3D12_AUTO_BREADCRUMB_OP_COPYBUFFERREGION;
+
+    /// The shape of the Arc B580 list of v1.3.0-arc-rc.1 around the command
+    /// it stopped at: enhanced barriers, a marker before each of the
+    /// title's commands, none before the layer's copy.
+    fn history() -> Vec<D3D12_AUTO_BREADCRUMB_OP> {
+        vec![D3D12_AUTO_BREADCRUMB_OP_BEGIN_COMMAND_LIST, B, M, EI, M, EI, M, D, M, EI, M, D, B, M, D, B, C, B]
+    }
+
+    fn notes() -> Vec<Note> {
+        ["indirect [compute aa]", "indirect [compute bb]", "dispatch [compute cc]", "indirect [compute dd]", "dispatch [compute ee]", "dispatch [compute ff]"]
+            .into_iter()
+            .map(|n| (n.to_owned(), None))
+            .collect()
+    }
+
+    #[test]
+    fn markers_pair_with_notes_in_order() {
+        let markers = marker_texts(&history(), &notes(), None);
+        assert_eq!(markers.len(), 6);
+        assert_eq!(markers[0], (2, "indirect [compute aa]".to_owned()));
+        assert_eq!(markers[2], (6, "dispatch [compute cc]".to_owned()));
+        assert_eq!(markers[5], (13, "dispatch [compute ff]".to_owned()));
+        // Fewer notes than marker commands: the first ones pair, no panic.
+        assert_eq!(marker_texts(&history(), &notes()[..2], None).len(), 2);
+    }
+
+    #[test]
+    fn a_copy_note_places_the_fault() {
+        let history = [M, C];
+        let notes = vec![("copy".to_owned(), Some((0x1000, 0x100)))];
+        assert_eq!(marker_texts(&history, &notes, Some(0x1010))[0].1, "copy (fault at source +0x10)");
+        assert_eq!(marker_texts(&history, &notes, None)[0].1, "copy");
+    }
+
+    #[test]
+    fn stopped_command_is_named_with_its_neighbours() {
+        let history = history();
+        let markers = marker_texts(&history, &notes(), None);
+        let text = in_flight(&history, &markers, 7);
+        // Enhanced barriers bound the stretch.
+        assert!(text.starts_with(", commands 2..12 between its barriers:"), "{text}");
+        assert!(text.contains("; command 3 (op 5 ExecuteIndirect): indirect [compute aa]"), "{text}");
+        assert!(text.contains("; command 7 (op 6 Dispatch, the first not finished): dispatch [compute cc]"), "{text}");
+        assert!(text.contains("; command 9 (op 5 ExecuteIndirect): indirect [compute dd]"), "{text}");
+        // Past the barrier too, and the layer's own command says so.
+        assert!(text.contains("; command 14 (op 6 Dispatch): dispatch [compute ff]"), "{text}");
+        assert!(text.contains("; command 16 (op 7 CopyBufferRegion): no marker (a command of the layer's own, not noted)"), "{text}");
+        assert!(!text.contains("SetMarker"), "{text}");
+    }
+
+    #[test]
+    fn without_notes_every_command_says_so_and_at_most_twelve_are_shown() {
+        let mut history = vec![B];
+        history.extend(std::iter::repeat_n([M, D], 20).flatten());
+        let text = in_flight(&history, &[], 21);
+        assert_eq!(text.matches("; command ").count(), 12, "{text}");
+        assert_eq!(text.matches("no marker").count(), 12, "{text}");
+        // From just before the stopped one, not from the barrier.
+        assert!(!text.contains("; command 2 ("), "{text}");
+        assert!(text.contains("; command 18 (op 6 Dispatch)"), "{text}");
+    }
+
+    #[test]
+    fn legacy_barriers_still_bound_the_stretch() {
+        let history = [D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER, D, D, D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER, D];
+        assert!(in_flight(&history, &[], 1).starts_with(", commands 1..3 between its barriers:"));
+    }
+
+    #[test]
+    fn a_marker_count_that_differs_from_the_notes_is_said() {
+        assert_eq!(notes_against(&history(), 6), "");
+        let text = notes_against(&history(), 4);
+        assert!(text.contains("its 6 marker commands against 4 texts kept"), "{text}");
+    }
+
+    #[test]
+    fn ops_are_named() {
+        assert_eq!(op_name(D3D12_AUTO_BREADCRUMB_OP_DISPATCHMESH), "op 42 DispatchMesh");
+        assert_eq!(op_name(D3D12_AUTO_BREADCRUMB_OP_BUILDRAYTRACINGACCELERATIONSTRUCTURE), "op 31 BuildRaytracingAccelerationStructure");
+        assert_eq!(op_name(D3D12_AUTO_BREADCRUMB_OP(99)), "op 99");
+    }
+
+    #[test]
+    fn notes_are_found_by_list_address_only_with_the_data_on() {
+        let (list, _log) = super::pix_test_support::mock_host_list();
+        let at = list.list.as_raw() as usize;
+        // The mock is not made through `notes_of`: registered here as a
+        // made list is with the data on.
+        NOTED.lock().unwrap().push((at, std::sync::Arc::downgrade(&list.notes)));
+        list.notes.lock().unwrap().push(("dispatch [compute cc]".to_owned(), None));
+        let found = noted(at).expect("registered");
+        assert_eq!(found.lock().unwrap()[0].0, "dispatch [compute cc]");
+        drop(found);
+        drop(list);
+        assert!(noted(at).is_none(), "a dropped list's notes are gone");
+        NOTED.lock().unwrap().retain(|(l, _)| *l != at);
+    }
 }
 
 pub(crate) fn transition(
@@ -19899,7 +20186,7 @@ pub(crate) mod pix_test_support {
             _alive: Counted::new(),
             queries: crate::query::OnList::default(),
             zones: crate::cardzones::OnList::default(),
-            notes: Mutex::default(),
+            notes: Notes::default(),
             pix_depth: AtomicU32::new(0),
             #[cfg(feature = "diagnostics")]
             stamps: OnceLock::new(),

@@ -681,6 +681,8 @@ fn clamp_into_at(
     spec: (u32, u32, u32),
     how: u32,
 ) -> bool {
+    // (Before the clamp's one dispatch: nothing is recorded if it is not.)
+    list.note_own("layer: indirect record clamp (compute)");
     let recorded = record_clamp_at(c, &list.list, (dst, at), budget, src, count, spec, how);
     if recorded {
         crate::barriers::wait(list, crate::barriers::Wait::ClampAfter);
