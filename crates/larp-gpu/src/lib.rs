@@ -80,6 +80,10 @@ pub use copystat::Counting;
 pub mod descriptor;
 pub mod device;
 mod draw;
+/// Draws run on the host so far (the moving benchmark's "world reached" test, `larp_hle::benchfly`).
+pub fn draws_so_far() -> u64 {
+    draw::drawn()
+}
 mod perf_flags;
 pub use perf_flags::opt_fence_wait;
 pub mod dxgi;

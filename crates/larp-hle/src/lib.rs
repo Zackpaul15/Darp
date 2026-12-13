@@ -30,6 +30,8 @@ macro_rules! assert_layout {
 
 pub mod firstperson;
 pub mod fov;
+/// `LARP_DRIVE_BENCH=1`: the unattended teleport + noclip benchmark route (off by default).
+pub mod benchfly;
 mod host;
 pub mod mousehook;
 pub mod screenfx;
