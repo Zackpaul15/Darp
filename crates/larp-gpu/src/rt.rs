@@ -3723,7 +3723,14 @@ fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, A
     crate::cardzones::own(l, "layer: position copies for the builds");
     copies.triangles.bind(l);
     let align = |a: u64| (a & !15, (a & 15) as u32);
+    // The ranges written since the last barrier: a structure built twice in the call has the
+    // same range twice, and its second copy waits for the first (the last build's wins).
+    let mut written: Vec<u64> = Vec::new();
     for (k, range) in writes {
+        if written_again(&mut written, range.at) {
+            // SAFETY: an open list; the pool lives as long as the process.
+            unsafe { l.list.ResourceBarrier(&[uav_barrier_for(&copies._pool)]) };
+        }
         let job = &jobs[*k];
         let geometries = job.geometries.len() as u32;
         let mut first = 0u32;
@@ -3778,6 +3785,19 @@ fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, A
         POS[X_WRITTEN].fetch_add(1, Ordering::Relaxed);
         POS[X_TRIANGLES].fetch_add(u64::from(first), Ordering::Relaxed);
     }
+}
+
+/// Whether the pool range at `at` was written since the last barrier (`written`, the ranges
+/// written since): then the caller puts a barrier on the pool before writing it again, and
+/// `written` starts again from it. The pool's ranges are disjoint, so a range is known by its
+/// offset.
+fn written_again(written: &mut Vec<u64>, at: u64) -> bool {
+    let again = written.contains(&at);
+    if again {
+        written.clear();
+    }
+    written.push(at);
+    again
 }
 
 /// Counts (diagnostics) the instances of a top-level build (`described`, as the call read them)
@@ -5541,6 +5561,20 @@ mod live_parts_tests {
         let tlas_sig_11 = geom_signature(true, 11, &[]);
         assert!(update_compatible((true, true, 0x01, tlas_sig_10), true, 0x21, tlas_sig_10));
         assert!(!update_compatible((true, true, 0x01, tlas_sig_10), true, 0x21, tlas_sig_11));
+    }
+
+    #[test]
+    fn written_again_only_for_a_range_written_since_the_last_barrier() {
+        use super::written_again;
+
+        let mut written = Vec::new();
+        assert!(!written_again(&mut written, 0x100));
+        assert!(!written_again(&mut written, 0x200));
+        // The same structure's range again: a barrier, and the set starts from it.
+        assert!(written_again(&mut written, 0x100));
+        assert_eq!(written, vec![0x100]);
+        // 0x200 was written before that barrier.
+        assert!(!written_again(&mut written, 0x200));
     }
 
     #[test]
