@@ -87,6 +87,11 @@ jobs:
           Copy-Item -Force 'tools\darp-benchmark.ps1' "$toolsDir\darp-benchmark.ps1"
           Copy-Item -Force 'README.md' "$stage\README.md"
           Copy-Item -Force 'LICENSE' "$stage\LICENSE"
+          # Fonts embedded in Darp.exe are SIL OFL 1.1, which requires the licence text to ship with them.
+          $licDir = Join-Path $stage 'licenses'
+          New-Item -ItemType Directory -Force -Path $licDir | Out-Null
+          Copy-Item -Force 'apps\darp-launcher\assets\fonts\BarlowSemiCondensed-OFL.txt' "$licDir\Barlow-OFL.txt"
+          Copy-Item -Force 'apps\darp-launcher\assets\fonts\SquadaOne-OFL.txt' "$licDir\SquadaOne-OFL.txt"
 
           $zipPath = Join-Path $env:RUNNER_TEMP "Darp-$tag-windows-x64.zip"
           Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -Force
