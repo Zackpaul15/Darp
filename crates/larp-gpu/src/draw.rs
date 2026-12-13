@@ -1773,6 +1773,18 @@ fn admit_heap_pass_frame(last_stamp: &AtomicU64, frame: u64) -> bool {
     last_stamp.fetch_max(stamp, Ordering::AcqRel) < stamp
 }
 
+/// Per host view heap, by its address: the stamp of its last pass of
+/// [`State::heap_buffers`] ([`admit_heap_pass_frame`]). Dropped with the
+/// heap ([`forget_heap_at`]), so a later heap at the address starts with none.
+static HEAP_PASS_FRAMES: Mutex<Option<std::collections::HashMap<usize, std::sync::Arc<AtomicU64>>>> =
+    Mutex::new(None);
+
+/// The pass stamp of the host view heap at `host_ptr` ([`HEAP_PASS_FRAMES`]).
+fn heap_pass_gate(host_ptr: usize) -> std::sync::Arc<AtomicU64> {
+    let mut gates = HEAP_PASS_FRAMES.lock().unwrap_or_else(|e| e.into_inner());
+    gates.get_or_insert_with(Default::default).entry(host_ptr).or_default().clone()
+}
+
 /// Per host view heap: what each slot's buffer view reads, kept from pass to
 /// pass ([`Picks`]). A heap's entry is dropped with the heap
 /// ([`forget_heap`]). Without that, entries for destroyed heaps outlive them
@@ -1798,6 +1810,9 @@ fn forget_heap_at(host_ptr: usize) {
         .as_mut()
         .and_then(|kept| kept.remove(&host_ptr));
     drop(gone);
+    if let Some(gates) = HEAP_PASS_FRAMES.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        gates.remove(&host_ptr);
+    }
 }
 
 impl<T> Picks<T> {
@@ -3966,7 +3981,7 @@ impl State {
     /// its host slot and its memory brought up to date when `list` is
     /// submitted. Tables tell us which views a draw reads; nothing tells
     /// us which of the heap's a computed index names, so all of them are
-    /// made ready, once per list.
+    /// made ready, once per list and heap (the pass once a frame per heap).
     /// shortcut: the buffers are read, not written: what such a shader
     /// writes through a picked unordered access view stays in the host
     /// copy. A list refreshes them where it first runs such a shader;
@@ -3999,26 +4014,30 @@ impl State {
         if let Some(buffer) = host.strides_buffer() {
             list.keep(buffer);
         }
-        // One key per list, as textures have: no title resource is there.
-        const ONCE: usize = usize::MAX - 0x5e;
-        if !list.first_use(ONCE) {
+        // One key per list and host heap, as textures have one per texture:
+        // bit 63 set and 62 clear, which no title address, buffer or
+        // `crate::memory` key (bits 63 and 62 set) has.
+        let host_key = std::ptr::from_ref(host) as usize;
+        if !list.first_use(1 << 63 | host_key) {
             return Some(gpu);
         }
-        // The pass itself once per frame: per list it ran up to 51 times a
-        // frame over 81,000 views and 4,100 host copies, 18 s of every
-        // frame.
+        // The pass itself once per frame for each host heap: per list it
+        // ran up to 51 times a frame over 81,000 views and 4,100 host
+        // copies, 18 s of every frame. Per heap, not once for all of them:
+        // a heap whose lists came after another heap's every frame went
+        // without one (STAB-005 D-2).
         // shortcut: what the title writes into such buffers between lists
         // of one frame is seen a frame late.
-        static FRAME: AtomicU64 = AtomicU64::new(0);
         static WHOLE_PASS: Mutex<()> = Mutex::new(());
+        let gate = heap_pass_gate(host_key);
         let frame = crate::frame::current();
-        if FRAME.load(Ordering::Acquire) >= frame.saturating_add(1) {
+        if gate.load(Ordering::Acquire) >= frame.saturating_add(1) {
             return Some(gpu);
         }
         // Serialize admitted passes through refresh so a later frame cannot
         // overtake an earlier frame's copies.
         let _pass = WHOLE_PASS.lock().unwrap_or_else(|e| e.into_inner());
-        if !admit_heap_pass_frame(&FRAME, frame) {
+        if !admit_heap_pass_frame(&gate, frame) {
             return Some(gpu);
         }
         let started = std::time::Instant::now();
@@ -8266,6 +8285,25 @@ mod tests {
         assert!(picks.contains_key(&kept), "another heap's picks must stay");
         drop(guard);
         forget_heap_at(kept);
+    }
+
+    /// STAB-005 D-2: each host view heap has its own frame gate for the
+    /// heap-buffer pass, so one heap's pass in a frame does not keep
+    /// another's out, and a heap's gate goes with it.
+    #[test]
+    fn heap_buffer_pass_is_gated_per_heap() {
+        let (a, b) = (usize::MAX - 0x101, usize::MAX - 0x102);
+        assert!(admit_heap_pass_frame(&heap_pass_gate(a), 7));
+        // Heap A's pass in frame 7 is done; heap B still gets its own.
+        assert!(!admit_heap_pass_frame(&heap_pass_gate(a), 7));
+        assert!(admit_heap_pass_frame(&heap_pass_gate(b), 7));
+        assert!(!admit_heap_pass_frame(&heap_pass_gate(b), 7));
+        assert!(admit_heap_pass_frame(&heap_pass_gate(a), 8));
+        // A heap made later at A's address starts with no pass.
+        forget_heap_at(a);
+        assert_eq!(heap_pass_gate(a).load(Ordering::Acquire), 0);
+        forget_heap_at(a);
+        forget_heap_at(b);
     }
 
     #[test]
