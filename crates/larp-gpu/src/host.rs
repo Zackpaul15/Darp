@@ -17524,11 +17524,16 @@ impl Host {
     /// diagnostics builds, whether the frame was black.
     pub(crate) fn present(
         &self,
-        shown: &crate::resource::HostTexture,
+        shown: &std::sync::Arc<crate::resource::HostTexture>,
         over: &[std::sync::Arc<crate::resource::HostTexture>],
         frame: u64,
     ) -> Option<bool> {
         let _zone = larp_tracy::zone!("present: copy and Present");
+        // The planes the present reads, for a list that runs where
+        // `retire`'s numbers do not count to keep (STAB-005 GP-B2).
+        let planes: Vec<std::sync::Arc<crate::resource::HostTexture>> =
+            std::iter::once(shown.clone()).chain(over.iter().cloned()).collect();
+        let shown: &crate::resource::HostTexture = shown;
         let texture = &shown.texture;
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
@@ -17766,6 +17771,12 @@ impl Host {
                 for buffer in panel {
                     copy.keep(buffer);
                 }
+            }
+            // Likewise the planes: the title may release one before its next
+            // submission, and `retire` would free it while this list has not
+            // run (STAB-005 GP-B2).
+            if !streamline && slot.is_some() {
+                copy.hold(Box::new(planes));
             }
             #[cfg(feature = "diagnostics")]
             let probe = if slot.is_some() { None } else { crate::capture::probe(&self.device, list, texture) };
