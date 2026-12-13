@@ -25,13 +25,13 @@ Console titles expect a 16 GB **Unified Memory Architecture (UMA)** where CPU an
 ---
 
 ### 3. How do I go Fullscreen?
-Press `Alt + Enter` in-game to toggle borderless fullscreen. To start that way every time, add `$env:LARP_DISPLAY_MODE = 'borderless'` to `Larp\bin\launch.ps1`.
+Press `Alt + Enter` in-game to toggle borderless fullscreen. To start that way every time, add `$env:LARP_DISPLAY_MODE = 'borderless'` to `Darp\bin\launch.ps1`.
 
 ---
 
 ### 4. I don't see `series-s.cmd`, `series-x.cmd`, or `configure.cmd`!
-- **Windows may be hiding the file extensions.** Look for `configure`, `series-s` and `series-x` in your `Larp\` folder.
-- **You may have the source code instead of the program.** Download the `...-FULL.zip` from [Releases](https://github.com/larpcity/larp/releases), not "Source code (zip)". The `...-UPDATE.zip` is only for updating an existing `Larp\` folder. See [which release to download](releases.md).
+- **Windows may be hiding the file extensions.** Look for `configure`, `series-s` and `series-x` in your `Darp\` folder.
+- **You may have the source code instead of the program.** Download the `...-FULL.zip` from [Releases](https://github.com/larpcity/larp/releases), not "Source code (zip)". The `...-UPDATE.zip` is only for updating an existing `Darp\` folder. See [which release to download](releases.md).
 
 ---
 
@@ -50,10 +50,10 @@ Press `Alt + Enter` in-game to toggle borderless fullscreen. To start that way e
 
 ### 6. Why does my game crash after 5–10 minutes on an 8 GB GPU (e.g., RTX 3070 Laptop / 4060), or have random frame drops while driving?
 - **Crashes after 5–10 minutes:**
-  1. Verify the NVIDIA shader heap (`0x001ABC0F`) is actually applied to **`larp.exe`** (`& "C:\path\to\Larp\bin\larp.exe" nv-profile` should say `1024 MiB` or `2048 MiB`, not `512 MiB`).
-  2. Launch with **`series-s.cmd`** and leave **`stream_budget = default`** in `Larp\options.ini`: on cards under 10 GiB larp already lowers the streaming budget to a third of the card's memory (about 2500 MB on an 8 GB card; `play.log` says `the title's pool budget lowered from ...`). Do not set it lower: a starved stream budget leaves textures missing or popping in and can crash at `+0x2279daa` during scripted streaming waits (see [Troubleshooting](troubleshooting-and-crashes.md#3-diagnosing-exit--2147483645-0x80000003-by-exact-crash-offset)).
+  1. Verify the NVIDIA shader heap (`0x001ABC0F`) is actually applied to **`darp-core.exe`** (`& "C:\path\to\Darp\bin\darp-core.exe" nv-profile` should say `1024 MiB` or `2048 MiB`, not `512 MiB`).
+  2. Launch with **`series-s.cmd`** and leave **`stream_budget = default`** in `Darp\options.ini`: on cards under 10 GiB Darp already lowers the streaming budget to a third of the card's memory (about 2500 MB on an 8 GB card; `play.log` says `the title's pool budget lowered from ...`). Do not set it lower: a starved stream budget leaves textures missing or popping in and can crash at `+0x2279daa` during scripted streaming waits (see [Troubleshooting](troubleshooting-and-crashes.md#3-diagnosing-exit--2147483645-0x80000003-by-exact-crash-offset)).
   3. Press **`F10`** in-game and set **Texture Detail** to **`-1`** if VRAM still hits 100%.
-  4. On 16 GB RAM PCs, make sure your Windows **Pagefile (Virtual Memory)** is enabled on an SSD (System Managed or 16–32 GB). Windows counts all of larp's graphics-card memory in its commit, so larp's commit is about RAM in use + VRAM in use (see [Troubleshooting](troubleshooting-and-crashes.md#f-high-memory-use-commit-and-the-page-file)).
+  4. On 16 GB RAM PCs, make sure your Windows **Pagefile (Virtual Memory)** is enabled on an SSD (System Managed or 16–32 GB). Windows counts all of Darp's graphics-card memory in its commit, so Darp's commit is about RAM in use + VRAM in use (see [Troubleshooting](troubleshooting-and-crashes.md#f-high-memory-use-commit-and-the-page-file)).
 - **Stutters / frame drops in new areas:**
   - Update to **v1.1.11+** (or **v1.1.11-amd** on AMD), which includes `drawn-pipelines.txt` hot-PSO residency (eliminates first-use driving hitches from launch #2 onward on 16–32 GB PCs), the `v1.1.9` CPU/frame-time speedups (+12% FPS, -41% spikes), the `v1.1.8` RAM leak (`#795`/`#826`) and 5-second GPU settle hitch (`#464`) fixes, and decoupled XMA audio (`#515` + `LARP_AUDIO_LOCK=1`).
   - Optional tuning flags that **actually exist in `Darp`**: `LARP_PIPELINE_WAIT_MS=8` (8 ms per-frame graphics pipeline wait budget), `LARP_KEPT_MIPS_MB=512` (8–12 GB VRAM relief), `LARP_KEEP_GRAPHICS_PIPELINES=1` (keep *all* ~100k warmed graphics PSOs — **64 GB+ RAM only**), and `LARP_WAIT_SPIN_US=50` (opt-in polling for all title-imported non-alertable single-object waits; no caller-RVA filter yet; set it in the process environment before launch; off by default, capped at 200 µs; start at 50 µs and benchmark the same route because longer spins can hurt frame time). Finite wait timeouts can be extended by the configured spin window plus one in-flight polling call. *(The older `LARP_WAIT_SPIN` name without `_US`, plus flags copied from other chats/forks such as `LARP_SUBMIT_SPLIT`, `LARP_PASSES_HOT`, `LARP_QUIET_WAITS`, `LARP_TEXTURE_ROOM_PERCENT`, or `LARP_KEEP_PIPELINES`, remain no-ops in `Darp`.)*
@@ -65,13 +65,13 @@ Press `Alt + Enter` in-game to toggle borderless fullscreen. To start that way e
 ### 7. How do I switch between Gamepad and Keyboard/Mouse?
 Both work at the same time by default: press a controller button or move the mouse.
 
-- **To use only one:** set **Input mode** under `F10` → Controls → Controller and restart the game, or set `$env:LARP_CONTROLS = 'pad'` (or `'mnk'`) in `Larp\bin\launch.ps1`. The button icons can be changed beside it in `F10`.
+- **To use only one:** set **Input mode** under `F10` → Controls → Controller and restart the game, or set `$env:LARP_CONTROLS = 'pad'` (or `'mnk'`) in `Darp\bin\launch.ps1`. The button icons can be changed beside it in `F10`.
 - **Mouse camera:** the mouse moves the camera directly. Set `LARP_MOUSE_CAMERA=stick` to emulate the right stick instead.
 
 ---
 
-### 8. Copying saves crashed Larp or started a new game from scratch!
-- **Started from scratch:** The active profile directory is normally `Larp\data\7952987A\` when using the bundled `series-s.cmd` / `series-x.cmd` launchers, which set `LARP_DATA_DIR` to the package's `data` folder. For a custom launcher, check its `LARP_DATA_DIR`; `larp.exe config` prints the effective `data_dir` when run in the same environment. If `LARP_DATA_DIR` is unset, the Windows default is `%LOCALAPPDATA%\larp\data`. Follow the [save migration steps](setup-and-quickstart.md#4-migrating-game-saves-darner--victory--foxhound--larp) to back up the destination and copy both folders without merging save slots.
+### 8. Copying saves crashed Darp or started a new game from scratch!
+- **Started from scratch:** The active profile directory is normally `Darp\data\7952987A\` when using the bundled `series-s.cmd` / `series-x.cmd` launchers, which set `LARP_DATA_DIR` to the package's `data` folder. For a custom launcher, check its `LARP_DATA_DIR`; `darp-core.exe config` prints the effective `data_dir` when run in the same environment. If `LARP_DATA_DIR` is unset, the Windows default is `%LOCALAPPDATA%\larp\data`. Follow the [save migration steps](setup-and-quickstart.md#4-migrating-game-saves-darner--victory--foxhound--larp) to back up the destination and copy both folders without merging save slots.
 - **Crashed on launch after copying:** Do **NOT** copy `settings.ini` or `temp\` from Darner/VIctory — only copy the **`saves`** and **`storage`** folders! If you accidentally copied the other port's `settings.ini`, close the game and move that file from the destination profile to a backup folder.
 
 ---
@@ -84,7 +84,7 @@ If you'd rather not run a prebuilt `.exe`, [build it from source](../README.md#b
 ---
 
 ### 10. Can I disable lens flares or the vignette effect?
-Yes, on game build 1.0.2.1. The `F10` menu has a **Vignette** row (`vignette` in `settings.ini`) that leaves out the darkened corners and edges, and experimental **Lens flares** (`lens_flares`) and **Film grain** (`film_grain`) rows; the last two are not yet confirmed in game. Each is on by default (the title's own look), changes while playing, and is set in the menu or `settings.ini` only (no variable). **Motion blur** has its own rows (`motion_blur`, `motion_blur_limit`, `motion_blur_scale`). There is no switch yet for depth of field or chromatic aberration. The **Untested** option **Lens flare resolution shift** (`lens_flares_screen_res_div_exponent`, values `0`–`4`) is a resolution control, not an on/off switch. For a useful bug report, include the Larp build, GPU/driver, HDR state, frame-generation mode, and a comparison with the row at its default.
+Yes, on game build 1.0.2.1. The `F10` menu has a **Vignette** row (`vignette` in `settings.ini`) that leaves out the darkened corners and edges, and experimental **Lens flares** (`lens_flares`) and **Film grain** (`film_grain`) rows; the last two are not yet confirmed in game. Each is on by default (the title's own look), changes while playing, and is set in the menu or `settings.ini` only (no variable). **Motion blur** has its own rows (`motion_blur`, `motion_blur_limit`, `motion_blur_scale`). There is no switch yet for depth of field or chromatic aberration. The **Untested** option **Lens flare resolution shift** (`lens_flares_screen_res_div_exponent`, values `0`–`4`) is a resolution control, not an on/off switch. For a useful bug report, include the Darp build, GPU/driver, HDR state, frame-generation mode, and a comparison with the row at its default.
 
 ---
 
@@ -92,6 +92,6 @@ Yes, on game build 1.0.2.1. The `F10` menu has a **Vignette** row (`vignette` in
 On foot, `controls.ini` bindings are independent, not context-sensitive overrides: if the same physical key is assigned to several actions, every matching Xbox button is sent while that key is held. (In a vehicle some keys change role: the handbrake key sends **A**, and Shift and Ctrl lean.) In the reported configuration, `sprint = SPACE` and `confirm = SPACE` both send **A**, while `jump = SPACE` sends **X**, which is melee in this title, not jump; together, Space sends **A + X**. The **Classic PC** layout (the default) binds `sprint = SPACE` on purpose, because under the title's Default pad scheme **A** jumps: keep `sprint` on Space and give `confirm` and `jump` other keys, as Classic ships them (`confirm = ENTER`, `jump = B`). On the **Modern PC** layout, give actions that should stay separate different keys, for example `sprint = SHIFT`, `confirm = ENTER` and `jump = SPACE` (`jump` is Xbox X), as that layout ships. See [Controls & Input](controls-and-input.md) for the default layout and custom binding instructions.
 
 ### 12. Where are the cache and data folders, and can I move them?
-- **Defaults:** a direct `larp.exe` run uses `%LOCALAPPDATA%\larp\cache` for derived data and `%LOCALAPPDATA%\larp\data` for saves and settings; on Linux both default under `$XDG_CACHE_HOME/larp`, else `~/.cache/larp`. The packaged Windows launchers set them to `Larp\cache` and `Larp\data`.
-- **Moving them:** set `LARP_CACHE_DIR` and `LARP_DATA_DIR` in the environment that starts `larp.exe`, or launch `larp.exe` directly. The compiled pipeline cache can be moved separately with `LARP_PIPELINE_CACHE_DIR` or `pipeline_cache_dir` in `data\<title id>\settings.ini`. `larp.exe config` prints the paths actually in use.
-- **What is safe:** `cache` is derived data and can be recreated; `data` holds saves and must be kept. Both must stay outside the larp source tree, which refuses game-derived output inside it.
+- **Defaults:** a direct `darp-core.exe` run uses `%LOCALAPPDATA%\larp\cache` for derived data and `%LOCALAPPDATA%\larp\data` for saves and settings; on Linux both default under `$XDG_CACHE_HOME/larp`, else `~/.cache/larp`. The packaged Windows launchers set them to `Darp\cache` and `Darp\data`.
+- **Moving them:** set `LARP_CACHE_DIR` and `LARP_DATA_DIR` in the environment that starts `darp-core.exe`, or launch `darp-core.exe` directly. The compiled pipeline cache can be moved separately with `LARP_PIPELINE_CACHE_DIR` or `pipeline_cache_dir` in `data\<title id>\settings.ini`. `darp-core.exe config` prints the paths actually in use.
+- **What is safe:** `cache` is derived data and can be recreated; `data` holds saves and must be kept. Both must stay outside the Darp source tree, which refuses game-derived output inside it.
