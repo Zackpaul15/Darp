@@ -440,9 +440,10 @@ pub(crate) struct State {
     /// asked the list about: a bind of the same takes no lock of the list's.
     /// Cached `(list_id, heaps, gpu)` for `heap_buffers` ([0]) and `view_shifts` ([1]).
     heap_tables: [(u64, [usize; 2], u64); 2],
-    /// The dynamic slots the list holds: title heap, first, count; given
-    /// back when the list has run, is reset or released.
-    dynamic: Vec<(usize, u32, u32)>,
+    /// The dynamic slots the list holds: title heap, its generation
+    /// (`crate::descriptor::Heap::generation`), first, count; given back
+    /// when the list has run, is reset or released.
+    dynamic: Vec<(usize, u64, u32, u32)>,
     /// The host resources of the views made at single slots of the list's
     /// own that its tables' lists name (views not staged, unsigned twins):
     /// held until the list has run.
@@ -820,8 +821,8 @@ static UPLOAD_VIEWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 impl Drop for State {
     fn drop(&mut self) {
-        for &(heap, first, n) in &self.dynamic {
-            crate::descriptor::release_dynamic(heap, first, n);
+        for &(heap, generation, first, n) in &self.dynamic {
+            crate::descriptor::release_dynamic(heap, generation, first, n);
         }
     }
 }
@@ -847,8 +848,8 @@ impl State {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!("descriptor tables: a list ran again after they were given back"));
         }
-        for (heap, first, n) in self.dynamic.drain(..) {
-            crate::descriptor::release_dynamic(heap, first, n);
+        for (heap, generation, first, n) in self.dynamic.drain(..) {
+            crate::descriptor::release_dynamic(heap, generation, first, n);
         }
         self.held.clear();
         self.root_uav_slots.clear();
@@ -2553,8 +2554,8 @@ impl State {
             input_copies,
             recycled_clean,
         } = self;
-        for &(heap, first, n) in dynamic.iter() {
-            crate::descriptor::release_dynamic(heap, first, n);
+        for &(heap, generation, first, n) in dynamic.iter() {
+            crate::descriptor::release_dynamic(heap, generation, first, n);
         }
         *hud_radar_group = 0;
         *pipeline = 0;
@@ -3837,7 +3838,7 @@ impl State {
                 };
                 #[cfg(feature = "diagnostics")]
                 crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::SLOTS_ROOT_UAVS, 1);
-                self.dynamic.push((key.0, index, 1));
+                self.dynamic.push((key.0, heap.generation, index, 1));
                 if let Some((a, s)) = &shadow {
                     // SAFETY: a live buffer.
                     let base = unsafe { s.buffer.GetGPUVirtualAddress() };
@@ -6582,7 +6583,9 @@ impl State {
             Some(first) => (first, SINGLES_AT_ONCE),
             None => (host.dynamic(1)?, 1),
         };
-        self.dynamic.push((heap_key, first, n));
+        // The heap at `heap_key` is the bound one (the caller's): live.
+        let generation = crate::descriptor::heap(heap_key as This).generation;
+        self.dynamic.push((heap_key, generation, first, n));
         #[cfg(feature = "diagnostics")]
         crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::LIST_SINGLES, u64::from(n));
         self.singles.1.extend((first + 1..first + n).rev());
