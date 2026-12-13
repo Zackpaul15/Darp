@@ -29,33 +29,33 @@ To run the game, you need **two things**:
 Expected `Darp\` folder layout:
 ```text
 Darp\
-â”œâ”€â”€ configure.cmd
-â”œâ”€â”€ series-s.cmd
-â”œâ”€â”€ series-x.cmd
-â”œâ”€â”€ options.ini
-â”œâ”€â”€ controls.ini          (optional â€” see docs/controls.example.ini)
-â”œâ”€â”€ game-dir.txt          (created by configure.cmd)
-â”œâ”€â”€ mods\                 (optional â€” drop .dll / .asi trainers here)
-â”œâ”€â”€ mfg\                  (optional â€” drop external winmm.dll / MFGUnlocker.dll here; also needs bin\streamline\ and LARP_MFG_UNLOCKER=1)
-â””â”€â”€ bin\
-    â”œâ”€â”€ darp-core.exe          <-- replace this with the Darp release binary
-    â”œâ”€â”€ launch.ps1
-    â”œâ”€â”€ SDL3.dll          (optional â€” not in the package; for Switch Pro, 8BitDo and generic pads, see docs/controls-and-input.md Â§3)
-    â”œâ”€â”€ dlss\               (DLSS; can also hold the Streamline DLLs)
-    â”œâ”€â”€ streamline\         (optional â€” NVIDIA Streamline: sl.interposer.dll, sl.common.dll, sl.dlss_g.dll, sl.reflex.dll, sl.pcl.dll; needed by MFG Unlocker, also used when LARP_FG_BACKEND=streamline)
-    â”œâ”€â”€ fsr\
-    â”œâ”€â”€ mfg\                (optional â€” MFG Unlocker winmm.dll, alternative to Darp\mfg\)
-    â””â”€â”€ shader-replace\
+├── configure.cmd
+├── series-s.cmd
+├── series-x.cmd
+├── options.ini
+├── controls.ini          (optional — see docs/controls.example.ini)
+├── game-dir.txt          (created by configure.cmd)
+├── mods\                 (optional — drop .dll / .asi trainers here)
+├── mfg\                  (optional — drop external winmm.dll / MFGUnlocker.dll here; also needs bin\streamline\ and LARP_MFG_UNLOCKER=1)
+└── bin\
+    ├── darp-core.exe          <-- replace this with the Darp release binary
+    ├── launch.ps1
+    ├── SDL3.dll          (optional — not in the package; for Switch Pro, 8BitDo and generic pads, see docs/controls-and-input.md §3)
+    ├── dlss\               (DLSS; can also hold the Streamline DLLs)
+    ├── streamline\         (optional — NVIDIA Streamline: sl.interposer.dll, sl.common.dll, sl.dlss_g.dll, sl.reflex.dll, sl.pcl.dll; needed by MFG Unlocker, also used when LARP_FG_BACKEND=streamline)
+    ├── fsr\
+    ├── mfg\                (optional — MFG Unlocker winmm.dll, alternative to Darp\mfg\)
+    └── shader-replace\
 ```
 
 ---
 
 ## 2. Step-by-Step First Launch
 
-### Step 1 â€” Point Darp to your game folder
+### Step 1 — Point Darp to your game folder
 Double-click **`configure.cmd`** inside your `Darp\` folder and select your unpacked game directory (the folder containing `game_scarlett_master.exe`). This writes `game-dir.txt`.
 
-### Step 2 â€” Apply the NVIDIA Shader Heap Fix (NVIDIA GPUs only)
+### Step 2 — Apply the NVIDIA Shader Heap Fix (NVIDIA GPUs only)
 By default, NVIDIA's D3D12 driver limits the shader heap to **512 MiB**, which causes **`exit -2005270523` (`0x887A0005` Device Removed)** right after the loading screen.
 
 With Darp's `darp-core.exe`, you **do not** need NVIDIA Profile Inspector. Open **Windows PowerShell as Administrator** and run **one** line (replace the path with your actual `Darp\bin\darp-core.exe` path):
@@ -64,24 +64,24 @@ With Darp's `darp-core.exe`, you **do not** need NVIDIA Profile Inspector. Open 
   ```powershell
   & "C:\path\to\Darp\bin\darp-core.exe" nv-profile --mb 2048
   ```
-- **For 8â€“10 GB VRAM cards** (RTX 3060 Ti, 3070, 3070 Ti, 3080 10GB, 4060, 4060 Ti 8GB):
+- **For 8–10 GB VRAM cards** (RTX 3060 Ti, 3070, 3070 Ti, 3080 10GB, 4060, 4060 Ti 8GB):
   ```powershell
   & "C:\path\to\Darp\bin\darp-core.exe" nv-profile --mb 1024
   ```
 
 *(You can check the current setting anytime without admin rights using `& "C:\path\to\Darp\bin\darp-core.exe" nv-profile`.)*
 
-### Step 3 â€” Laptop / Dual-GPU Users: Dedicated GPU Selection
+### Step 3 — Laptop / Dual-GPU Users: Dedicated GPU Selection
 Since **v1.1.8 (#852)**, `darp-core.exe` automatically prefers high-performance hardware D3D12 adapters that support Enhanced Barriers and skips integrated GPUs that lack it. If your laptop still routes `darp-core.exe` to an iGPU (e.g., `exit -1073740791` / `WaterTarget`), also set it manually:
 1. Open **Windows Settings > System > Display > Graphics**.
 2. Click **Add desktop app** and select `Darp\bin\darp-core.exe`.
 3. Set GPU preference to **High Performance** (your dedicated RTX / Radeon GPU).
 
-### Step 4 â€” Choose `series-s.cmd` or `series-x.cmd` by VRAM
+### Step 4 — Choose `series-s.cmd` or `series-x.cmd` by VRAM
 
 | GPU VRAM | Recommended Launcher | Recommended `options.ini` | Recommended `F10` Menu Settings |
 |---|---|---|---|
-| **16â€“32 GB** (RTX 4080/4090/5070 Ti/5080/5090, RX 7900/9070 XT) | `series-x.cmd` | `stream_budget = default` | DLSS/FSR Quality, Frame Gen 2xâ€“4x, Reflex On |
+| **16–32 GB** (RTX 4080/4090/5070 Ti/5080/5090, RX 7900/9070 XT) | `series-x.cmd` | `stream_budget = default` | DLSS/FSR Quality, Frame Gen 2x–4x, Reflex On |
 | **12 GB** (RTX 3060 12GB, 4070, 5070, RX 6700 XT / 9060 XT) | `series-s.cmd` *(or `series-x.cmd` w/ budget)* | `stream_budget = 3000` (if Series X) | DLSS/FSR Quality or Balanced, Frame Gen 2x |
 | **8–10 GB** (RTX 3070, 3070 Ti, 3080 10GB, 4060 Ti 8GB) | **`series-s.cmd`** | `stream_budget = 2500` (8 GB cards: auto ≈2500 if unset) | DLSS Quality or Balanced, Frame Gen 2x, Texture Detail Default/-1 |
 | **6 GB** (RTX 2060, 3060 Laptop, 4050 Laptop — *tight!*) | **`series-s.cmd`** | `stream_budget = default` (auto ≈1700–2000 on 6 GB cards; do **not** set it lower) | DLSS Performance, Texture Detail -2, close browsers/overlays |
@@ -91,18 +91,18 @@ Since **v1.1.8 (#852)**, `darp-core.exe` automatically prefers high-performance 
 
 > [!NOTE]
 > **Do I always launch via `series-s.cmd` or `series-x.cmd`?**
-> Yes! Do **not** double-click `darp-core.exe` directly â€” `series-s.cmd` and `series-x.cmd` set `LARP_CACHE_DIR`, `LARP_DATA_DIR`, `LARP_DLSS_PATH`, and `LARP_FSR_PATH`. You can right-click `series-s.cmd` or `series-x.cmd` and click **Send to > Desktop (create shortcut)** for one-click launching.
+> Yes! Do **not** double-click `darp-core.exe` directly — `series-s.cmd` and `series-x.cmd` set `LARP_CACHE_DIR`, `LARP_DATA_DIR`, `LARP_DLSS_PATH`, and `LARP_FSR_PATH`. You can right-click `series-s.cmd` or `series-x.cmd` and click **Send to > Desktop (create shortcut)** for one-click launching.
 >
 > **Prefer separate one-click launchers for KB+M, Xbox, and PlayStation gamepads?** See [docs/launchers/README.md](launchers/README.md) for pure-ASCII `.bat` templates with matching on-screen prompts (`keys` / `xbox` / `playstation` + DualSense adaptive triggers).
 
-### Step 5 â€” Wait for Shader Precompilation at Startup!
+### Step 5 — Wait for Shader Precompilation at Startup!
 On first launch (or after clearing `Darp\cache`), **all keyboard, mouse, and controller input is intentionally held** until the pipeline compilation counter at the top of the window reaches 100%. Once `play.log` prints:
 ```text
 pipelines: every queued one is made, the title gets its input
 ```
 your controller, keyboard, and mouse will immediately work!
 
-Right after the counter reaches 100%, the title lands on its idle screen, which can look like a plain grey screen that waits for a **Start** press â€” that is expected, not a hang. Press **Enter** (keyboard) or **Start**/**A** (controller) to continue to the title menu.
+Right after the counter reaches 100%, the title lands on its idle screen, which can look like a plain grey screen that waits for a **Start** press — that is expected, not a hang. Press **Enter** (keyboard) or **Start**/**A** (controller) to continue to the title menu.
 
 #### Startup timings
 
@@ -119,11 +119,11 @@ The report includes the build, runtime, console profile, hardware model and memo
 - **Driver updates (v1.1.7+):** Native Windows pipeline caches are automatically scoped by adapter, driver version, and PIX mode (`cache\pipelines\blobs-windows-v1-<adapter>-<driver>-plain`, PR #376), so driver updates safely create a fresh folder without colliding with old blobs. You can delete older driver folders (or the legacy `cache\pipelines\blobs\` folder) to reclaim ~6 GB of disk space.
 - **Move pipeline cache to another drive (#512):** Set `LARP_PIPELINE_CACHE_DIR=D:\larp-pipelines` or add `pipeline_cache_dir = D:\larp-pipelines` in `data\7952987A\settings.ini`. A folder whose name has a `;` or `#` goes in double quotes (`pipeline_cache_dir = "D:\My #1 games\pipelines"`); unquoted, a `;` or `#` starts a comment.
 - **Faster first compilation on Windows:** Optionally run `2b-Optional-Defender-Exclusion-RunAsAdmin.bat` (included in Windows zips) to exclude `cache\pipelines` from real-time antivirus scans.
-- **Deleting `Darp\cache` never touches your saves** â€” saves always live in `Darp\data\`.
+- **Deleting `Darp\cache` never touches your saves** — saves always live in `Darp\data\`.
 
 ---
 
-## 4. Migrating Game Saves (Darner / VIctory / FoxHound â†” Darp)
+## 4. Migrating Game Saves (Darner / VIctory / FoxHound ↔ Darp)
 
 1. Close the game. Find the source profile containing **both** `saves\` and `storage\`. If either folder is missing, stop before moving anything at the destination. Keep the source intact. Common source locations include
    - **Darner:** `%LOCALAPPDATA%\darner\data\7952987A\`
@@ -184,7 +184,7 @@ $env:LARP_MFG_UNLOCKER = '1'
 
 You do not also have to set `LARP_FG_BACKEND=streamline`. If that variable is unset, and the Streamline DLLs plus an external unlocker DLL are found, Darp picks the Streamline backend itself and logs `frame generation: Streamline backend picked for MFG Unlocker`. If a file is missing, the log names it and the folders searched, and the backend stays as it is (the default NGX path, which the unlocker does not hook). When Streamline is missing, the external unlocker DLL is also not loaded, so NGX does not fail with `0xBAD00001`. Setting `LARP_FG_BACKEND` yourself, including to `ngx`, always wins over that pick.
 
-On RTX 40 Ada and RTX 50 Blackwell, `LARP_MFG_UNLOCKER=1` enables Darp's built-in unlocker (`2x`â€“`6x`) when no external DLL is present; no `winmm.dll` is required then.
+On RTX 40 Ada and RTX 50 Blackwell, `LARP_MFG_UNLOCKER=1` enables Darp's built-in unlocker (`2x`–`6x`) when no external DLL is present; no `winmm.dll` is required then.
 
 1. **Unlocker DLL (external).** With `LARP_MFG_UNLOCKER=1`, Darp loads the first of these that exists, before the D3D12 device or Streamline starts. In each folder it looks for `winmm.dll`, then `MFGUnlocker.dll`:
    - `<exe dir>\mfg\` (for example `Darp\bin\mfg\`)
@@ -206,6 +206,6 @@ On RTX 40 Ada and RTX 50 Blackwell, `LARP_MFG_UNLOCKER=1` enables Darp's built-i
 
 3. **In game.** In the `F10` menu, set the frame generator to DLSS and turn frame generation on. Then choose the multiplier in the **MFG Unlocker menu** (Backspace by default), not only in `F10`.
 
-On some setups an external unlocker stays at 2x even when a higher multiplier is asked for â€” for example an RTX 30-series card when the title is not on NVIDIA's list. That cap comes from the unlocker / DLSS-G, not from a Darp switch. On RTX 20/30, an external unlocker's NGX detours can also make Darp's DLSS Super Resolution fail with `0xBAD00004` while Streamline frame generation still works (#818, #1080); a warning is logged.
+On some setups an external unlocker stays at 2x even when a higher multiplier is asked for — for example an RTX 30-series card when the title is not on NVIDIA's list. That cap comes from the unlocker / DLSS-G, not from a Darp switch. On RTX 20/30, an external unlocker's NGX detours can also make Darp's DLSS Super Resolution fail with `0xBAD00004` while Streamline frame generation still works (#818, #1080); a warning is logged.
 
 `LARP_FG_BACKEND` also accepts `sl` as a synonym of `streamline`.
