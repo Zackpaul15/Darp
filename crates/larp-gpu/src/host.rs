@@ -17755,6 +17755,18 @@ impl Host {
             }
             let overlay =
                 if overlay_shown { crate::overlay::record(self, list, &back, format, width, height) } else { None };
+            // A list for the present queue, which `retire`'s numbers do not
+            // count: it keeps the panel's buffers itself until its slot is
+            // taken again, once `present_fence` has passed this present
+            // (STAB-005 H-1).
+            if !streamline
+                && slot.is_some()
+                && let Some(panel) = &overlay
+            {
+                for buffer in panel {
+                    copy.keep(buffer);
+                }
+            }
             #[cfg(feature = "diagnostics")]
             let probe = if slot.is_some() { None } else { crate::capture::probe(&self.device, list, texture) };
             // Diagnostics: rows for the pass recorder's flash detector.
@@ -17795,7 +17807,8 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::passrec::rows_sent(rows, flown);
             if let Some(panel) = overlay {
-                // Until the list that copies from it has run.
+                // Until the list that copies from it has run (on the present
+                // queue, the list keeps it too: above).
                 retire(panel);
             }
             if let Some((buffer, footprint)) = capture {
