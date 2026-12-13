@@ -1020,7 +1020,8 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     S_OK
 }
 
-/// The title's recording threads (`LARP_OPT_RECORD_PRIORITY`, opt-in): a
+/// The title's recording threads (`LARP_OPT_RECORD_PRIORITY`, on unless
+/// set to `0` or `off`): a
 /// thread that resets one of the title's lists, below
 /// `THREAD_PRIORITY_HIGHEST`, is raised to it for as long as the setting
 /// asks, and put back to the priority it had when it no longer does.
@@ -1039,10 +1040,10 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
 /// `HIGHEST` or above (the render thread) is left as it is, and nothing is
 /// ever lowered below where it was.
 ///
-/// `1` (or `on`) raises them for the run; `ab` switches the setting at
-/// every frame-rate line of the log, which then says which way the frames
-/// above it ran, for an A/B measurement in one run; unset, `0` or anything
-/// else leaves every thread as the title made it.
+/// Unset, `1`, `on` or any other spelling raises them for the run; `ab`
+/// switches the setting at every frame-rate line of the log, which then
+/// says which way the frames above it ran, for an A/B measurement in one
+/// run; `0` or `off` leaves every thread as the title made it.
 ///
 /// The `ab` switch is lazy per thread, like the raise itself: a thread
 /// follows at its next list reset, so one that stops recording while
@@ -1137,7 +1138,7 @@ mod record_priority_tests {
     use super::record_priority_wanted;
 
     #[test]
-    fn unset_never_raises() {
+    fn off_never_raises() {
         // The `ab` phase must not leak into a setting that does not ask for it.
         assert!(!record_priority_wanted(0, false));
         assert!(!record_priority_wanted(0, true));

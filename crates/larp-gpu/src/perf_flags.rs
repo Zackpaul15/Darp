@@ -73,11 +73,13 @@ pub(crate) fn opt_skip_untouched_lists() -> bool {
     )
 }
 
-/// `LARP_OPT_RECORD_PRIORITY` (opt-in, unlike the flags above): 1 (`1` or
-/// `on`) raises the title's recording threads to `THREAD_PRIORITY_HIGHEST`
-/// (`crate::list`'s `recording_priority`); 2 (`ab`) switches that at every
-/// frame-rate line, for a measurement in one run; 0 (unset or anything
-/// else) leaves them as the title made them.
+/// `LARP_OPT_RECORD_PRIORITY` (on by default in Darp; upstream ships it
+/// opt-in): 1 (unset, `1`, `on` or any other spelling) raises the title's
+/// recording threads to `THREAD_PRIORITY_HIGHEST` (`crate::list`'s
+/// `recording_priority`); 2 (`ab`) switches that at every frame-rate line,
+/// for a measurement in one run; 0 (`0` or `off`) leaves them as the title
+/// made them. Darp's default follows PERF-008's A/B at 1440p (Ryzen 7
+/// 7800X3D, RX 9070 XT): 1.52 ms a frame less with the threads raised.
 ///
 /// Windows only, as the docs say: off Windows the setting is not read here
 /// at all and every reader reports 0, so raising the threads and the `ab`
@@ -119,7 +121,8 @@ pub(crate) fn record_priority_if_read() -> u8 {
 /// The mode a value of `LARP_OPT_RECORD_PRIORITY` asks for, through the
 /// shared switch parser (`larp_core::switch::word_in`): the listed words
 /// (`0`, `off`, `1`, `on`, `ab`, case-insensitive, padding ignored) map to
-/// 0/0/1/1/2; unset or empty is 0, and any other spelling warns and is 0.
+/// 0/0/1/1/2; unset or empty is 1 (Darp's default), and any other spelling
+/// warns and is 1.
 /// See [`opt_record_priority`]. Compiled where it is used: Windows builds
 /// read it; tests anywhere exercise the parser (off Windows no reader calls
 /// it, so a non-Windows build without tests would leave it dead).
@@ -130,9 +133,9 @@ fn record_priority_mode(value: Option<&std::ffi::OsStr>) -> u8 {
         value,
         &["0", "off", "1", "on", "ab"],
     ) {
-        Some("1" | "on") => 1,
+        Some("0" | "off") => 0,
         Some("ab") => 2,
-        _ => 0,
+        _ => 1,
     }
 }
 
@@ -160,14 +163,15 @@ mod tests {
     }
 
     #[test]
-    fn record_priority_is_opt_in() {
+    fn record_priority_is_on_unless_turned_off() {
         use super::record_priority_mode;
         for (v, mode) in [
-            (None, 0),
-            (Some(""), 0),
+            (None, 1),
+            (Some(""), 1),
             (Some("0"), 0),
             (Some("off"), 0),
-            (Some("yes"), 0),
+            (Some(" OFF "), 0),
+            (Some("yes"), 1),
             (Some("1"), 1),
             (Some(" on "), 1),
             (Some("ON"), 1),
