@@ -1134,6 +1134,21 @@ fn record_priority_wanted(mode: u8, phase: bool) -> bool {
 }
 
 #[cfg(test)]
+mod mesh_groups_tests {
+    use super::state::mesh_groups;
+
+    /// STAB-005 D-8: a mesh dispatch with no groups in y or z runs none.
+    #[test]
+    fn a_mesh_dispatch_with_no_groups_in_y_or_z_runs_none() {
+        assert_eq!(mesh_groups(8, 1, 1), Some(8));
+        assert_eq!(mesh_groups(8, 0, 1), None);
+        assert_eq!(mesh_groups(8, 1, 0), None);
+        // y and z above 1 still run x only (said once by the caller).
+        assert_eq!(mesh_groups(8, u32::MAX, u32::MAX), Some(8));
+    }
+}
+
+#[cfg(test)]
 mod record_priority_tests {
     use super::record_priority_wanted;
 
@@ -2042,23 +2057,21 @@ extern "system" fn clear_dsv(
 }
 
 /// `CopyMemoryToMemoryX(destination, source, size, flags)`: GPU addresses
-/// are title memory, copied at submission like buffer copies (if mapped).
+/// are title memory, copied at submission as buffer copies are
+/// ([`copy_buffer_region`]: `Host::defer_copy`, run by `host::copy_mapped`,
+/// which reads the source through the kernel and leaves a destination it
+/// cannot write alone). It was a store of its own after a check that both
+/// ranges were only readable, which faulted on a destination that was not
+/// writable (STAB-005 H-4).
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
     let _zone = larp_tracy::zone_fine!("list: copy memory");
     if let Some(list) = host_list(this)
         && dst != 0
         && src != 0
+        && len != 0
         && !copy_owned(list, dst, src, len)
     {
-        let len = len as usize;
-        list.defer(move || {
-            if crate::texture::committed(src as *const u8, len)
-                && crate::texture::committed(dst as *const u8, len)
-            {
-                // SAFETY: both ranges are committed title memory.
-                unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, len) };
-            }
-        });
+        list.defer_copy(dst as *mut u8, src as *const u8, len as usize, crate::host::StepFrom::CopyRegion);
     }
 }
 
@@ -2524,11 +2537,22 @@ mod state {
     pub(super) extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
         let _zone = larp_tracy::zone_fine!("list: mesh dispatch");
         super::count_draw();
-        if y * z != 1 {
+        // (compared, not multiplied: `y * z` can overflow)
+        if (y, z) != (1, 1) {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(x, y, z, "mesh dispatches: one with y or z groups; only x is run (said once)"));
         }
+        let Some(x) = mesh_groups(x, y, z) else {
+            return;
+        };
         with_state(this, |list, s| s.dispatch_mesh(list, x));
+    }
+
+    /// The groups in x a mesh dispatch of `x` by `y` by `z` runs on the
+    /// host (the title's mesh programs take `x` only): none with no groups
+    /// in y or z, where D3D12 and the console run nothing (STAB-005 D-8).
+    pub(super) fn mesh_groups(x: u32, y: u32, z: u32) -> Option<u32> {
+        (y != 0 && z != 0).then_some(x)
     }
     /// `DispatchMeshX(x, flags, indirect arguments, payload)`.
     /// shortcut: dispatches whose group count is in GPU memory (indirect)

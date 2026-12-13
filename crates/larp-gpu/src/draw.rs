@@ -440,9 +440,10 @@ pub(crate) struct State {
     /// asked the list about: a bind of the same takes no lock of the list's.
     /// Cached `(list_id, heaps, gpu)` for `heap_buffers` ([0]) and `view_shifts` ([1]).
     heap_tables: [(u64, [usize; 2], u64); 2],
-    /// The dynamic slots the list holds: title heap, first, count; given
-    /// back when the list has run, is reset or released.
-    dynamic: Vec<(usize, u32, u32)>,
+    /// The dynamic slots the list holds: title heap, its generation
+    /// (`crate::descriptor::Heap::generation`), first, count; given back
+    /// when the list has run, is reset or released.
+    dynamic: Vec<(usize, u64, u32, u32)>,
     /// The host resources of the views made at single slots of the list's
     /// own that its tables' lists name (views not staged, unsigned twins):
     /// held until the list has run.
@@ -820,8 +821,8 @@ static UPLOAD_VIEWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 impl Drop for State {
     fn drop(&mut self) {
-        for &(heap, first, n) in &self.dynamic {
-            crate::descriptor::release_dynamic(heap, first, n);
+        for &(heap, generation, first, n) in &self.dynamic {
+            crate::descriptor::release_dynamic(heap, generation, first, n);
         }
     }
 }
@@ -847,8 +848,8 @@ impl State {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!("descriptor tables: a list ran again after they were given back"));
         }
-        for (heap, first, n) in self.dynamic.drain(..) {
-            crate::descriptor::release_dynamic(heap, first, n);
+        for (heap, generation, first, n) in self.dynamic.drain(..) {
+            crate::descriptor::release_dynamic(heap, generation, first, n);
         }
         self.held.clear();
         self.root_uav_slots.clear();
@@ -1773,6 +1774,18 @@ fn admit_heap_pass_frame(last_stamp: &AtomicU64, frame: u64) -> bool {
     last_stamp.fetch_max(stamp, Ordering::AcqRel) < stamp
 }
 
+/// Per host view heap, by its address: the stamp of its last pass of
+/// [`State::heap_buffers`] ([`admit_heap_pass_frame`]). Dropped with the
+/// heap ([`forget_heap_at`]), so a later heap at the address starts with none.
+static HEAP_PASS_FRAMES: Mutex<Option<std::collections::HashMap<usize, std::sync::Arc<AtomicU64>>>> =
+    Mutex::new(None);
+
+/// The pass stamp of the host view heap at `host_ptr` ([`HEAP_PASS_FRAMES`]).
+fn heap_pass_gate(host_ptr: usize) -> std::sync::Arc<AtomicU64> {
+    let mut gates = HEAP_PASS_FRAMES.lock().unwrap_or_else(|e| e.into_inner());
+    gates.get_or_insert_with(Default::default).entry(host_ptr).or_default().clone()
+}
+
 /// Per host view heap: what each slot's buffer view reads, kept from pass to
 /// pass ([`Picks`]). A heap's entry is dropped with the heap
 /// ([`forget_heap`]). Without that, entries for destroyed heaps outlive them
@@ -1798,6 +1811,9 @@ fn forget_heap_at(host_ptr: usize) {
         .as_mut()
         .and_then(|kept| kept.remove(&host_ptr));
     drop(gone);
+    if let Some(gates) = HEAP_PASS_FRAMES.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        gates.remove(&host_ptr);
+    }
 }
 
 impl<T> Picks<T> {
@@ -2038,6 +2054,24 @@ fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Optio
     Some(gpu)
 }
 
+/// The host address of a root constant buffer view at `address` in an
+/// upload block whose copy holds it at `gpu`, with `left` bytes of the
+/// block from there: `gpu` if on 256 bytes, as a constant buffer view must
+/// be; else a copy of its own in the list's scratch memory (on 256 bytes),
+/// filled from the block when the list is submitted, as [`root_view`] does
+/// for title memory. Before, such a view was looked up as title memory,
+/// which could make a window of copies over the layer's own memory.
+/// shortcut: 64 KiB at most, cut at the block's end, as root views are.
+fn upload_cbv(list: &HostList, address: u64, gpu: u64, left: u64) -> Option<u64> {
+    if gpu.is_multiple_of(256) {
+        return Some(gpu);
+    }
+    let len = left.min(1 << 16);
+    let (gpu, to) = list.scratch(len)?;
+    list.defer_fill(to, address as *const u8, len as usize, crate::host::StepFrom::FillRoot);
+    Some(gpu)
+}
+
 /// The user-data dword `USER_VIEW_BIAS` of the root view at `slot` of
 /// `roots`: the bytes it begins past 16 in the host copy `find` gives for
 /// its address (`State::root_uav`, `State::root_srv`), or in a block
@@ -2088,6 +2122,16 @@ fn refresh_root_srv(list: &HostList, shadow: &std::sync::Arc<crate::shadow::Shad
 /// Binds host address `gpu` as the root SRV at `param`, or with none the
 /// buffer of zeros (`crate::shadow::zeros`): what a null view reads. False
 /// if there is nothing to bind.
+/// The host address a root constant buffer view is bound at: `found`, its
+/// memory's host copy (`None`: the title did not set the view, or no copy
+/// was found), else the buffer of zeros `zeros` gives, as for a root shader
+/// resource view (STAB-005 D-4). Left unbound, the shader read the last
+/// draw's constants at that parameter. `None` only without a buffer of
+/// zeros.
+fn root_cbv_gpu(found: Option<u64>, zeros: impl FnOnce() -> Option<u64>) -> Option<u64> {
+    found.or_else(zeros)
+}
+
 fn root_srv_at(sent: &mut Sent, list: &HostList, gpu: Option<u64>, param: u32, compute: bool) -> bool {
     let Some(gpu) = gpu.or_else(crate::shadow::zeros) else {
         return false;
@@ -2538,8 +2582,8 @@ impl State {
             input_copies,
             recycled_clean,
         } = self;
-        for &(heap, first, n) in dynamic.iter() {
-            crate::descriptor::release_dynamic(heap, first, n);
+        for &(heap, generation, first, n) in dynamic.iter() {
+            crate::descriptor::release_dynamic(heap, generation, first, n);
         }
         *hud_radar_group = 0;
         *pipeline = 0;
@@ -3005,12 +3049,16 @@ impl State {
     }
 
     fn cache_blend_factor(&mut self, factor: Option<&[f32; 4]>) -> bool {
-        if let (Some(prev), Some(next)) = (self.blend, factor)
-            && f32_array_eq(&prev, next)
+        // A null factor is {1, 1, 1, 1} (D3D12), kept as that: `None` is
+        // "never set", which `set_again` does not send again after a cut
+        // or a foreign recording (STAB-005 D-9).
+        let next = factor.copied().unwrap_or([1.0; 4]);
+        if let Some(prev) = self.blend
+            && f32_array_eq(&prev, &next)
         {
             return false;
         }
-        self.blend = factor.copied();
+        self.blend = Some(next);
         true
     }
 
@@ -3693,6 +3741,14 @@ impl State {
                         if srv && !root_srv_at(&mut self.sent, list, None, param, compute) {
                             return false;
                         }
+                        // A constant buffer view too: left unbound, the
+                        // shader read the last draw's constants, or after a
+                        // change of root signature, nothing D3D12 defines.
+                        if !srv && let Some(gpu) = root_cbv_gpu(None, crate::shadow::zeros) {
+                            // SAFETY: an open list; the buffer of zeros lives
+                            // as long as the process.
+                            unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu) };
+                        }
                         continue;
                     };
                     if srv {
@@ -3708,15 +3764,27 @@ impl State {
                         continue;
                     }
                     // A constant buffer view inside a block the list handed
-                    // out: the block's bytes (on 256 bytes of it only).
-                    let block = self
-                        .upload_view(list, address)
-                        .map(|(_, _, gpu, _)| gpu)
-                        .filter(|gpu| gpu % 256 == 0);
-                    let Some(gpu) = block.or_else(|| root_view(list, &mut self.memo, address, size)) else {
+                    // out: the block's bytes ([`upload_cbv`]). The block is
+                    // ours, not title memory: no look-up of title memory
+                    // there (STAB-005 D-10).
+                    let in_block = self.upload_blocks.iter().any(|b| b.start <= address && address - b.start < b.len);
+                    let found = if in_block {
+                        self.upload_view(list, address).and_then(|(_, _, gpu, left)| upload_cbv(list, address, gpu, left))
+                    } else {
+                        root_view(list, &mut self.memo, address, size)
+                    };
+                    if found.is_none() {
+                        once!(
+                            address = format_args!("{address:#x}"),
+                            "root view: no host copy of a constant buffer view's memory; it reads zeros (said once)"
+                        );
+                    }
+                    let Some(gpu) = root_cbv_gpu(found, crate::shadow::zeros) else {
                         continue;
                     };
-                    // SAFETY: an open list; the address is in live memory.
+                    // SAFETY: an open list; the address is in live memory
+                    // (or the buffer of zeros, which lives as long as the
+                    // process).
                     unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu) };
                 }
             }
@@ -3822,7 +3890,7 @@ impl State {
                 };
                 #[cfg(feature = "diagnostics")]
                 crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::SLOTS_ROOT_UAVS, 1);
-                self.dynamic.push((key.0, index, 1));
+                self.dynamic.push((key.0, heap.generation, index, 1));
                 if let Some((a, s)) = &shadow {
                     // SAFETY: a live buffer.
                     let base = unsafe { s.buffer.GetGPUVirtualAddress() };
@@ -3966,7 +4034,7 @@ impl State {
     /// its host slot and its memory brought up to date when `list` is
     /// submitted. Tables tell us which views a draw reads; nothing tells
     /// us which of the heap's a computed index names, so all of them are
-    /// made ready, once per list.
+    /// made ready, once per list and heap (the pass once a frame per heap).
     /// shortcut: the buffers are read, not written: what such a shader
     /// writes through a picked unordered access view stays in the host
     /// copy. A list refreshes them where it first runs such a shader;
@@ -3999,26 +4067,30 @@ impl State {
         if let Some(buffer) = host.strides_buffer() {
             list.keep(buffer);
         }
-        // One key per list, as textures have: no title resource is there.
-        const ONCE: usize = usize::MAX - 0x5e;
-        if !list.first_use(ONCE) {
+        // One key per list and host heap, as textures have one per texture:
+        // bit 63 set and 62 clear, which no title address, buffer or
+        // `crate::memory` key (bits 63 and 62 set) has.
+        let host_key = std::ptr::from_ref(host) as usize;
+        if !list.first_use(1 << 63 | host_key) {
             return Some(gpu);
         }
-        // The pass itself once per frame: per list it ran up to 51 times a
-        // frame over 81,000 views and 4,100 host copies, 18 s of every
-        // frame.
+        // The pass itself once per frame for each host heap: per list it
+        // ran up to 51 times a frame over 81,000 views and 4,100 host
+        // copies, 18 s of every frame. Per heap, not once for all of them:
+        // a heap whose lists came after another heap's every frame went
+        // without one (STAB-005 D-2).
         // shortcut: what the title writes into such buffers between lists
         // of one frame is seen a frame late.
-        static FRAME: AtomicU64 = AtomicU64::new(0);
         static WHOLE_PASS: Mutex<()> = Mutex::new(());
+        let gate = heap_pass_gate(host_key);
         let frame = crate::frame::current();
-        if FRAME.load(Ordering::Acquire) >= frame.saturating_add(1) {
+        if gate.load(Ordering::Acquire) >= frame.saturating_add(1) {
             return Some(gpu);
         }
         // Serialize admitted passes through refresh so a later frame cannot
         // overtake an earlier frame's copies.
         let _pass = WHOLE_PASS.lock().unwrap_or_else(|e| e.into_inner());
-        if !admit_heap_pass_frame(&FRAME, frame) {
+        if !admit_heap_pass_frame(&gate, frame) {
             return Some(gpu);
         }
         let started = std::time::Instant::now();
@@ -4438,9 +4510,19 @@ impl State {
         list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z}"), true));
         #[cfg(not(feature = "diagnostics"))]
         list.note_program(|| self.program_text("dispatch"));
+        let base = group_base(p);
+        let groups = [x, y, z];
+        let ([x, y, z], cut) = host_groups(groups, base.is_some());
+        if cut {
+            once!(
+                ?groups,
+                "dispatch: more than 65,535 groups in a dimension is undefined on the host (D3D12's limit); cut to \
+                 65,535 there (said once)"
+            );
+        }
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
-        match group_base(p) {
+        match base {
             Some((param, dword)) if x > crate::indirect::PART => {
                 // More than the host runs in one dimension: in parts.
                 // SAFETY: an open list with everything set; the parameter
@@ -6553,7 +6635,9 @@ impl State {
             Some(first) => (first, SINGLES_AT_ONCE),
             None => (host.dynamic(1)?, 1),
         };
-        self.dynamic.push((heap_key, first, n));
+        // The heap at `heap_key` is the bound one (the caller's): live.
+        let generation = crate::descriptor::heap(heap_key as This).generation;
+        self.dynamic.push((heap_key, generation, first, n));
         #[cfg(feature = "diagnostics")]
         crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::LIST_SINGLES, u64::from(n));
         self.singles.1.extend((first + 1..first + n).rev());
@@ -6668,19 +6752,22 @@ impl State {
         let ready = self.prepare(list, false);
         // A pipeline with the rectangle geometry stage draws the title's
         // vertices as they are; any other gets its rectangles expanded.
+        // shortcut: but one with no per-vertex inputs (corners made from
+        // the vertex number), which has nothing to expand: its vertices are
+        // drawn as the title gave them, each rectangle's first triangle, as
+        // indirect ones are (STAB-005 D-5).
         let rects = self.topology == RECTANGLES && !self.completes_rects();
-        let ran = ready && (!rects || self.rectangles(list, vertices, first));
-        if rects {
+        let expand = rects && self.rects_have_vertex_inputs();
+        if rects && !expand {
+            once!("rectangles: ones without vertex inputs drawn as their first triangle");
+        }
+        let drawn = rect_draw(vertices, first, expand);
+        let ran = ready && drawn.is_some() && (!expand || self.rectangles(list, vertices, first));
+        if expand {
             // (the expansion set vertex buffers of its own on the host list)
             self.input_vertex = None;
         }
-        if ran {
-            // Rectangles were expanded into their own vertex buffers.
-            let (count, from) = if rects {
-                (vertices / 3 * 6, 0)
-            } else {
-                (vertices, first)
-            };
+        if let (true, Some((count, from))) = (ran, drawn) {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("draw {count}x{instances}"), false));
             #[cfg(not(feature = "diagnostics"))]
@@ -6746,6 +6833,13 @@ impl State {
     /// geometry stage rectangle pipelines get (`HostPipeline::rects`).
     fn completes_rects(&self) -> bool {
         crate::pipeline::host_pipeline(self.pipeline as This).is_some_and(|p| p.rects)
+    }
+
+    /// Whether the bound pipeline has per-vertex inputs, which
+    /// [`State::rectangles`] expands (true with no host pipeline: the
+    /// expansion refuses it).
+    fn rects_have_vertex_inputs(&self) -> bool {
+        crate::pipeline::host_pipeline(self.pipeline as This).is_none_or(|p| p.inputs.iter().any(|e| !e.per_instance))
     }
 
     /// Draw the legacy frontend projection on its authored canvas (Darner / DexNom).
@@ -7253,6 +7347,14 @@ impl State {
     }
 }
 
+/// The vertex count and first vertex of a direct draw of `vertices` from
+/// `first` in the console's rectangles: with them `expand`ed
+/// ([`State::rectangles`]), two triangles a rectangle from 0 in their own
+/// vertex buffers (`None` past u32); else the title's own.
+fn rect_draw(vertices: u32, first: u32, expand: bool) -> Option<(u32, u32)> {
+    if expand { (vertices / 3).checked_mul(6).map(|count| (count, 0)) } else { Some((vertices, first)) }
+}
+
 /// The thread groups that hold `threads` threads in each dimension of a
 /// compute pipeline's program: each count divided by the console program's
 /// group size, rounded up. The host starts every lane of the last group.
@@ -7267,6 +7369,17 @@ fn groups_of(p: &HostPipeline, threads: [u32; 3]) -> [u32; 3] {
         return threads;
     };
     std::array::from_fn(|d| threads[d].div_ceil(group[d]))
+}
+
+/// The thread groups a direct dispatch of `groups` runs on the host, and
+/// whether a dimension was cut: past [`crate::indirect::PART`] (65,535,
+/// D3D12's limit) a dimension is undefined on the host, so it is cut to
+/// that, as mesh and indirect dispatches are. Not x of a program that
+/// takes its first group's number (`split`): that one runs in parts.
+fn host_groups(groups: [u32; 3], split: bool) -> ([u32; 3], bool) {
+    let most = crate::indirect::PART;
+    let host: [u32; 3] = std::array::from_fn(|d| if d == 0 && split { groups[0] } else { groups[d].min(most) });
+    (host, host != groups)
 }
 
 /// Diagnostics: indirect dispatches of programs with a group base executed
@@ -7925,19 +8038,33 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
 }
 
 fn emit_topology(list: &HostList, topology: u32) {
-    let host = match topology {
-        RECTANGLES => 4,
-        TRIANGLE_FAN | LINE_LOOP | QUADS | QUAD_STRIP => {
+    let host = host_topology(topology);
+    match topology {
+        TRIANGLE_FAN | QUADS | QUAD_STRIP => {
             once!(topology, "topology: a console topology is drawn as a triangle list");
-            4
         }
-        t => t,
-    };
+        LINE_LOOP => once!("topology: a line loop is drawn as a line strip, without its closing line"),
+        _ => {}
+    }
     // SAFETY: an open list.
     unsafe {
         list.list
             .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(host as i32))
     };
+}
+
+/// The host topology (`D3D_PRIMITIVE_TOPOLOGY`) a title topology is drawn
+/// in: the console's own as triangle lists (rectangles expanded or
+/// completed, `State::rectangles`; fans and quads with no expansion, the
+/// documented shortcut), but a line loop as a line strip (3), which matches
+/// the line type of its pipeline, where a triangle list does not
+/// (STAB-005 D-6).
+fn host_topology(topology: u32) -> u32 {
+    match topology {
+        RECTANGLES | TRIANGLE_FAN | QUADS | QUAD_STRIP => 4,
+        LINE_LOOP => 3,
+        t => t,
+    }
 }
 
 fn f32_array_eq<const N: usize>(a: &[f32; N], b: &[f32; N]) -> bool {
@@ -7972,6 +8099,22 @@ mod fixed_state_tests {
         assert!(f32_array_eq(&[0.0, 1.0, -0.0, 2.5], &[0.0, 1.0, -0.0, 2.5]));
         assert!(!f32_array_eq(&[0.0, 1.0], &[-0.0, 1.0]));
         assert!(f32_array_eq(&[f32::NAN], &[f32::NAN]));
+    }
+
+    /// STAB-005 D-9: a null blend factor is kept as {1, 1, 1, 1}, so a cut
+    /// or a foreign recording sends it again (`set_again` sends only a
+    /// kept factor), and it matches an explicit {1, 1, 1, 1}.
+    #[test]
+    fn a_null_blend_factor_is_kept_as_ones() {
+        let mut state = State::default();
+        assert_eq!(state.blend, None);
+        assert!(state.cache_blend_factor(Some(&[0.5; 4])));
+        assert!(state.cache_blend_factor(None));
+        assert_eq!(state.blend, Some([1.0; 4]));
+        assert!(!state.cache_blend_factor(None));
+        assert!(!state.cache_blend_factor(Some(&[1.0; 4])));
+        assert!(state.cache_blend_factor(Some(&[0.5; 4])));
+        assert_eq!(state.blend, Some([0.5; 4]));
     }
 
     #[test]
@@ -8211,6 +8354,75 @@ mod tests {
         assert!(vertices_fit(100, 300, 16, 6400));
     }
 
+    /// STAB-005 D-10: a root constant buffer view in an upload block on 256
+    /// bytes of the block's copy is bound there, with nothing recorded or
+    /// looked up (one off 256 bytes takes a scratch copy filled from the
+    /// block, which needs a host and is not run here).
+    #[test]
+    fn an_upload_block_cbv_on_256_bytes_is_bound_in_the_blocks_copy() {
+        let (list, log) = crate::host::pix_test_support::mock_host_list();
+        assert_eq!(upload_cbv(&list, 0x1234_5600, 0x8000_0100, 0x400), Some(0x8000_0100));
+        assert!(log.ops.lock().unwrap().is_empty(), "nothing recorded");
+        assert!(log.failures.lock().unwrap().is_empty());
+    }
+
+    /// STAB-005 D-6: a line loop is sent as a line strip (D3D 3), a
+    /// line-type topology; the console's other own topologies stay
+    /// triangle lists, and the host's own pass through.
+    #[test]
+    fn line_loops_are_drawn_as_line_strips() {
+        assert_eq!(host_topology(LINE_LOOP), 3);
+        for t in [RECTANGLES, TRIANGLE_FAN, QUADS, QUAD_STRIP] {
+            assert_eq!(host_topology(t), 4, "topology {t}");
+        }
+        for t in [1, 2, 3, 4, 5, 33] {
+            assert_eq!(host_topology(t), t);
+        }
+    }
+
+    /// STAB-005 D-5: a direct rectangle draw that is not expanded (no
+    /// per-vertex inputs) keeps the title's count and first vertex; an
+    /// expanded one draws two triangles a rectangle from 0, and one whose
+    /// count passes u32 is not drawn.
+    #[test]
+    fn rectangle_draws_keep_the_titles_vertices_unless_expanded() {
+        // Before, `draw(3, first = 6)` drew vertices 0..6 here.
+        assert_eq!(rect_draw(3, 6, false), Some((3, 6)));
+        assert_eq!(rect_draw(3, 6, true), Some((6, 0)));
+        assert_eq!(rect_draw(7, 0, true), Some((12, 0)));
+        assert_eq!(rect_draw(u32::MAX, 0, false), Some((u32::MAX, 0)));
+        // `u32::MAX / 3 * 6` wrapped before.
+        assert_eq!(rect_draw(u32::MAX, 0, true), None);
+    }
+
+    /// STAB-005 D-4: a root constant buffer view the title did not set, or
+    /// whose memory has no host copy, is bound to the buffer of zeros, not
+    /// left as the last draw's; one found keeps its address.
+    #[test]
+    fn unresolved_root_cbv_reads_zeros() {
+        const ZEROS: u64 = 0x7_0000;
+        assert_eq!(root_cbv_gpu(None, || Some(ZEROS)), Some(ZEROS));
+        assert_eq!(root_cbv_gpu(Some(0x1_0100), || panic!("zeros asked for a view that was found")), Some(0x1_0100));
+        // No buffer of zeros (no host): nothing to bind.
+        assert_eq!(root_cbv_gpu(None, || None), None);
+    }
+
+    /// STAB-005 D-1: a direct dispatch past D3D12's 65,535 groups in a
+    /// dimension is cut to it, but x of a program run in parts.
+    #[test]
+    fn direct_dispatch_groups_are_cut_to_the_host_limit() {
+        let part = crate::indirect::PART;
+        // In range: as asked, nothing cut.
+        assert_eq!(host_groups([part, part, part], false), ([part, part, part], false));
+        assert_eq!(host_groups([1, 1, 1], true), ([1, 1, 1], false));
+        // x of a program without a group base, and y and z of any.
+        assert_eq!(host_groups([115_200, 1, 1], false), ([part, 1, 1], true));
+        assert_eq!(host_groups([4, 70_000, u32::MAX], false), ([4, part, part], true));
+        assert_eq!(host_groups([4, 1, 70_000], true), ([4, 1, part], true));
+        // x of a program with a group base stays whole: it runs in parts.
+        assert_eq!(host_groups([115_200, 1, 1], true), ([115_200, 1, 1], false));
+    }
+
     #[test]
     fn forgetting_a_heap_drops_only_that_heaps_picks() {
         let (gone, kept) = (usize::MAX - 1, usize::MAX - 2);
@@ -8229,6 +8441,25 @@ mod tests {
         assert!(picks.contains_key(&kept), "another heap's picks must stay");
         drop(guard);
         forget_heap_at(kept);
+    }
+
+    /// STAB-005 D-2: each host view heap has its own frame gate for the
+    /// heap-buffer pass, so one heap's pass in a frame does not keep
+    /// another's out, and a heap's gate goes with it.
+    #[test]
+    fn heap_buffer_pass_is_gated_per_heap() {
+        let (a, b) = (usize::MAX - 0x101, usize::MAX - 0x102);
+        assert!(admit_heap_pass_frame(&heap_pass_gate(a), 7));
+        // Heap A's pass in frame 7 is done; heap B still gets its own.
+        assert!(!admit_heap_pass_frame(&heap_pass_gate(a), 7));
+        assert!(admit_heap_pass_frame(&heap_pass_gate(b), 7));
+        assert!(!admit_heap_pass_frame(&heap_pass_gate(b), 7));
+        assert!(admit_heap_pass_frame(&heap_pass_gate(a), 8));
+        // A heap made later at A's address starts with no pass.
+        forget_heap_at(a);
+        assert_eq!(heap_pass_gate(a).load(Ordering::Acquire), 0);
+        forget_heap_at(a);
+        forget_heap_at(b);
     }
 
     #[test]

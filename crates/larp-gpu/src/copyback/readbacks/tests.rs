@@ -553,3 +553,63 @@ fn seqlock_concurrent_land_and_upload_never_produce_false_different() {
         not_judged_count.load(Relaxed)
     );
 }
+
+#[test]
+fn a_landing_tries_every_range_and_says_whether_all_went_in() {
+    let mut tried = Vec::new();
+    let whole = write_ranges(&[(0, 4), (8, 12), (16, 20)], |from, to| {
+        tried.push((from, to));
+        from != 8
+    });
+    assert!(!whole, "a range not written makes the landing not whole");
+    assert_eq!(tried, [(0, 4), (8, 12), (16, 20)], "a failed range must not stop the ranges after it");
+    assert!(write_ranges(&[(0, 4), (8, 12)], |_, _| true));
+    assert!(write_ranges(&[], |_, _| false), "no range: nothing left unwritten");
+}
+
+#[test]
+fn a_landing_not_written_whole_is_not_taken_as_landed() {
+    let buf = vec![0x44u8; 64];
+    let rb = test_readback(&buf);
+    let not_written = EVER[NOT_WRITTEN].load(Relaxed);
+
+    // A whole landing of a copy sent in frame 6 is the newest landed.
+    settle(&rb, 6, true, 64);
+    assert_eq!(rb.landed_sent.load(Relaxed), 7);
+
+    // One with a piece not written leaves the last whole one standing and
+    // is counted apart.
+    rb.begin_land();
+    rb.finish_land(Some(*blake3::hash(&buf).as_bytes()));
+    settle(&rb, 9, false, 64);
+    assert_eq!(rb.landed_sent.load(Relaxed), 7, "unwritten bytes must not be taken as the newest landed");
+    assert!(EVER[NOT_WRITTEN].load(Relaxed) > not_written);
+    assert_eq!(rb.seq.load(Relaxed) % 2, 0, "the landing is ended either way");
+}
+
+#[test]
+fn a_release_waits_for_a_landing_without_holding_the_objects() {
+    let buf = vec![0x55u8; 256];
+    let start = buf.as_ptr() as usize;
+    created(start, buf.len(), true);
+    let rb = at(start).expect("the object just made");
+    // A landing under way holds `alive`.
+    let landing = rb.lock_alive();
+    let releasing = std::thread::spawn(move || released(start));
+    // The release has taken the object out of the map and waits for the
+    // landing; meanwhile the map must stay readable (every lock's `at`).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if let Ok(map) = OBJECTS.try_read()
+            && !map.contains_key(&start)
+        {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "the map stayed locked while the release waited");
+        std::thread::yield_now();
+    }
+    assert!(*landing, "not let go while the landing writes");
+    drop(landing);
+    assert!(releasing.join().unwrap());
+    assert!(!*rb.lock_alive());
+}

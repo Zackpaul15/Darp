@@ -68,6 +68,16 @@ pub(crate) struct Heap {
     /// 3); slots written before wait in `pending`.
     host: std::sync::OnceLock<Option<host::HostHeap>>,
     pending: std::sync::Mutex<Vec<u32>>,
+    /// This heap among all made in the run ([`next_generation`]): a later
+    /// heap at the same address has another, so what a list holds of this
+    /// one is not given back to that one ([`release_dynamic`]).
+    pub(crate) generation: u64,
+}
+
+/// A number for a heap being made, never given before in the run.
+fn next_generation() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 pub(crate) fn heap<'a>(this: This) -> &'a Heap {
@@ -140,7 +150,8 @@ const SHADER_VISIBLE: u32 = 1;
 pub(crate) fn test_view_heap() -> Box<Heap> {
     Box::new(Heap { object: Object::new(&FUNCTIONS),
         desc: HeapDesc { kind: VIEWS_KIND, count: 32, flags: SHADER_VISIBLE, nodes: 0 },
-        start: 0, memory: None, host: Default::default(), pending: Default::default() })
+        start: 0, memory: None, host: Default::default(), pending: Default::default(),
+        generation: next_generation() })
 }
 
 /// Shader-visible heaps by address range, for mirroring descriptor writes:
@@ -310,15 +321,25 @@ pub(crate) fn unmake_shown(handle: u64, texture: &windows::Win32::Graphics::Dire
 }
 
 /// Gives back dynamic slots of the host heap behind the title heap at
-/// `heap`, if that heap still exists.
-pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
+/// `heap` of `generation` ([`Heap::generation`]), if that heap still
+/// exists: not those of a later heap made at the same address, which
+/// other lists may hold (STAB-005 D-3).
+pub(crate) fn release_dynamic(heap: usize, generation: u64, first: u32, n: u32) {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    if heaps.iter().any(|&(_, _, h)| h == heap)
-        // SAFETY: registered heaps are live (removed when dropped).
-        && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
+    if let Some(heap) = registered(&heaps, heap, generation)
+        && let Some(Some(host)) = heap.host.get()
     {
         host.release(first, n);
     }
+}
+
+/// The heap at `heap` among the registered `heaps`, if it is there and of
+/// `generation`.
+fn registered<'a>(heaps: &[(u64, u64, usize)], heap: usize, generation: u64) -> Option<&'a Heap> {
+    heaps.iter().any(|&(_, _, h)| h == heap).then_some(())?;
+    // SAFETY: registered heaps are live (removed when dropped).
+    let found = unsafe { &*(heap as *const Heap) };
+    (found.generation == generation).then_some(found)
 }
 
 impl Drop for Heap {
@@ -1891,6 +1912,7 @@ pub(crate) extern "system" fn create_heap(
         memory,
         host: std::sync::OnceLock::new(),
         pending: Default::default(),
+        generation: next_generation(),
     });
     if visible {
         let at = std::ptr::from_ref::<Heap>(&heap) as usize;
@@ -1932,6 +1954,23 @@ static FUNCTIONS: Table<24> = {
 #[cfg(test)]
 mod tests {
     use super::{SHAPES, due, fill_text, normalize_placed_desc, shape_of};
+
+    /// STAB-005 D-3: dynamic slots are given back to the heap they were
+    /// taken from only: a later heap at the same address has another
+    /// generation and is not found for them.
+    #[test]
+    fn dynamic_slots_are_released_only_to_their_heaps_generation() {
+        let heap = super::test_view_heap();
+        let later = super::test_view_heap();
+        assert_ne!(heap.generation, later.generation);
+        let at = std::ptr::from_ref::<super::Heap>(&heap) as usize;
+        let heaps = [(0, 0, at)];
+        assert!(super::registered(&heaps, at, heap.generation).is_some());
+        // The same address under another heap's generation: not this heap.
+        assert!(super::registered(&heaps, at, later.generation).is_none());
+        // An address not registered (a dropped heap): none.
+        assert!(super::registered(&[], at, heap.generation).is_none());
+    }
 
     #[test]
     fn fill_line_is_due_once_per_interval() {

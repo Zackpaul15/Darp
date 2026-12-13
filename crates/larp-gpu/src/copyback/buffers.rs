@@ -201,6 +201,8 @@ pub(crate) struct Kept {
 /// An item's block.
 struct ItemBlock {
     block: Block,
+    /// The item's texture (its resource object); 0 once the title released
+    /// it ([`forget`]): its copies are then not recorded.
     resource: usize,
     subresource: u32,
     footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
@@ -422,13 +424,21 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
     Ok(data)
 }
 
-/// The title released `resource`: its buffer goes ([`release`]).
+/// The title released `resource`: its buffer goes ([`release`]), and the
+/// blocks of items over it name it no longer (an item's block stays until
+/// the item is freed, [`item_free`]).
 pub(crate) fn forget(resource: usize) {
-    if !kept().by_resource.contains_key(&resource) {
-        return;
+    {
+        let kepts = kept();
+        if !kepts.by_resource.contains_key(&resource) && !kepts.items.values().any(|b| b.resource == resource) {
+            return;
+        }
     }
     let k = {
         let mut kepts = kept_mut();
+        for b in kepts.items.values_mut().filter(|b| b.resource == resource) {
+            b.resource = 0;
+        }
         let Some(k) = kepts.by_resource.remove(&resource) else {
             return;
         };
@@ -550,6 +560,13 @@ pub fn card_written(resource: usize) -> bool {
         && crate::resource::host_copy(this).is_some()
 }
 
+/// Whether `level` / `slice` lie outside a texture of `mips` levels and
+/// `slices` array slices (a 3D texture's slice is not checked: its index is
+/// the level alone).
+fn out_of_range(level: u32, slice: u32, mips: u32, slices: u16, three_d: bool) -> bool {
+    level >= mips || (!three_d && slice >= u32::from(slices.max(1)))
+}
+
 /// A block for an item over card-written texture `resource`
 /// ([`card_written`]) of the title's level `level` and slice `slice`,
 /// rows at the item's pitch `pitch`, at least `size` bytes: its address.
@@ -561,8 +578,15 @@ pub fn item_block(resource: usize, level: u32, slice: u32, pitch: u32, size: u32
     // SAFETY: a live texture.
     let d = unsafe { copy.texture.GetDesc() };
     let mips = u32::from(d.MipLevels).max(1);
-    let subresource =
-        if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { level } else { level + slice * mips };
+    let three_d = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    // A level or slice the texture does not have is said (STAB-005 CB-6):
+    // what the host's footprint call gives for such an index is not known,
+    // and an `Err` here stops the process (`apps/larp` `copyback`), so the
+    // block is made as before; the line shows whether the title asks for one.
+    if out_of_range(level, slice, mips, d.DepthOrArraySize, three_d) {
+        once!(level, slice, mips, slices = d.DepthOrArraySize, "a readback item names a level or slice its texture does not have");
+    }
+    let subresource = if three_d { level } else { level + slice * mips };
     let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
     let mut rows = 0u32;
     // SAFETY: outputs for one subresource.
@@ -600,6 +624,13 @@ pub fn item_copy(list: usize, block: usize) -> bool {
     let Some((buffer, resource, subresource, footprint, rows)) = found else {
         return false;
     };
+    // Its texture released before the copy: nothing to copy from (the
+    // pointer would name a freed object, or another made at its address).
+    if resource == 0 {
+        add(ITEM_NOT_COPIED, 1);
+        once!("a readback item's copy was asked for after its texture was released: not recorded");
+        return true;
+    }
     if crate::list::copy_into_block(list as crate::object::This, resource as crate::object::This, subresource, &buffer, footprint) {
         add(ITEM_COPIES, 1);
         add(COPIES_BY + Case::Item as usize, 1);
@@ -769,3 +800,24 @@ pub(super) fn report(frames: f64) {
         ever[READ_LATE + 4],
     );
 }
+
+#[cfg(test)]
+mod item_range_tests {
+    use super::out_of_range;
+
+    #[test]
+    fn a_level_or_slice_past_the_texture_is_out_of_range() {
+        // 4 levels, 6 slices.
+        assert!(!out_of_range(0, 0, 4, 6, false));
+        assert!(!out_of_range(3, 5, 4, 6, false));
+        assert!(out_of_range(4, 0, 4, 6, false));
+        assert!(out_of_range(0, 6, 4, 6, false));
+        // A 3D texture's slice is not an index of its own.
+        assert!(!out_of_range(1, 40, 4, 6, true));
+        assert!(out_of_range(4, 0, 4, 6, true));
+        // An array size of 0 reads as one slice.
+        assert!(!out_of_range(0, 0, 1, 0, false));
+        assert!(out_of_range(0, 1, 1, 0, false));
+    }
+}
+
