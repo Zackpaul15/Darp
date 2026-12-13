@@ -31,7 +31,7 @@ Press `Alt + Enter` in-game to toggle borderless fullscreen. To start that way e
 
 ### 4. I don't see `series-s.cmd`, `series-x.cmd`, or `configure.cmd`!
 - **Windows may be hiding the file extensions.** Look for `configure`, `series-s` and `series-x` in your `Darp\` folder.
-- **You may have the source code instead of the program.** Download the `...-FULL.zip` from [Releases](https://github.com/larpcity/larp/releases), not "Source code (zip)". The `...-UPDATE.zip` is only for updating an existing `Darp\` folder. See [which release to download](releases.md).
+- **You may have the source code instead of the program.** Download `Darp-<tag>-windows-x64.zip` from [Releases](https://github.com/Zackpaul15/Darp/releases), not "Source code (zip)". See [which release to download](releases.md).
 
 ---
 

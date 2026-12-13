@@ -50,7 +50,7 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
   1. When a buffer's `getDimensions` size query shared a uniform heap handle with the buffer's loads.
   2. When compiling pixel shader `cad3ecfdcdcf2a7d` (breakable-glass alpha prepass).
 - **Fix:**
-  1. On the [Releases page](https://github.com/larpcity/larp/releases), choose the newest **AMD Radeon [Test]** pre-release. Extract its Windows AMD **UPDATE** zip over your existing Darp installation, or choose **FULL** for a fresh install. See [release channels](releases.md#channels).
+  1. Install the newest Darp release from the [Releases page](https://github.com/Zackpaul15/Darp/releases); see [updating without recompiling shaders](releases.md#updating-without-recompiling-shaders).
   2. **Delete the entire `Darp\cache` folder** (mandatory — otherwise previously cached DXIL before the translator fix will still be fed to `amdxc64.dll`!).
   3. Launch `series-s.cmd`.
   4. If a specific new shader hash still faults on an experimental AMD driver, you can skip it via `$env:LARP_LEAVE_OUT = '<16-char-hex-hash>'`.
