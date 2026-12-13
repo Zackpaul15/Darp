@@ -268,7 +268,9 @@ const VERIFY_EQUAL: usize = 38;
 const VERIFY_DIFFERENT: usize = 39;
 #[cfg(feature = "diagnostics")]
 const VERIFY_SKIPPED: usize = 40;
-const N: usize = 41;
+/// Landings with a piece not written into title memory ([`settle`]).
+const NOT_WRITTEN: usize = 41;
+const N: usize = 42;
 
 static EVER: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 
@@ -580,25 +582,58 @@ pub(crate) fn land(backs: Vec<Back>) {
             continue;
         }
         rb.begin_land();
-        for &(from, to) in &c.ranges {
+        let whole = write_ranges(&c.ranges, |from, to| {
             let at = rb.start + from;
             let len = to - from;
             crate::watch::our_write(at, len, || {
                 // SAFETY: this interval lies in the mapped range and was copied by the GPU.
-                crate::host::write_mapped(at as *mut u8, unsafe { data.cast::<u8>().add(from) }, len);
-            });
-        }
+                crate::host::write_mapped(at as *mut u8, unsafe { data.cast::<u8>().add(from) }, len)
+            })
+        });
         // SAFETY: mapped above; nothing written.
         unsafe { c.buffer.Unmap(0, Some(&D3D12_RANGE::default())) };
         // The whole object as the layer leaves it: what a lock's close and
-        // the check compare title memory with.
+        // the check compare title memory with. Taken whether or not every
+        // byte went in (it hashes what title memory holds), and always: it
+        // ends the landing (`seq` even again).
         rb.finish_land(title_hash(rb));
-        rb.landed_sent.store(back.frame + 1, Relaxed);
-        #[cfg(feature = "diagnostics")]
-        rb.landings.fetch_add(1, Relaxed);
-        add(LANDED, 1);
-        add(LANDED_BYTES, c.bytes());
+        settle(rb, back.frame, whole, c.bytes());
     }
+}
+
+/// Writes each of `ranges` with `write` (false: a piece of it was not
+/// written), every one tried whatever the ones before did. Whether all were
+/// written whole.
+fn write_ranges(ranges: &[(usize, usize)], mut write: impl FnMut(usize, usize) -> bool) -> bool {
+    let mut whole = true;
+    for &(from, to) in ranges {
+        whole &= write(from, to);
+    }
+    whole
+}
+
+/// After a landing of a copy sent in `frame` (`bytes` of it) whose writes
+/// into title memory went in whole or not: a whole one is the newest
+/// landed. One with a piece not written (`crate::host::write_mapped`: a page
+/// that could not be written) is not: title memory may hold older bytes
+/// there, so `landed_sent` stays where it was and the copy is counted apart,
+/// not as landed (said once).
+fn settle(rb: &Readback, frame: u64, whole: bool, bytes: u64) {
+    if !whole {
+        add(NOT_WRITTEN, 1);
+        once!(
+            start = format_args!("{:#x}", rb.start),
+            len = rb.len,
+            "a readback object's landing was not written whole into title memory (a page not writable): not taken as \
+             landed (said once; counted)"
+        );
+        return;
+    }
+    rb.landed_sent.store(frame + 1, Relaxed);
+    #[cfg(feature = "diagnostics")]
+    rb.landings.fetch_add(1, Relaxed);
+    add(LANDED, 1);
+    add(LANDED_BYTES, bytes);
 }
 
 /// `bytes`, the object's title memory, went up to its card copy
@@ -807,14 +842,15 @@ pub(super) fn report(frames: f64) {
         h.0 += 1;
         h.1 += rb.len as u64;
     }
-    let landed = d[LANDED] + d[GONE] + d[NOT_MAPPED];
+    let landed = d[LANDED] + d[GONE] + d[NOT_MAPPED] + d[NOT_WRITTEN];
     tracing::debug!(
         "  copies back of readback objects (the GPU's from their creation, copied back behind the submissions that \
          write them; never refreshed or asked about): now {} in the coherent heap ({:.3} MB), {} in the write-combined \
          heap ({:.3} MB); since the start made {} / {} ({:.2} / {:.2} MB), released {}, let go under a creation over them \
          {} (expected 0). Per frame: submissions writing one {:.1}; copies {:.1} ({:.3} MB); not made: no read-back \
          buffer {:.2}, no list {:.2}; read-back buffers made {:.2} ({:.3} MB); landed {:.1} ({:.3} MB), frames from send \
-         to landing mean {:.2} (most since the start {}); not written: released {:.2}, not mapped {:.2}",
+         to landing mean {:.2} (most since the start {}); not written: released {:.2}, not mapped {:.2}, a piece not \
+         writable {:.2} (since the start {})",
         now[1].0,
         now[1].1 as f64 / 1e6,
         now[0].0,
@@ -838,6 +874,8 @@ pub(super) fn report(frames: f64) {
         ever[LATENCY_MOST],
         per(GONE),
         per(NOT_MAPPED),
+        per(NOT_WRITTEN),
+        ever[NOT_WRITTEN],
     );
     tracing::debug!(
         "  readback objects' locks per frame: read locks {:.2}: every copy sent had landed (the newest GPU write \
