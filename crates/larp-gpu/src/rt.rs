@@ -2328,8 +2328,8 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         return;
     };
     let done = crate::list::with_recording(list as crate::object::This, |l, state| {
-        let mut m = map();
-        let m = m.get_or_insert_with(BTreeMap::new);
+        let mut mapped = map();
+        let m = mapped.get_or_insert_with(BTreeMap::new);
         let Some(from) = m.get(&source) else {
             C[C_COPY_WITHOUT].fetch_add(1, Ordering::Relaxed);
             gone(m, dest);
@@ -2417,6 +2417,9 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         if let Some(lease) = &from_lease {
             l.hold(Box::new(lease.clone()));
         }
+        // A top level's copy is shown in the heap slots that name `dest`, as a build is
+        // ([`shown_built`], once the map is let go of).
+        let shown = top.then(|| (resource.clone(), span.clone(), holds.clone()));
         put(
             m,
             dest,
@@ -2451,6 +2454,10 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 let geometries = m.get(&source).map(|f| f.geometries.clone()).unwrap_or_default();
                 m.insert(dest, Made { how: format!("copied from {source:#x}"), geometries });
             });
+        }
+        drop(mapped);
+        if let Some((resource, span, holds)) = &shown {
+            shown_built(l, dest, resource, gpu, span, holds);
         }
     });
     if done.is_none() {
