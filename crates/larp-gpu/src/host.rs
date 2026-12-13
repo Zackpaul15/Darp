@@ -3674,7 +3674,8 @@ pub(crate) struct HostList {
     /// The work its indirect executions may still do (`indirect`): a
     /// shader-writable word, zeroed when the list is submitted, and after
     /// it what the clamp notes about mesh records. In memory the CPU maps.
-    budget: OnceLock<Option<(ID3D12Resource, usize)>>,
+    /// Kept once made ([`made_once`]: a failure is tried again).
+    budget: OnceLock<(ID3D12Resource, usize)>,
     /// The same words in the card's own memory ([`card_budget`]), which the
     /// clamp uses instead when there is one: zeroed in the list before its
     /// first clamp, its notes copied to `budget` when the list closes.
@@ -12217,6 +12218,35 @@ impl Host {
     }
 }
 
+/// What `cell` holds, made with `make` if it holds nothing yet. A failure
+/// (`None`) is not kept: the next ask makes it again, where `get_or_init`
+/// of an `Option` would keep the `None` for the cell's life (a host list's
+/// is pooled, so for the run). Made on two threads at once, the first kept
+/// stands and the other is dropped.
+fn made_once<T>(cell: &OnceLock<T>, make: impl FnOnce() -> Option<T>) -> Option<&T> {
+    if let Some(made) = cell.get() {
+        return Some(made);
+    }
+    let _ = cell.set(make()?);
+    cell.get()
+}
+
+#[cfg(test)]
+mod made_once_tests {
+    use super::made_once;
+    use std::sync::OnceLock;
+
+    #[test]
+    fn a_failure_is_tried_again_and_a_success_kept() {
+        let cell = OnceLock::new();
+        let mut asked = 0;
+        assert_eq!(made_once(&cell, || { asked += 1; None::<u32> }), None);
+        assert_eq!(made_once(&cell, || { asked += 1; Some(7) }), Some(&7), "a failure must not be kept");
+        assert_eq!(made_once(&cell, || { asked += 1; Some(9) }), Some(&7), "a success is kept");
+        assert_eq!(asked, 2);
+    }
+}
+
 impl HostList {
     /// The timestamp heap and its read-back buffer (diagnostics, timing on).
     #[cfg(feature = "diagnostics")]
@@ -13425,13 +13455,10 @@ impl HostList {
     /// The host address of the list's indirect-work budget, zeroed at each
     /// submission of the list from the first use after a reset on.
     pub(crate) fn budget(&self) -> Option<u64> {
-        let (buffer, data) = self
-            .budget
-            .get_or_init(|| {
-                let (b, d) = host()?.shared_buffer(Pool::Bind, 256)?;
-                Some((b, d as usize))
-            })
-            .as_ref()?;
+        let (buffer, data) = made_once(&self.budget, || {
+            let (b, d) = host()?.shared_buffer(Pool::Bind, 256)?;
+            Some((b, d as usize))
+        })?;
         let card = self.card_budget.get_or_init(|| self.make_card_budget()).as_ref();
         let mut deferred = self.deferred();
         if !deferred.budget_zeroed {
@@ -13527,7 +13554,7 @@ impl HostList {
         if !self.deferred().budget_zeroed {
             return;
         }
-        let (Some(Some(card)), Some(Some((mapped, _)))) =
+        let (Some(Some(card)), Some((mapped, _))) =
             (self.card_budget.get(), self.budget.get())
         else {
             return;
