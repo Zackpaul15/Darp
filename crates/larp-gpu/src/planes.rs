@@ -143,6 +143,71 @@ pub fn exposure_status() -> String {
 /// its list has run, and a present records one for each plane it draws.
 const VIEWS: u32 = 64;
 
+/// How much of a view ring one frame takes (STAB-005 GP-B4, H-10). The
+/// rings ([`VIEWS`] here, `PLANE_VIEWS` in `crate::host`) hand out slots in
+/// turn and write a view at record time with no check that the GPU has read
+/// the slot's last view; that is safe while the slots taken between a list's
+/// recording and its run stay below the ring's size. The most a frame of the
+/// title's submit thread ([`crate::frame::current`]) took is kept, and a
+/// frame that takes more than a quarter of the ring (under four frames of
+/// headroom) is said once, so a log shows whether the rings come near.
+pub(crate) struct RingUse {
+    frame: std::sync::atomic::AtomicU64,
+    count: AtomicU32,
+    most: AtomicU32,
+    said: std::sync::Once,
+}
+
+impl RingUse {
+    pub(crate) const fn new() -> Self {
+        Self {
+            frame: std::sync::atomic::AtomicU64::new(u64::MAX),
+            count: AtomicU32::new(0),
+            most: AtomicU32::new(0),
+            said: std::sync::Once::new(),
+        }
+    }
+
+    /// A slot of a ring of `ring` slots was taken in frame `frame`: the
+    /// frame's count so far.
+    pub(crate) fn took_in(&self, frame: u64, ring: u32, what: &'static str) -> u32 {
+        let n = if self.frame.swap(frame, Ordering::Relaxed) == frame {
+            self.count.fetch_add(1, Ordering::Relaxed) + 1
+        } else {
+            self.count.store(1, Ordering::Relaxed);
+            1
+        };
+        let most = self.most.fetch_max(n, Ordering::Relaxed).max(n);
+        if n > ring / 4 {
+            self.said.call_once(|| {
+                tracing::warn!(
+                    what,
+                    taken = most,
+                    ring,
+                    "a view ring: one frame took more than a quarter of its slots, which are reused with no check that \
+                     the GPU read them (STAB-005; said once)"
+                );
+            });
+        }
+        n
+    }
+
+    /// [`Self::took_in`] the current frame.
+    pub(crate) fn took(&self, ring: u32, what: &'static str) {
+        self.took_in(crate::frame::current(), ring, what);
+    }
+
+    /// The most slots one frame took.
+    #[cfg(test)]
+    pub(crate) fn most(&self) -> u32 {
+        self.most.load(Ordering::Relaxed)
+    }
+}
+
+/// [`RingUse`] of [`VIEWS`].
+static VIEWS_USE: RingUse = RingUse::new();
+
+
 /// What the planes are drawn with: the heap of their views, the root
 /// signature, and a pipeline for each back buffer format, blending or not
 /// (`None`: the host refused).
@@ -399,6 +464,7 @@ pub(crate) fn record(
     let Some(pass) = pass(&host.device) else { return false };
     let Some(pipeline) = pass.pipeline(&host.device, format, blend) else { return false };
     let slot = pass.next.fetch_add(1, Ordering::Relaxed) % VIEWS;
+    VIEWS_USE.took(VIEWS, "present planes");
     let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: viewed,
         ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
@@ -459,6 +525,21 @@ pub(crate) fn record(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ring_use_counts_a_frame_and_keeps_the_most() {
+        let r = super::RingUse::new();
+        assert_eq!(r.took_in(7, 64, "test"), 1);
+        assert_eq!(r.took_in(7, 64, "test"), 2);
+        assert_eq!(r.took_in(7, 64, "test"), 3);
+        // A new frame starts again; the most stays.
+        assert_eq!(r.took_in(8, 64, "test"), 1);
+        assert_eq!(r.most(), 3);
+        for _ in 0..20 {
+            r.took_in(9, 64, "test");
+        }
+        assert_eq!(r.most(), 20);
+    }
+
     use super::*;
 
     #[test]

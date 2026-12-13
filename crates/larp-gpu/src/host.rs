@@ -3909,6 +3909,9 @@ float plane(float4 p : SV_Position) : SV_Depth {
 /// the ring is far from coming round.
 const PLANE_VIEWS: u32 = 256;
 
+/// How much of [`PLANE_VIEWS`] a frame takes (`crate::planes::RingUse`, STAB-005 H-10).
+static PLANE_VIEWS_USE: crate::planes::RingUse = crate::planes::RingUse::new();
+
 /// What the pass draws with: the heap of its views of twins, and per kind
 /// of twin (16-bit steps or floats) and depth format the root signature
 /// and pipeline, made when first needed (`None`: the host refused).
@@ -4143,6 +4146,7 @@ fn record_plane_pass(
     for slice in 0..slices {
         for mip in 0..mips {
             let slot = pass.next.fetch_add(1, Ordering::Relaxed) % PLANE_VIEWS;
+            PLANE_VIEWS_USE.took(PLANE_VIEWS, "depth-plane twins");
             let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: DXGI_FORMAT(if steps { 57 } else { 41 }),
                 ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
