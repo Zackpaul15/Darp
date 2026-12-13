@@ -7935,19 +7935,54 @@ fn read_backs(list: &HostList) {
     if !readback_backs.is_empty() {
         crate::copyback::readbacks::land(readback_backs);
     }
-    for (buffer, at, [row, rows, pitch]) in &list.deferred().backs {
+    // Taken out first: the writes below take the guards' lock, not with the
+    // list's held.
+    let backs = list.deferred().backs.clone();
+    for (buffer, at, [row, rows, pitch]) in &backs {
+        let (at, row, rows, pitch) = (*at, *row, *rows, *pitch);
+        if rows == 0 {
+            continue;
+        }
         let mut data = std::ptr::null_mut();
         // SAFETY: a read-back buffer of ours, written by the list that has
-        // run; the title's destination holds every row (checked when the
-        // copy was recorded).
-        unsafe {
-            if buffer.Map(0, None, Some(&mut data)).is_ok() && !data.is_null() {
-                let from = data.cast::<u8>().cast_const();
-                for line in 0..*rows {
-                    std::ptr::copy_nonoverlapping(from.add(line * row.next_multiple_of(256)), (*at as *mut u8).add(line * pitch), *row);
-                }
-                buffer.Unmap(0, None);
+        // run.
+        if unsafe { buffer.Map(0, None, Some(&mut data)) }.is_err() || data.is_null() {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    at = format_args!("{at:#x}"),
+                    "a texture read back: its read-back buffer could not be mapped, so title memory was not written \
+                     (said once)"
+                );
+            });
+            continue;
+        }
+        let from = data.cast::<u8>().cast_const();
+        // The title's destination holds every row (checked when the copy
+        // was recorded). Written as the layer's own write into title
+        // memory (`crate::watch::our_write`: what is final there ends, the
+        // consumers of the bytes are told), each row through the kernel
+        // (`write_mapped`: a page that cannot be written is left alone).
+        let whole = crate::watch::our_write(at, pitch * (rows - 1) + row, || {
+            let mut whole = true;
+            for line in 0..rows {
+                // SAFETY: the row lies in the mapped buffer, at the host's
+                // 256-byte row pitch.
+                let src = unsafe { from.add(line * row.next_multiple_of(256)) };
+                whole &= write_mapped((at + line * pitch) as *mut u8, src, row);
             }
+            whole
+        });
+        // SAFETY: mapped above.
+        unsafe { buffer.Unmap(0, None) };
+        if !whole {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    at = format_args!("{at:#x}"),
+                    "a texture read back: a piece of title memory it goes to could not be written (said once)"
+                );
+            });
         }
     }
 }
