@@ -17708,16 +17708,22 @@ impl Host {
                 list.ResourceBarrier(&[transition(&back, *state, next)]);
                 *state = next;
             };
+            // With device-removed data on, each step below is noted right
+            // before its command, so a removal that stops in this list names
+            // the step (STAB-004: one stopped at a draw here).
             if whole {
                 to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
+                copy.note_own("layer: present, the base plane copied to the back buffer");
                 list.CopyResource(&back, texture);
             }
             if drawn {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 if !whole {
+                    copy.note_own("layer: present, the base plane drawn into the back buffer");
                     crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
                 }
                 for plane in &over {
+                    copy.note_own("layer: present, a plane laid over the base (the title's interface)");
                     crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);
                 }
             }
@@ -17740,7 +17746,12 @@ impl Host {
                 debug_assert_eq!(before, state);
                 list.ResourceBarrier(&[transition(&back, before, after)]);
             }
-            // The layer's panel over the frame, if one shows.
+            // The layer's panel over the frame, if one shows. Noted once,
+            // before its commands (`overlay::record`: for each panel shown,
+            // a blend draw between two barriers, or a copy).
+            if overlay_shown {
+                copy.note_own("layer: present, the layer's panels next (each a draw between barriers, or a copy)");
+            }
             let overlay =
                 if overlay_shown { crate::overlay::record(self, list, &back, format, width, height) } else { None };
             #[cfg(feature = "diagnostics")]
