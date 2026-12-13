@@ -2439,12 +2439,15 @@ fn switch(
 /// swap chain's, which fits `shown`. True: its picture is shown by us,
 /// after the frames generated before it. False: the caller presents it as
 /// it always did (`plain`: it has to, the frame is read back at once), and
-/// nothing of ours waits to be shown.
+/// nothing of ours waits to be shown. `planes`: `shown` and the planes
+/// `over` it as the title holds them, kept until the list that copies
+/// them has run.
 pub(crate) fn present(
     host: &Host,
     swap_chain: &IDXGISwapChain3,
     shown: &crate::resource::HostTexture,
     over: &[Over],
+    planes: &[Arc<crate::resource::HostTexture>],
     size: [u32; 2],
     window: [u32; 2],
     format: DXGI_FORMAT,
@@ -2783,8 +2786,10 @@ pub(crate) fn present(
             ran = false;
         }
     }
-    // What the list names, until it has run.
-    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
+    // What the list names, until it has run: the title's textures too, which
+    // `crate::host::retire` would free by numbers this list is not counted
+    // in (STAB-005 GP-B3).
+    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone(), planes.to_vec())));
     match made {
         Some(Some(new)) => {
             if let Some(old) = p.feature.replace(new) {
