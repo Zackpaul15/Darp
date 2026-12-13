@@ -6727,19 +6727,22 @@ impl State {
         let ready = self.prepare(list, false);
         // A pipeline with the rectangle geometry stage draws the title's
         // vertices as they are; any other gets its rectangles expanded.
+        // shortcut: but one with no per-vertex inputs (corners made from
+        // the vertex number), which has nothing to expand: its vertices are
+        // drawn as the title gave them, each rectangle's first triangle, as
+        // indirect ones are (STAB-005 D-5).
         let rects = self.topology == RECTANGLES && !self.completes_rects();
-        let ran = ready && (!rects || self.rectangles(list, vertices, first));
-        if rects {
+        let expand = rects && self.rects_have_vertex_inputs();
+        if rects && !expand {
+            once!("rectangles: ones without vertex inputs drawn as their first triangle");
+        }
+        let drawn = rect_draw(vertices, first, expand);
+        let ran = ready && drawn.is_some() && (!expand || self.rectangles(list, vertices, first));
+        if expand {
             // (the expansion set vertex buffers of its own on the host list)
             self.input_vertex = None;
         }
-        if ran {
-            // Rectangles were expanded into their own vertex buffers.
-            let (count, from) = if rects {
-                (vertices / 3 * 6, 0)
-            } else {
-                (vertices, first)
-            };
+        if let (true, Some((count, from))) = (ran, drawn) {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("draw {count}x{instances}"), false));
             #[cfg(not(feature = "diagnostics"))]
@@ -6805,6 +6808,13 @@ impl State {
     /// geometry stage rectangle pipelines get (`HostPipeline::rects`).
     fn completes_rects(&self) -> bool {
         crate::pipeline::host_pipeline(self.pipeline as This).is_some_and(|p| p.rects)
+    }
+
+    /// Whether the bound pipeline has per-vertex inputs, which
+    /// [`State::rectangles`] expands (true with no host pipeline: the
+    /// expansion refuses it).
+    fn rects_have_vertex_inputs(&self) -> bool {
+        crate::pipeline::host_pipeline(self.pipeline as This).is_none_or(|p| p.inputs.iter().any(|e| !e.per_instance))
     }
 
     /// Draw the legacy frontend projection on its authored canvas (Darner / DexNom).
@@ -7310,6 +7320,14 @@ impl State {
         }
         true
     }
+}
+
+/// The vertex count and first vertex of a direct draw of `vertices` from
+/// `first` in the console's rectangles: with them `expand`ed
+/// ([`State::rectangles`]), two triangles a rectangle from 0 in their own
+/// vertex buffers (`None` past u32); else the title's own.
+fn rect_draw(vertices: u32, first: u32, expand: bool) -> Option<(u32, u32)> {
+    if expand { (vertices / 3).checked_mul(6).map(|count| (count, 0)) } else { Some((vertices, first)) }
 }
 
 /// The thread groups that hold `threads` threads in each dimension of a
@@ -8279,6 +8297,21 @@ mod tests {
         );
         // A well-formed draw keeps passing: no behavior change in range.
         assert!(vertices_fit(100, 300, 16, 6400));
+    }
+
+    /// STAB-005 D-5: a direct rectangle draw that is not expanded (no
+    /// per-vertex inputs) keeps the title's count and first vertex; an
+    /// expanded one draws two triangles a rectangle from 0, and one whose
+    /// count passes u32 is not drawn.
+    #[test]
+    fn rectangle_draws_keep_the_titles_vertices_unless_expanded() {
+        // Before, `draw(3, first = 6)` drew vertices 0..6 here.
+        assert_eq!(rect_draw(3, 6, false), Some((3, 6)));
+        assert_eq!(rect_draw(3, 6, true), Some((6, 0)));
+        assert_eq!(rect_draw(7, 0, true), Some((12, 0)));
+        assert_eq!(rect_draw(u32::MAX, 0, false), Some((u32::MAX, 0)));
+        // `u32::MAX / 3 * 6` wrapped before.
+        assert_eq!(rect_draw(u32::MAX, 0, true), None);
     }
 
     /// STAB-005 D-4: a root constant buffer view the title did not set, or
