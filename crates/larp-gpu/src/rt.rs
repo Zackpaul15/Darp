@@ -2329,6 +2329,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             C[C_COMPACTED_TO].fetch_add(n, Ordering::Relaxed);
         }
         let (from_resource, from_span) = (from.resource.clone(), from.span.clone());
+        let from_lease = from.lease.clone();
         let (from_range, ranges) = (from.range.clone(), from.ranges.clone());
         let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else {
             gone(m, dest);
@@ -2389,6 +2390,11 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         l.keep(&resource);
         keep_span(l, &from_span);
         keep_span(l, &span);
+        // (a prebuilt source's range of its slab: not handed out again before this list has
+        // run, should its memory be taken back first, as [`record_jobs`] holds a build's)
+        if let Some(lease) = &from_lease {
+            l.hold(Box::new(lease.clone()));
+        }
         put(
             m,
             dest,
