@@ -14166,11 +14166,15 @@ impl Batch {
         if let Some(moved) = self.refreshes.get(at) {
             self.index.insert(std::sync::Arc::as_ptr(&moved.shadow) as usize, at);
         }
-        Self::update(gathered);
+        PREPARING[0].fetch_add(Self::update(gathered), Ordering::Relaxed);
     }
 
-    /// Brings what was gathered for a copy up to date, timed.
-    fn update(gathered: Gathered) {
+    /// Brings what was gathered for a copy up to date, timed: returns the
+    /// microseconds it took, for the caller to count in `PREPARING[0]` (the
+    /// wide run counts its wall time instead). The bytes copied are counted
+    /// here.
+    fn update(gathered: Gathered) -> u64 {
+        let mut took = 0u64;
         let Gathered { shadow, from, to, .. } = &gathered;
         // (Plain refreshes there were: `from` is their lowest address.)
         if from <= to {
@@ -14190,7 +14194,7 @@ impl Batch {
             }
             #[cfg(feature = "diagnostics")]
             crate::copystat::range(*from, to - from, us, 0);
-            PREPARING[0].fetch_add(us, Ordering::Relaxed);
+            took += us;
             PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
         }
         if !gathered.exact.is_empty() {
@@ -14207,9 +14211,10 @@ impl Batch {
                 let high = gathered.exact.iter().map(|r| r.1).max().unwrap_or(0);
                 crate::askwhy::end(shadow, low, high, &gathered.exact_members, crate::askwhy::Unit::Exact);
             }
-            PREPARING[0].fetch_add(us, Ordering::Relaxed);
+            took += us;
             PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
         }
+        took
     }
 
     /// Before a step that writes title memory: pending refreshes are done
@@ -14243,9 +14248,12 @@ impl Batch {
         if self.refreshes.len() >= WIDE_FROM {
             // Each copy on its own, several at a time: a copy's refresh
             // writes that copy and reads title memory, nothing of another's.
-            // The time counted is the time it took, not the threads' sum.
+            // The time counted is the time it took, not the threads' sum:
+            // the jobs' own times stay out of `PREPARING[0]`, and the wall
+            // time is added once after the run (no subtraction, so the
+            // `Meter`'s per-second `swap(0)` or another thread's adds
+            // cannot make it wrap).
             let started = std::time::Instant::now();
-            let before = PREPARING[0].load(Ordering::Relaxed);
             // Diagnostics ([`WIDE_REFRESH`]): each job's time, the longest,
             // and the submitting thread's own share.
             let me = std::thread::current().id();
@@ -14258,7 +14266,7 @@ impl Batch {
                     let times = times.clone();
                     Box::new(move || {
                         let at = std::time::Instant::now();
-                        Self::update(gathered);
+                        let _ = Self::update(gathered);
                         let us = at.elapsed().as_micros() as u64;
                         times[0].fetch_add(us, Ordering::Relaxed);
                         times[1].fetch_max(us, Ordering::Relaxed);
@@ -14276,11 +14284,10 @@ impl Batch {
             {
                 WIDE_REFRESH[i].fetch_add(v, Ordering::Relaxed);
             }
-            let summed = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before);
-            PREPARING[0].fetch_sub(summed.saturating_sub(started.elapsed().as_micros() as u64), Ordering::Relaxed);
+            PREPARING[0].fetch_add(wall, Ordering::Relaxed);
         } else {
             for gathered in self.refreshes.drain(..) {
-                Self::update(gathered);
+                PREPARING[0].fetch_add(Self::update(gathered), Ordering::Relaxed);
             }
         }
         if ahead {
