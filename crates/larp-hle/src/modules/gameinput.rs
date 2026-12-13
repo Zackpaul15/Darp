@@ -1143,7 +1143,12 @@ impl State {
             // stand-in is gone, so a title waiting on "its" pad (at its
             // start screen) never heard the keyboard.
             let keys = self.taps[slot].poll(typed, capture && pad.is_some(), now);
-            let pad = pad.map(|p| with_keys(p, &keys));
+            let mut pad = pad.map(|p| with_keys(p, &keys));
+            // `LARP_DRIVE_BENCH`'s presses, on every pad the title sees (the stand-in
+            // too), unless the overlay or the prewarm holds input. Off: one load.
+            if !blocked && let Some(p) = pad.as_mut() {
+                crate::benchfly::pad_hold(&mut p.buttons, &mut p.left_y, A);
+            }
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
