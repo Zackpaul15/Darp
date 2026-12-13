@@ -1201,6 +1201,18 @@ fn ended(at: u64, gone: Option<Structure>) {
     drop(gone);
 }
 
+/// The top levels named in `[from, to)` the heap slots show stop being shown ([`ended`] for each
+/// address, the map's records or not).
+fn shown_end(from: u64, to: u64) {
+    let old: Vec<Shown> = heap_slots().as_mut().map_or_else(Vec::new, |s| {
+        let names: Vec<u64> = s.built.keys().copied().filter(|a| (from..to).contains(a)).collect();
+        names.into_iter().filter_map(|a| s.built.remove(&a)).collect()
+    });
+    for old in old {
+        crate::host::retire(old);
+    }
+}
+
 /// The streaming allocator takes back `[at, at + len)` of its arena (`crate::pager`, a block or
 /// a small page's slots, beside `crate::pieces::released`): the structures named in it end, as
 /// [`freed`] ends one. On the console a prebuilt structure is bytes of its resource's memory
@@ -1604,6 +1616,9 @@ pub(crate) fn freed(at: u64) -> bool {
         for (name, s) in ended_here {
             ended(name, Some(s));
         }
+        // (and what the heap slots show of a top level in it whose record ended before, a build
+        // or copy there refused: it would keep the block and its bottom levels)
+        shown_end(at, at + block.len);
         arrays_end(at, block.len);
         C[C_BLOCKS_RELEASED].fetch_add(1, Ordering::Relaxed);
         // (a reserved block's memory goes once no span of it is left either)
@@ -1856,6 +1871,13 @@ impl Drop for Remake {
         let Some(shown) = self.shown.take() else { return };
         H[H_RUN].fetch_add(1, Ordering::Relaxed);
         let handles: Vec<u64> = {
+            // Only a top level still mapped there: one that ended while its submission ran
+            // ([`ended`], which takes the slots after the map: the map is held over the insert,
+            // so it cannot end in between) is not shown, nor kept with what it holds.
+            let m = map_read();
+            if !m.as_ref().and_then(|m| m.get(&self.dest)).is_some_and(|s| s.top && s.gpu == shown.gpu) {
+                return;
+            }
             let mut s = heap_slots();
             let s = s.get_or_insert_with(Slots::default);
             let gpu = shown.gpu;
