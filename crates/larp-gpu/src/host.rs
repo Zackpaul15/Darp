@@ -14462,12 +14462,66 @@ fn read_pieces(src: *const u8, dst: *mut u8, len: usize, in_place: bool) {
                 if !read_to(at as *const u8, to, n, in_place) {
                     #[cfg(feature = "diagnostics")]
                     crate::copystat::add(crate::copystat::C::Unmapped, n as u64);
-                    // SAFETY: inside the destination, which is mapped.
-                    unsafe { to.write_bytes(0, n) };
+                    if in_place {
+                        // SAFETY: inside the destination, memory of ours.
+                        unsafe { to.write_bytes(0, n) };
+                    } else {
+                        // Title memory, asked only whether it can be read
+                        // (`crate::texture::committed`): the zeros go through
+                        // the kernel, which leaves a page it cannot write
+                        // alone, where a store would fault.
+                        static ZEROS: [u8; 4 << 10] = [0; 4 << 10];
+                        debug_assert!(n <= ZEROS.len());
+                        write_mapped(to, ZEROS.as_ptr(), n.min(ZEROS.len()));
+                    }
                 }
             });
         }
     });
+}
+
+#[cfg(test)]
+mod read_pieces_tests {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, VirtualAlloc,
+        VirtualFree, VirtualProtect,
+    };
+
+    /// A page of `fill` bytes, then given `protect`.
+    fn page(fill: u8, protect: u32) -> *mut u8 {
+        // SAFETY: a fresh page of ours, written while writable, then
+        // protected.
+        unsafe {
+            let at = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE).cast::<u8>();
+            assert!(!at.is_null());
+            at.write_bytes(fill, 4096);
+            let mut old = 0;
+            assert_ne!(VirtualProtect(at.cast(), 4096, protect, &mut old), 0);
+            at
+        }
+    }
+
+    #[test]
+    fn an_unreadable_source_into_title_memory_that_cannot_be_written_stores_nothing() {
+        let src = page(0x11, PAGE_NOACCESS);
+        let dst = page(0x22, PAGE_READONLY);
+        // A store of zeros here would fault: the kernel's write leaves it.
+        super::read_pieces(src, dst, 4096, false);
+        // SAFETY: a readable page of ours.
+        assert!(unsafe { std::slice::from_raw_parts(dst, 4096) }.iter().all(|&b| b == 0x22));
+        // Title memory that can be written still gets zeros for what
+        // cannot be read.
+        let writable = page(0x33, PAGE_READWRITE);
+        super::read_pieces(src, writable, 4096, false);
+        // SAFETY: a readable page of ours.
+        assert!(unsafe { std::slice::from_raw_parts(writable, 4096) }.iter().all(|&b| b == 0));
+        // SAFETY: the pages made above.
+        unsafe {
+            VirtualFree(src.cast(), 0, MEM_RELEASE);
+            VirtualFree(dst.cast(), 0, MEM_RELEASE);
+            VirtualFree(writable.cast(), 0, MEM_RELEASE);
+        }
+    }
 }
 
 /// The flights in `line`, oldest first.
