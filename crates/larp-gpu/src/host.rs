@@ -4167,6 +4167,21 @@ fn record_plane_pass(
     }
 }
 
+/// Whether a barrier's range `sub` names every subresource: an index of all
+/// ones with no mip count, whatever the other fields hold, which D3D12 does
+/// not read then (as `crate::barriers` reads it; STAB-005 H-11).
+fn names_whole(sub: [u32; 6]) -> bool {
+    sub[1] == 0 && sub[0] == crate::barriers::WHOLE[0]
+}
+
+#[test]
+fn a_range_of_all_subresources_is_whole_whatever_else_it_holds() {
+    assert!(names_whole(crate::barriers::WHOLE));
+    assert!(names_whole([u32::MAX, 0, 3, 1, 0, 1]));
+    assert!(!names_whole([0, 0, 0, 0, 0, 0]), "subresource 0 alone");
+    assert!(!names_whole([u32::MAX, 1, 0, 1, 0, 1]), "a mip range");
+}
+
 /// Records into `list` the copy of the subresources `sub` (a barrier's
 /// range) of depth texture `depth` into its colour twin (`colour`) or of
 /// the twin's into the depth texture, each side where a copy may read or
@@ -4180,8 +4195,21 @@ fn record_twin_copy(
     sub: [u32; 6],
     colour: bool,
 ) {
-    let whole = sub == crate::barriers::WHOLE;
+    let whole = names_whole(sub);
     let [mips, slices, _] = depth.shape();
+    // A single subresource past the texture's names nothing to copy.
+    if !whole && sub[1] == 0 && sub[0] >= mips.saturating_mul(slices) {
+        static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !ONCE.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                index = sub[0],
+                mips,
+                slices,
+                "title barriers: one names a subresource past a depth texture's; its twin is not copied (said once)"
+            );
+        }
+        return;
+    }
     let depth = &depth.texture;
     let (from, to) = if colour {
         (depth, &twin.colour.texture)
@@ -4214,8 +4242,8 @@ fn record_twin_copy(
             } else if sub[1] == 0 {
                 list.CopyTextureRegion(&subresource(to, sub[0]), 0, 0, 0, &subresource(from, sub[0]), None);
             } else {
-                for slice in sub[2]..(sub[2] + sub[3]).min(slices) {
-                    for mip in sub[0]..(sub[0] + sub[1]).min(mips) {
+                for slice in sub[2]..sub[2].saturating_add(sub[3]).min(slices) {
+                    for mip in sub[0]..sub[0].saturating_add(sub[1]).min(mips) {
                         let index = mip + slice * mips;
                         list.CopyTextureRegion(&subresource(to, index), 0, 0, 0, &subresource(from, index), None);
                     }
@@ -11125,6 +11153,11 @@ impl Host {
     fn execute_on_present_queue(&self, copy: &HostList, wait_done: bool) -> u64 {
         let v1 = self.present_fence_value.fetch_add(1, Ordering::AcqRel) + 1;
         let v2 = self.present_fence_value.fetch_add(1, Ordering::AcqRel) + 1;
+        // No title submission between the graphics queue's signal of `v1`
+        // and its wait for `v2`: one sent there would run beside the copy,
+        // not after it (STAB-005 GP-B5). Nothing below blocks, so the lock
+        // is held only while the five calls are queued.
+        let submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: closed list, our graphics and present queues, and internal fence.
         unsafe {
             if self.queues[crate::queues::GRAPHICS].Signal(&self.present_fence, v1).is_ok()
@@ -11141,12 +11174,10 @@ impl Host {
                 queue_waits::noted(self, queue_waits::Waiter::Graphics, &self.present_fence, "the present copy's fence", v2);
             }
         }
+        drop(submitted);
         if wait_done {
-            let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
             // SAFETY: our internal fence.
-            while unsafe { self.present_fence.GetCompletedValue() } < v2 && std::time::Instant::now() < until {
-                std::thread::sleep(std::time::Duration::from_micros(200));
-            }
+            self.wait_ran("the present's copy", || unsafe { self.present_fence.GetCompletedValue() } >= v2);
             0
         } else {
             v2
@@ -11154,18 +11185,43 @@ impl Host {
     }
 
     /// Drains pending work on `present_queue` before `ResizeBuffers` or swap
-    /// chain teardown (bounded so a removed device cannot hang).
+    /// chain teardown ([`Host::wait_ran`]: until it has run, or the device
+    /// is removed).
     fn drain_present_queue(&self) {
         let v = self.present_fence_value.fetch_add(1, Ordering::AcqRel) + 1;
         // SAFETY: our present queue and internal fence.
         if unsafe { self.present_queue.Signal(&self.present_fence, v) }.is_err() {
             return;
         }
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
         // SAFETY: our fence.
-        while unsafe { self.present_fence.GetCompletedValue() } < v && std::time::Instant::now() < until {
-            std::thread::sleep(std::time::Duration::from_micros(200));
-        }
+        self.wait_ran("the present queue's work", || unsafe { self.present_fence.GetCompletedValue() } >= v);
+    }
+
+    /// Waits until `ran` (the card has run `what`, read from a fence): true;
+    /// false if the device is removed first. A removed device's fences read
+    /// all ones, so `ran` usually holds at once then. Past [`LONG_WAIT`] the
+    /// wait is said once and goes on, with the device's state asked each
+    /// time: what the callers free, reset or resize next is in use until
+    /// the card has run it, and a stall the system does not end with a
+    /// removal (a long frame, a slow queue) ends by itself (STAB-005 H-6;
+    /// before, the wait gave up after 2 s and went on as if it had run).
+    pub(crate) fn wait_ran(&self, what: &'static str, ran: impl Fn() -> bool) -> bool {
+        poll_until(
+            ran,
+            // SAFETY: a plain query.
+            || unsafe { self.device.GetDeviceRemovedReason() }.is_err(),
+            LONG_WAIT,
+            || {
+                static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !SAID.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(
+                        "host GPU: {what} has not finished after {} s; still waiting, until it has or the device \
+                         is removed (said once)",
+                        LONG_WAIT.as_secs()
+                    );
+                }
+            },
+        )
     }
 
     /// Sends `list`, a closed list of ours (the present's copy), as a
@@ -12714,7 +12770,7 @@ impl HostList {
         const UNORDERED_ACCESS: u32 = 0x8;
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
-        if twin.through.is_some() && sub != crate::barriers::WHOLE {
+        if twin.through.is_some() && !names_whole(sub) {
             #[cfg(feature = "diagnostics")]
             crate::barriers::stats::add(crate::barriers::stats::TWINS_NOT, 1);
             static SAID: std::sync::Once = std::sync::Once::new();
@@ -14926,6 +14982,83 @@ impl Host {
     }
 }
 
+/// How long [`Host::wait_ran`] waits before it says the card is slow.
+const LONG_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Polls `ran` every 200 µs until it holds: true. From `say_after` on,
+/// `long` is called once and `removed` asked at each poll: false once it
+/// holds.
+fn poll_until(
+    ran: impl Fn() -> bool,
+    removed: impl Fn() -> bool,
+    say_after: std::time::Duration,
+    long: impl FnOnce(),
+) -> bool {
+    let start = std::time::Instant::now();
+    let mut long = Some(long);
+    while !ran() {
+        if start.elapsed() >= say_after {
+            if let Some(say) = long.take() {
+                say();
+            }
+            if removed() {
+                return false;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_micros(200));
+    }
+    true
+}
+
+#[cfg(test)]
+mod poll_until_tests {
+    use std::cell::Cell;
+    use std::time::Duration;
+
+    use super::poll_until;
+
+    #[test]
+    fn returns_once_the_work_has_run_without_saying_so() {
+        let polls = Cell::new(0);
+        let said = Cell::new(false);
+        let ran = poll_until(
+            || {
+                polls.set(polls.get() + 1);
+                polls.get() > 3
+            },
+            || panic!("the device is asked about only after the long wait"),
+            Duration::from_secs(60),
+            || said.set(true),
+        );
+        assert!(ran);
+        assert!(!said.get());
+    }
+
+    #[test]
+    fn a_long_wait_is_said_once_and_goes_on_until_the_work_has_run() {
+        let polls = Cell::new(0);
+        let said = Cell::new(0);
+        let ran = poll_until(
+            || {
+                polls.set(polls.get() + 1);
+                polls.get() > 5
+            },
+            || false,
+            Duration::ZERO,
+            || said.set(said.get() + 1),
+        );
+        assert!(ran, "a slow card is waited for, not given up on");
+        assert_eq!(said.get(), 1);
+        assert_eq!(polls.get(), 6);
+    }
+
+    #[test]
+    fn a_removed_device_ends_the_wait() {
+        let ran = poll_until(|| false, || true, Duration::ZERO, || {});
+        assert!(!ran);
+    }
+}
+
 /// The swap chain formats a presented texture can be copied into: its own
 /// family's.
 pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
@@ -14936,6 +15069,46 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
         9..=14 => DXGI_FORMAT_R16G16B16A16_FLOAT,
         _ => return None,
     })
+}
+
+/// The format the present's passes (`crate::planes`) read a presented
+/// texture of format `own` (its host copy's) in, for a swap chain of format
+/// `swap` ([`swap_format`]): a typeless texture in the swap chain's, a typed
+/// one in its own, since the host refuses a view of a typed texture in
+/// another format (`crate::descriptor`'s `fits`). An sRGB texture is then
+/// read decoded, SNORM and 16-bit UNORM ones converted, where before their
+/// bits were read as the swap chain's format. `None` for the integer
+/// formats, which the passes' float read cannot take (STAB-005 H-5). The
+/// formats whose own is the swap chain's read as before.
+fn plane_view(own: DXGI_FORMAT, swap: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
+    match own.0 {
+        // R8G8B8A8, B8G8R8A8, R10G10B10A2 and R16G16B16A16 typeless.
+        27 | 90 | 23 | 9 => Some(swap),
+        // R8G8B8A8 UINT and SINT, R10G10B10A2 UINT, R16G16B16A16 UINT and SINT.
+        30 | 32 | 25 | 12 | 14 => None,
+        _ => Some(own),
+    }
+}
+
+#[test]
+fn planes_are_read_in_a_format_their_texture_takes() {
+    for own in [9, 10, 11, 12, 13, 14, 23, 24, 25, 27, 28, 29, 30, 31, 32, 87, 90, 91] {
+        let own = DXGI_FORMAT(own);
+        let swap = swap_format(own).expect("a presentable format");
+        let viewed = plane_view(own, swap);
+        match own.0 {
+            // Typeless: the swap chain's format, as before.
+            27 | 90 | 23 | 9 => assert_eq!(viewed, Some(swap), "{own:?}"),
+            // Integer: not drawn.
+            30 | 32 | 25 | 12 | 14 => assert_eq!(viewed, None, "{own:?}"),
+            // Typed: its own; for the swap chain's own formats that is as before.
+            _ => assert_eq!(viewed, Some(own), "{own:?}"),
+        }
+    }
+    for same in [DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT] {
+        assert_eq!(swap_format(same), Some(same));
+        assert_eq!(plane_view(same, same), Some(same), "the formats seen read as before");
+    }
 }
 
 const BUFFERS: u32 = 2;
@@ -17640,11 +17813,16 @@ impl Host {
     /// diagnostics builds, whether the frame was black.
     pub(crate) fn present(
         &self,
-        shown: &crate::resource::HostTexture,
+        shown: &std::sync::Arc<crate::resource::HostTexture>,
         over: &[std::sync::Arc<crate::resource::HostTexture>],
         frame: u64,
     ) -> Option<bool> {
         let _zone = larp_tracy::zone!("present: copy and Present");
+        // The planes the present reads, for a list that runs where
+        // `retire`'s numbers do not count to keep (STAB-005 GP-B2).
+        let planes: Vec<std::sync::Arc<crate::resource::HostTexture>> =
+            std::iter::once(shown.clone()).chain(over.iter().cloned()).collect();
+        let shown: &crate::resource::HostTexture = shown;
         let texture = &shown.texture;
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
@@ -17652,14 +17830,16 @@ impl Host {
             tracing::warn!(format = desc.Format.0, "present: a picture of this format cannot be presented");
             return None;
         };
+        // The format the base is read in where it is drawn ([`plane_view`]).
+        let base_view = plane_view(desc.Format, format);
         // The planes laid over the first, each with the format it is read
-        // in: its own as the window has it.
+        // in ([`plane_view`]).
         let over: Vec<(&crate::resource::HostTexture, DXGI_FORMAT, u32, u32)> = over
             .iter()
             .filter_map(|plane| {
                 // SAFETY: a live resource.
                 let of = unsafe { plane.texture.GetDesc() };
-                let Some(viewed) = swap_format(of.Format) else {
+                let Some(viewed) = swap_format(of.Format).and_then(|swap| plane_view(of.Format, swap)) else {
                     static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                     if !ONCE.swap(true, Ordering::Relaxed) {
                         tracing::warn!(format = of.Format.0, "present: a plane of this format is not shown (said once)");
@@ -17711,8 +17891,10 @@ impl Host {
             self.drain_present_queue();
             crate::slfg::resizing();
             // Not the window shown in any more: until a swap chain is made
-            // for another, the helpers that read it find none.
+            // for another, the helpers that read it find none, and how it
+            // was before it went borderless is no one's (STAB-005 H-9).
             SHOWN_IN.store(0, Ordering::Release);
+            *WINDOWED.lock().unwrap_or_else(|e| e.into_inner()) = None;
             *presenter = None;
         }
         if presenter.is_none() {
@@ -17767,7 +17949,7 @@ impl Host {
         // its own and generates at our present; larp's own stays out.
         let streamline = crate::slfg::live();
         if !streamline
-            && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now)
+            && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, &planes, [own.0, own.1], [width, height], format, read_now)
         {
             p.meter.frame(p.hwnd);
             return Some(false);
@@ -17836,8 +18018,22 @@ impl Host {
             if drawn {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 if !whole {
-                    copy.note_own("layer: present, the base plane drawn into the back buffer");
-                    crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
+                    match base_view {
+                        Some(viewed) => {
+                            copy.note_own("layer: present, the base plane drawn into the back buffer");
+                            crate::planes::record(self, list, &back, [width, height], format, texture, viewed, false);
+                        }
+                        None => {
+                            static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                            if !ONCE.swap(true, Ordering::Relaxed) {
+                                tracing::warn!(
+                                    format = desc.Format.0,
+                                    "present: a picture of this integer format is shown only where it is copied \
+                                     whole, not drawn scaled or adjusted (said once)"
+                                );
+                            }
+                        }
+                    }
                 }
                 for plane in &over {
                     copy.note_own("layer: present, a plane laid over the base (the title's interface)");
@@ -17871,6 +18067,24 @@ impl Host {
             }
             let overlay =
                 if overlay_shown { crate::overlay::record(self, list, &back, format, width, height) } else { None };
+            // A list for the present queue, which `retire`'s numbers do not
+            // count: it keeps the panel's buffers itself until its slot is
+            // taken again, once `present_fence` has passed this present
+            // (STAB-005 H-1).
+            if !streamline
+                && slot.is_some()
+                && let Some(panel) = &overlay
+            {
+                for buffer in panel {
+                    copy.keep(buffer);
+                }
+            }
+            // Likewise the planes: the title may release one before its next
+            // submission, and `retire` would free it while this list has not
+            // run (STAB-005 GP-B2).
+            if !streamline && slot.is_some() {
+                copy.hold(Box::new(planes));
+            }
             #[cfg(feature = "diagnostics")]
             let probe = if slot.is_some() { None } else { crate::capture::probe(&self.device, list, texture) };
             // Diagnostics: rows for the pass recorder's flash detector.
@@ -17911,7 +18125,8 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::passrec::rows_sent(rows, flown);
             if let Some(panel) = overlay {
-                // Until the list that copies from it has run.
+                // Until the list that copies from it has run (on the present
+                // queue, the list keeps it too: above).
                 retire(panel);
             }
             if let Some((buffer, footprint)) = capture {
@@ -19317,14 +19532,9 @@ pub fn set_borderless(on: bool) -> bool {
 }
 
 pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
-    if message == WM_APP_BORDERLESS {
-        if WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
-            switch_borderless(HWND(hwnd));
-        }
-        return true;
-    }
-    if message == WM_APP_WINDOWED {
-        if WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+    if message == WM_APP_BORDERLESS || message == WM_APP_WINDOWED {
+        let kept = WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|w| w.hwnd);
+        if posted_switch_wanted(message == WM_APP_BORDERLESS, kept, hwnd as usize) {
             switch_borderless(HWND(hwnd));
         }
         return true;
@@ -19376,6 +19586,17 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
         report_key_switch(ON_ALT_ENTER.get());
     }
     true
+}
+
+/// Whether a posted switch (`borderless`: to borderless, else back to how
+/// the window was) has anything to do in window `hwnd`, which is borderless
+/// only if the kept record (`kept`, its window) is its own. A record of
+/// another window, one the title replaced (#1325), says nothing about this
+/// one (STAB-005 H-9: before, it blocked the switch to borderless and
+/// turned the way back into one).
+fn posted_switch_wanted(borderless: bool, kept: Option<usize>, hwnd: usize) -> bool {
+    let is_borderless = kept == Some(hwnd);
+    borderless != is_borderless
 }
 
 /// Gives `switched` what the window is after the key's switch: borderless
@@ -19544,6 +19765,22 @@ mod alt_enter_tests {
     /// The callback gets the mode the window ended in: borderless after a
     /// switch to it, windowed after the way back, the unchanged mode after a
     /// switch that could not be made, and nothing is called without one.
+    /// A posted switch acts on the window it is posted to, whatever record
+    /// another (replaced) window left.
+    #[test]
+    fn posted_switches_look_at_their_own_window() {
+        use super::posted_switch_wanted;
+        // No record: windowed; borderless is wanted, windowed is not.
+        assert!(posted_switch_wanted(true, None, 2));
+        assert!(!posted_switch_wanted(false, None, 2));
+        // This window's record: borderless; the way back is wanted.
+        assert!(!posted_switch_wanted(true, Some(2), 2));
+        assert!(posted_switch_wanted(false, Some(2), 2));
+        // A replaced window's record: this one is windowed.
+        assert!(posted_switch_wanted(true, Some(1), 2), "borderless is not blocked by another window's record");
+        assert!(!posted_switch_wanted(false, Some(1), 2), "windowed does not make this window borderless");
+    }
+
     #[test]
     fn the_key_switch_reports_the_resulting_mode() {
         let switched: fn(bool) = record;

@@ -1862,18 +1862,17 @@ impl Presenting {
         }
     }
 
-    /// Waits until every list of ours has run on all queues (bounded: a
-    /// removed device never signals).
+    /// Waits until every list of ours has run on all queues, or the device
+    /// is removed ([`Host::wait_ran`]; STAB-005 H-6: no longer given up on
+    /// after 2 s, as what is released or resized next is in use until then).
     fn wait(&self) {
-        let until = Instant::now() + Duration::from_secs(2);
+        let Some(host) = crate::host::host() else { return };
         // SAFETY: our fences.
-        while (unsafe { self.fence.GetCompletedValue() } < self.sent
-            || unsafe { self.present_fence.GetCompletedValue() } < self.present_sent
-            || unsafe { self.compute_fence.GetCompletedValue() } < self.compute_sent)
-            && Instant::now() < until
-        {
-            std::thread::sleep(Duration::from_micros(200));
-        }
+        host.wait_ran("frame generation's lists", || unsafe {
+            self.fence.GetCompletedValue() >= self.sent
+                && self.present_fence.GetCompletedValue() >= self.present_sent
+                && self.compute_fence.GetCompletedValue() >= self.compute_sent
+        });
     }
 
     /// Our pictures for a frame of this size and format, with `count`
@@ -2439,12 +2438,15 @@ fn switch(
 /// swap chain's, which fits `shown`. True: its picture is shown by us,
 /// after the frames generated before it. False: the caller presents it as
 /// it always did (`plain`: it has to, the frame is read back at once), and
-/// nothing of ours waits to be shown.
+/// nothing of ours waits to be shown. `planes`: `shown` and the planes
+/// `over` it as the title holds them, kept until the list that copies
+/// them has run.
 pub(crate) fn present(
     host: &Host,
     swap_chain: &IDXGISwapChain3,
     shown: &crate::resource::HostTexture,
     over: &[Over],
+    planes: &[Arc<crate::resource::HostTexture>],
     size: [u32; 2],
     window: [u32; 2],
     format: DXGI_FORMAT,
@@ -2783,8 +2785,10 @@ pub(crate) fn present(
             ran = false;
         }
     }
-    // What the list names, until it has run.
-    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
+    // What the list names, until it has run: the title's textures too, which
+    // `crate::host::retire` would free by numbers this list is not counted
+    // in (STAB-005 GP-B3).
+    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone(), planes.to_vec())));
     match made {
         Some(Some(new)) => {
             if let Some(old) = p.feature.replace(new) {
