@@ -2104,6 +2104,16 @@ fn refresh_root_srv(list: &HostList, shadow: &std::sync::Arc<crate::shadow::Shad
 /// Binds host address `gpu` as the root SRV at `param`, or with none the
 /// buffer of zeros (`crate::shadow::zeros`): what a null view reads. False
 /// if there is nothing to bind.
+/// The host address a root constant buffer view is bound at: `found`, its
+/// memory's host copy (`None`: the title did not set the view, or no copy
+/// was found), else the buffer of zeros `zeros` gives, as for a root shader
+/// resource view (STAB-005 D-4). Left unbound, the shader read the last
+/// draw's constants at that parameter. `None` only without a buffer of
+/// zeros.
+fn root_cbv_gpu(found: Option<u64>, zeros: impl FnOnce() -> Option<u64>) -> Option<u64> {
+    found.or_else(zeros)
+}
+
 fn root_srv_at(sent: &mut Sent, list: &HostList, gpu: Option<u64>, param: u32, compute: bool) -> bool {
     let Some(gpu) = gpu.or_else(crate::shadow::zeros) else {
         return false;
@@ -3709,6 +3719,14 @@ impl State {
                         if srv && !root_srv_at(&mut self.sent, list, None, param, compute) {
                             return false;
                         }
+                        // A constant buffer view too: left unbound, the
+                        // shader read the last draw's constants, or after a
+                        // change of root signature, nothing D3D12 defines.
+                        if !srv && let Some(gpu) = root_cbv_gpu(None, crate::shadow::zeros) {
+                            // SAFETY: an open list; the buffer of zeros lives
+                            // as long as the process.
+                            unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu) };
+                        }
                         continue;
                     };
                     if srv {
@@ -3729,10 +3747,19 @@ impl State {
                         .upload_view(list, address)
                         .map(|(_, _, gpu, _)| gpu)
                         .filter(|gpu| gpu % 256 == 0);
-                    let Some(gpu) = block.or_else(|| root_view(list, &mut self.memo, address, size)) else {
+                    let found = block.or_else(|| root_view(list, &mut self.memo, address, size));
+                    if found.is_none() {
+                        once!(
+                            address = format_args!("{address:#x}"),
+                            "root view: no host copy of a constant buffer view's memory; it reads zeros (said once)"
+                        );
+                    }
+                    let Some(gpu) = root_cbv_gpu(found, crate::shadow::zeros) else {
                         continue;
                     };
-                    // SAFETY: an open list; the address is in live memory.
+                    // SAFETY: an open list; the address is in live memory
+                    // (or the buffer of zeros, which lives as long as the
+                    // process).
                     unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu) };
                 }
             }
@@ -8252,6 +8279,18 @@ mod tests {
         );
         // A well-formed draw keeps passing: no behavior change in range.
         assert!(vertices_fit(100, 300, 16, 6400));
+    }
+
+    /// STAB-005 D-4: a root constant buffer view the title did not set, or
+    /// whose memory has no host copy, is bound to the buffer of zeros, not
+    /// left as the last draw's; one found keeps its address.
+    #[test]
+    fn unresolved_root_cbv_reads_zeros() {
+        const ZEROS: u64 = 0x7_0000;
+        assert_eq!(root_cbv_gpu(None, || Some(ZEROS)), Some(ZEROS));
+        assert_eq!(root_cbv_gpu(Some(0x1_0100), || panic!("zeros asked for a view that was found")), Some(0x1_0100));
+        // No buffer of zeros (no host): nothing to bind.
+        assert_eq!(root_cbv_gpu(None, || None), None);
     }
 
     /// STAB-005 D-1: a direct dispatch past D3D12's 65,535 groups in a
