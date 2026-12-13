@@ -14927,6 +14927,46 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
+/// The format the present's passes (`crate::planes`) read a presented
+/// texture of format `own` (its host copy's) in, for a swap chain of format
+/// `swap` ([`swap_format`]): a typeless texture in the swap chain's, a typed
+/// one in its own, since the host refuses a view of a typed texture in
+/// another format (`crate::descriptor`'s `fits`). An sRGB texture is then
+/// read decoded, SNORM and 16-bit UNORM ones converted, where before their
+/// bits were read as the swap chain's format. `None` for the integer
+/// formats, which the passes' float read cannot take (STAB-005 H-5). The
+/// formats whose own is the swap chain's read as before.
+fn plane_view(own: DXGI_FORMAT, swap: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
+    match own.0 {
+        // R8G8B8A8, B8G8R8A8, R10G10B10A2 and R16G16B16A16 typeless.
+        27 | 90 | 23 | 9 => Some(swap),
+        // R8G8B8A8 UINT and SINT, R10G10B10A2 UINT, R16G16B16A16 UINT and SINT.
+        30 | 32 | 25 | 12 | 14 => None,
+        _ => Some(own),
+    }
+}
+
+#[test]
+fn planes_are_read_in_a_format_their_texture_takes() {
+    for own in [9, 10, 11, 12, 13, 14, 23, 24, 25, 27, 28, 29, 30, 31, 32, 87, 90, 91] {
+        let own = DXGI_FORMAT(own);
+        let swap = swap_format(own).expect("a presentable format");
+        let viewed = plane_view(own, swap);
+        match own.0 {
+            // Typeless: the swap chain's format, as before.
+            27 | 90 | 23 | 9 => assert_eq!(viewed, Some(swap), "{own:?}"),
+            // Integer: not drawn.
+            30 | 32 | 25 | 12 | 14 => assert_eq!(viewed, None, "{own:?}"),
+            // Typed: its own; for the swap chain's own formats that is as before.
+            _ => assert_eq!(viewed, Some(own), "{own:?}"),
+        }
+    }
+    for same in [DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT] {
+        assert_eq!(swap_format(same), Some(same));
+        assert_eq!(plane_view(same, same), Some(same), "the formats seen read as before");
+    }
+}
+
 const BUFFERS: u32 = 2;
 
 /// The swap chain's back buffers: [`BUFFERS`], or more where Streamline's
@@ -17646,14 +17686,16 @@ impl Host {
             tracing::warn!(format = desc.Format.0, "present: a picture of this format cannot be presented");
             return None;
         };
+        // The format the base is read in where it is drawn ([`plane_view`]).
+        let base_view = plane_view(desc.Format, format);
         // The planes laid over the first, each with the format it is read
-        // in: its own as the window has it.
+        // in ([`plane_view`]).
         let over: Vec<(&crate::resource::HostTexture, DXGI_FORMAT, u32, u32)> = over
             .iter()
             .filter_map(|plane| {
                 // SAFETY: a live resource.
                 let of = unsafe { plane.texture.GetDesc() };
-                let Some(viewed) = swap_format(of.Format) else {
+                let Some(viewed) = swap_format(of.Format).and_then(|swap| plane_view(of.Format, swap)) else {
                     static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                     if !ONCE.swap(true, Ordering::Relaxed) {
                         tracing::warn!(format = of.Format.0, "present: a plane of this format is not shown (said once)");
@@ -17830,8 +17872,22 @@ impl Host {
             if drawn {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 if !whole {
-                    copy.note_own("layer: present, the base plane drawn into the back buffer");
-                    crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
+                    match base_view {
+                        Some(viewed) => {
+                            copy.note_own("layer: present, the base plane drawn into the back buffer");
+                            crate::planes::record(self, list, &back, [width, height], format, texture, viewed, false);
+                        }
+                        None => {
+                            static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                            if !ONCE.swap(true, Ordering::Relaxed) {
+                                tracing::warn!(
+                                    format = desc.Format.0,
+                                    "present: a picture of this integer format is shown only where it is copied \
+                                     whole, not drawn scaled or adjusted (said once)"
+                                );
+                            }
+                        }
+                    }
                 }
                 for plane in &over {
                     copy.note_own("layer: present, a plane laid over the base (the title's interface)");
