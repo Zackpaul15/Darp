@@ -201,6 +201,8 @@ pub(crate) struct Kept {
 /// An item's block.
 struct ItemBlock {
     block: Block,
+    /// The item's texture (its resource object); 0 once the title released
+    /// it ([`forget`]): its copies are then not recorded.
     resource: usize,
     subresource: u32,
     footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
@@ -422,13 +424,21 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
     Ok(data)
 }
 
-/// The title released `resource`: its buffer goes ([`release`]).
+/// The title released `resource`: its buffer goes ([`release`]), and the
+/// blocks of items over it name it no longer (an item's block stays until
+/// the item is freed, [`item_free`]).
 pub(crate) fn forget(resource: usize) {
-    if !kept().by_resource.contains_key(&resource) {
-        return;
+    {
+        let kepts = kept();
+        if !kepts.by_resource.contains_key(&resource) && !kepts.items.values().any(|b| b.resource == resource) {
+            return;
+        }
     }
     let k = {
         let mut kepts = kept_mut();
+        for b in kepts.items.values_mut().filter(|b| b.resource == resource) {
+            b.resource = 0;
+        }
         let Some(k) = kepts.by_resource.remove(&resource) else {
             return;
         };
@@ -600,6 +610,13 @@ pub fn item_copy(list: usize, block: usize) -> bool {
     let Some((buffer, resource, subresource, footprint, rows)) = found else {
         return false;
     };
+    // Its texture released before the copy: nothing to copy from (the
+    // pointer would name a freed object, or another made at its address).
+    if resource == 0 {
+        add(ITEM_NOT_COPIED, 1);
+        once!("a readback item's copy was asked for after its texture was released: not recorded");
+        return true;
+    }
     if crate::list::copy_into_block(list as crate::object::This, resource as crate::object::This, subresource, &buffer, footprint) {
         add(ITEM_COPIES, 1);
         add(COPIES_BY + Case::Item as usize, 1);
