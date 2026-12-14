@@ -123,6 +123,10 @@ pub fn write_stacks(out: &mut dyn FnMut(&str)) {
     // SAFETY: we opened it.
     unsafe { CloseHandle(snapshot) };
     out(&format!("larp: stacks of {} threads", ids.len()));
+    // Every thread is captured first and its addresses named after, so the
+    // stacks are as near one moment as the walk allows: naming a module
+    // (`locate`) asks the loader, which can wait.
+    let mut taken = Vec::with_capacity(ids.len());
     for id in ids {
         // SAFETY: opens a thread of our own process.
         let thread = unsafe {
@@ -136,16 +140,19 @@ pub fn write_stacks(out: &mut dyn FnMut(&str)) {
             continue;
         }
         let (frames, (priority, base)) = frames_of(thread);
+        let (name, start) = (name_of(thread), start_of(thread));
+        // SAFETY: we opened it.
+        unsafe { CloseHandle(thread) };
+        taken.push((id, name, start, frames, priority, base));
+    }
+    for (id, name, start, frames, priority, base) in taken {
         out(&format!(
-            "  thread {id} \"{}\" start {} priority {priority} (base {base})",
-            name_of(thread),
-            locate(start_of(thread))
+            "  thread {id} \"{name}\" start {} priority {priority} (base {base})",
+            locate(start)
         ));
         for (i, pc) in frames.into_iter().enumerate() {
             out(&format!("    #{i:<2} {}", locate(pc as usize)));
         }
-        // SAFETY: we opened it.
-        unsafe { CloseHandle(thread) };
     }
 }
 
@@ -176,9 +183,25 @@ fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32)) {
     if status != 0 || info.teb.is_null() {
         return (frames, (0, 0));
     }
-    // SAFETY: the TEB of a live thread of this process: its NT_TIB holds
-    // the stack base at +8 and the stack limit at +0x10.
-    let (high, low) = unsafe { (info.teb.add(1).read(), info.teb.add(2).read()) };
+    // The TEB's NT_TIB holds the stack base at +8 and the stack limit at
+    // +0x10. Read through the kernel, which fails instead of faulting if
+    // the thread has ended since the query and its TEB is gone.
+    let mut tib = [0usize; 2];
+    let mut got = 0usize;
+    // SAFETY: writes `tib`, two pointer-sized words, from this process.
+    let read = unsafe {
+        ReadProcessMemory(
+            GetCurrentProcess(),
+            info.teb.add(1).cast(),
+            tib.as_mut_ptr().cast(),
+            size_of::<[usize; 2]>(),
+            &mut got,
+        )
+    };
+    if read == 0 || got != size_of::<[usize; 2]>() {
+        return (frames, (info.priority, info.base_priority));
+    }
+    let (high, low) = (tib[0], tib[1]);
     // SAFETY: zeroed is a valid CONTEXT.
     let mut context = Aligned(unsafe { std::mem::zeroed() });
     context.0.ContextFlags = CONTEXT_FULL_AMD64;

@@ -12,11 +12,15 @@
 //! writes how long the frame ran. At most [`MAX_FRAMES`] frames a run are
 //! written, and one line in the log says each.
 //!
-//! The times are as this thread sees them: a frame's start is noticed up to
-//! [`TICK_MS`] late, so its length is under by as much. Taking the stacks
-//! suspends each thread in turn while its stack is copied, so a snapshot
-//! lengthens the frame it looks at (by a few ms at most; the log line says
-//! how long the snapshot took). Nothing runs while the switch is off.
+//! The times are as this thread sees them: a frame's start and end are each
+//! noticed up to [`TICK_MS`] late, so a length is off by up to that either
+//! way, and one that ends during a snapshot is counted to the snapshot's
+//! end. Taking the stacks suspends each thread in turn while its stack is
+//! copied, so a snapshot lengthens the frame it looks at ("snapshot took"
+//! says by how much); this thread runs at time-critical priority so that a
+//! suspended thread is never left waiting on it. An alt-tab or a load begun
+//! from the world can count as a long frame. Nothing runs while the switch
+//! is off.
 
 use std::io::Write;
 use std::sync::OnceLock;
@@ -109,6 +113,9 @@ fn append(path: &std::path::Path, text: &str) {
 }
 
 fn watch(after: u64, path: &std::path::Path) {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL};
+    // SAFETY: sets this thread's own priority. It sleeps nearly all the time.
+    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) };
     let mut frame = crate::frame::current();
     let mut since = Instant::now();
     let mut taken = 0u8;
