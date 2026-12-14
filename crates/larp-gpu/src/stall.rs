@@ -357,6 +357,30 @@ fn name_of(thread: u32) -> String {
 /// Says what every thread with a slot is waiting for, and the locks'
 /// state, under `why`.
 pub(crate) fn say(why: &str) {
+    let (head, lines) = report(why);
+    // Into a file of its own first (`stalls.log` in `LARP_DATA_DIR`):
+    // if what stopped the title is the log itself (a writer that no
+    // longer reads the output), the lines below never come out.
+    if let Some(dir) = larp_core::config::env_path("LARP_DATA_DIR") {
+        use std::io::Write;
+        if let Ok(mut file) =
+            std::fs::OpenOptions::new().create(true).append(true).open(std::path::Path::new(&dir).join("stalls.log"))
+        {
+            let _ = writeln!(file, "{head}");
+            for line in &lines {
+                let _ = writeln!(file, "  {line}");
+            }
+        }
+    }
+    tracing::warn!("{head}");
+    for line in &lines {
+        tracing::warn!("  stall: {line}");
+    }
+}
+
+/// What [`say`] says, as a head line and one line for each thread with a
+/// noted wait and each queue: also for `crate::hitch`.
+pub(crate) fn report(why: &str) -> (String, Vec<String>) {
     let now = now_ms();
     let taken = (TAKEN.load(Relaxed) as usize).min(SLOTS);
     let mut lines = Vec::new();
@@ -401,22 +425,6 @@ pub(crate) fn say(why: &str) {
         taker(1),
         locks.2
     );
-    // Into a file of its own first (`stalls.log` in `LARP_DATA_DIR`):
-    // if what stopped the title is the log itself (a writer that no
-    // longer reads the output), the lines below never come out.
-    if let Some(dir) = larp_core::config::env_path("LARP_DATA_DIR") {
-        use std::io::Write;
-        if let Ok(mut file) =
-            std::fs::OpenOptions::new().create(true).append(true).open(std::path::Path::new(&dir).join("stalls.log"))
-        {
-            let _ = writeln!(file, "{head}");
-            for line in lines.iter().chain(&queues) {
-                let _ = writeln!(file, "  {line}");
-            }
-        }
-    }
-    tracing::warn!("{head}");
-    for line in lines.iter().chain(&queues) {
-        tracing::warn!("  stall: {line}");
-    }
+    lines.extend(queues);
+    (head, lines)
 }

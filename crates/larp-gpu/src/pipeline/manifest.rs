@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, and this switch
 /// itself.
-const RUNTIME_ONLY: [&str; 20] = [
+const RUNTIME_ONLY: [&str; 21] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -68,6 +68,7 @@ const RUNTIME_ONLY: [&str; 20] = [
     "LARP_TRACY_WAIT",
     "LARP_WARM_MANIFEST",
     "LARP_STALL_S",
+    "LARP_HITCH_STACKS_MS",
     "LARP_STACKS",
     "LARP_STACKS_AT_KILL",
     "LARP_TITLE_WATCHDOG",
@@ -745,6 +746,7 @@ mod tests {
         for (key, value) in [
             ("LARP_STALL_S", "20"),
             ("LARP_STALL_S", "0"),
+            ("LARP_HITCH_STACKS_MS", "150"),
             ("LARP_STACKS", "10,60"),
             ("LARP_STACKS_AT_KILL", "1"),
             ("LARP_TITLE_WATCHDOG", "0"),

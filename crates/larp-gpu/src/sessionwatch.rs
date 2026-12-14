@@ -32,6 +32,16 @@ use std::sync::{Mutex, OnceLock};
 
 /// Draws a frame from which a sample counts as the world.
 const WORLD_DRAWS: f64 = 1000.0;
+/// The last second's draws a frame, as [`second`] was given them (set
+/// whether or not the watch is on).
+static LAST_DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether the last second counted as the world ([`WORLD_DRAWS`] or more
+/// draws a frame): for `crate::hitch`.
+pub(crate) fn in_world() -> bool {
+    LAST_DRAWS.load(std::sync::atomic::Ordering::Relaxed) as f64 >= WORLD_DRAWS
+}
+
 /// Draws a frame under which a sample counts as a scene break.
 const BREAK_DRAWS: f64 = 500.0;
 /// Samples under [`BREAK_DRAWS`] in a row that make a break.
@@ -434,6 +444,7 @@ fn figures() -> Vec<Figure> {
 /// Once a second, from the frame line: the second's frame rate, wait for
 /// the card of a frame and draws a frame.
 pub(crate) fn second(secs: f64, fps: f64, gpu_ms: f64, draws: f64) {
+    LAST_DRAWS.store(draws.max(0.0) as u64, std::sync::atomic::Ordering::Relaxed);
     if !enabled() {
         return;
     }

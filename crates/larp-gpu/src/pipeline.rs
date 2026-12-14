@@ -985,6 +985,13 @@ pub fn stacks_at_stall(dump: fn()) {
     crate::stall::stacks_with(dump);
 }
 
+/// `write` hands every thread's stack to a line writer
+/// (`larp_loader::write_stacks`); the hitch watcher (`LARP_HITCH_STACKS_MS`,
+/// `crate::hitch`) calls it when a frame runs long.
+pub fn stacks_at_hitch(write: fn(&mut dyn FnMut(&str))) {
+    crate::hitch::stacks_with(write);
+}
+
 pub use make::configure_graphics_pipeline_residency;
 
 /// Keeps compiled host pipelines, and the list of the pipelines the title
