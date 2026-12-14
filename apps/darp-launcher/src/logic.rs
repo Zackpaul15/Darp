@@ -13,7 +13,7 @@ pub const VRAM_SERIES_X_FLOOR_MIB: u64 = 14_000;
 pub const DEFAULT_KEEP_LOGS: usize = 20;
 pub const DEFAULT_KEEP_DUMPS: usize = 5;
 pub const DEFAULT_KEEP_SNAPSHOTS: usize = 10;
-pub const DARP_VERSION: &str = "v1.3.1-darp.1";
+pub const DARP_VERSION: &str = "v1.3.1-darp.2";
 pub const RELEASES_API_URL: &str = "https://api.github.com/repos/Zackpaul15/Darp/releases/latest";
 pub const RELEASES_WEB_URL: &str = "https://github.com/Zackpaul15/Darp/releases/latest";
 

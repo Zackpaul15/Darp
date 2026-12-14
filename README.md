@@ -103,6 +103,8 @@ Darp evolved through measured, telemetry-gated iterations on AMD Ryzen 7 7800X3D
 6. **Standalone `Darp` Releases & Native GUI Launcher:** Packaged everything into **Darp** with a Zero-Config AMD Auto-Tuner, native Windows 11 dark-mode **`Darp.exe`** GUI launcher (auto VRAM preset + rotating save backups + log retention), upstream AMD fixes (PR #3251 SSR rounding & PR #3535 sparse-tile unmap wait), sanitized community benchmarking (`darp-benchmark.ps1`), and automated Windows x64 GitHub Releases.
 7. **`v1.3.1-amd-rc.4` Rebase (`v1.3.1-darp.1`):** Moved to upstream's v1.3.1 AMD release candidate (379 upstream commits, reviewed by area), which brings `F10` rows for HDR, field of view, film grain, lens flares and vignette, a "Recommend settings" action, and an optional weather fix. On top of it Darp adds an `F11` marker (a log line plus a full-size screenshot of the moment), paints the `F10` menu off the present path (no more stalls while using the menu), offers Intel XeSS as an upscaler choice (bring your own `bin\xess\libxess.dll`), fixes the mip layout of thick 3D textures (clouds), and no longer loads an MFG Unlocker DLL found in its folder unless you ask for it.
 
+8. **`v1.3.1-darp.2` (2026-12-14):** 37 review fixes in the GPU layer (STAB-005), the recording threads raised by default (PERF-008, about 1.5 ms a frame faster at the motel), the v3 launcher with a new background picture, and tools for measuring: the recorder self-test, the drive bench (off unless switched on) and stall stack snapshots (`LARP_HITCH_STACKS_MS`, off unless set).
+
 ---
 
 ## Credits & License
